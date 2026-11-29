@@ -1165,6 +1165,39 @@ If slice 0 shows that the raster bands or the strided font addressing make a red
 is the character-cell model (option B in question 1). The data tables in questions 3 and 6 survive that
 change.
 
+### Slice 0 pass criteria: what "too slow" means
+
+Slice 0 passes or fails against these budgets. They come from how responsive a user interface feels:
+about 100 ms reads as instant, and about 1 s still keeps the user's train of thought. The estimate
+column is the arithmetic from question 1 and part 2. Times are wall-clock at 4 MHz and 60 Hz, so one
+frame is 16.7 ms.
+
+| Operation | Estimate | Budget | Fails if over |
+|---|---|---|---|
+| Drop a menu (160x112) | 7.8 ms | 100 ms (6 frames) | 100 ms |
+| Open a dialog (320x160), including saving what is under it | 22 ms plus the save, about 2 frames | 200 ms | 200 ms |
+| Close a dialog (restore the screen) | about 1 frame | 100 ms | 100 ms |
+| A 40-character line of proportional text | 16 ms | 50 ms | 50 ms |
+| Full-screen redraw (repaint the desktop) | 112 ms | 500 ms | 1 s |
+| The nine-band split, as CPU per frame | 1.4% | 5% | 10% |
+| Late band switches, idle, with no sound playing | none expected | 0 in 10 s | any repeatable visible glitch |
+| Late band switches, with a beep or chime playing | an occasional single line | rare, one line | a glitch visible on every sound |
+
+What a result means:
+
+- **Every budget met:** build option A as designed.
+- **A miss within 2x:** tune before changing course: unroll the loops, cut read-modify-writes, and draw
+  only dirty rectangles.
+- **A miss by more than 2x after tuning,** on menus, dialogs or text, falls back to the character-cell model
+  (option B). A miss on full-screen redraws alone does not, because a full redraw is rare: start, quit and
+  return from a program.
+- **Late band switches that tuning cannot remove** (a visible glitch while idle) point to option C, the bitmap
+  mode, rather than B. C has no raster bands, so it removes the problem, and the mapping routine in question 1
+  makes it a drop-in replacement.
+
+The estimates sit 5 to 10 times under their budgets, so option A has headroom. The least certain figures are
+the read-modify-write costs and the band timing, and those are what slice 0 measures.
+
 ## Licensing plan for the implementation beads
 
 Nothing from mist64/geos is adapted in this spike, so there is **no README or `vendor/` change here**.
