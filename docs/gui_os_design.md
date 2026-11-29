@@ -1201,7 +1201,7 @@ the read-modify-write costs and the band timing, and those are what slice 0 meas
 ### Slice 0 measurements
 
 Measured on the emulated machine with a throwaway program (bd_6502kern-1yr). The program and the
-harness are in commit `e1171a04ab94ef005f035be450363c2a023f0536`, which the branch's last commit deletes them from, so the
+harness are in commit `e1171a04ab94ef005f035be450363c2a023f0536`, which a later commit on the branch deletes them from, so the
 merged tree has no code. To reproduce every number below, from that commit:
 
 ```
