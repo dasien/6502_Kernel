@@ -1198,6 +1198,89 @@ What a result means:
 The estimates sit 5 to 10 times under their budgets, so option A has headroom. The least certain figures are
 the read-modify-write costs and the band timing, and those are what slice 0 measures.
 
+### Slice 0 measurements
+
+Measured on the emulated machine with a throwaway program (bd_6502kern-1yr). The program and the
+harness are in commit `e1171a04ab94ef005f035be450363c2a023f0536`, which the branch's last commit deletes them from, so the
+merged tree has no code. To reproduce every number below, from that commit:
+
+```
+git checkout e1171a04ab94ef005f035be450363c2a023f0536
+cmake --preset dev
+cmake --build --preset dev --target slice0_measure
+(cd cmake-build-debug/bin && ./slice0_measure)
+```
+
+**Method.** The five drawing times are wall-clock at 4 MHz and 60 Hz as the pass criteria define them:
+the CPU's own cycle counter (`CPU6502::getCycles`, with the clock at `kDefaultClockHz`, 4 MHz) from the
+routine's first instruction to its `RTS`, with the nine-band split and the jiffy IRQ running (the real
+kernel ROM's `IRQ_HANDLER`, `K_RASTER_IRQ`, and a band handler that sets the font first and the next
+compare line after). Cycles become ms at 4,000 cycles a ms and frames at 66,666 cycles (16.7 ms). Each
+figure is the minimum and maximum of 8 runs, each starting at a different point in the frame; the
+result word uses the maximum. Every drawing routine goes through `VREG_FONT_DATA` in the nine-band
+glyph-tiled layout of Question 1 (option A): a cell's 16 bytes are contiguous, a region buffer is in
+tile order, and each routine seeks once per cell row (or per band) and then copies. After each routine
+the font RAM was compared with the expected result, so the routines do what they say. The shape of each:
+
+- **Menu (160x112):** 20x7 cells, 2,240 bytes from a RAM buffer, 7 seeks, a `LDA (zp),Y` / `STA port` /
+  `INY` / `BNE` loop (14 cycles a byte).
+- **Dialog open (320x160):** 40x10 cells. Read the 6,400 bytes under it into RAM (`LDA port` / `STA (zp),Y`,
+  15 cycles a byte), then draw 6,400 bytes from a RAM buffer.
+- **Dialog close:** write the 6,400 saved bytes back, as the menu does.
+- **40-character proportional line:** 40 glyphs 3 to 8 pixels wide at pixel positions that advance by each
+  glyph's width (so most are not byte-aligned; a glyph that is aligned still does both read-modify-writes).
+  Each of 16 pixel rows is two read-modify-writes through the port (seek, read, `AND`, `ORA`, seek, write),
+  with the shifts from two 2 KB lookup tables.
+- **Full-screen redraw:** all 32,000 bytes, one seek and one copy per band (3,840 bytes; 1,280 for the last)
+  from a single 3,840-byte RAM buffer.
+
+**Harness control.** A loop whose count follows from the 65C02 timings, run by the same stepping with
+interrupts masked: a nested `DEX`/`BNE` delay measures 5,067 cycles against 5,067 by arithmetic, and a
+256-byte `LDA (zp),Y` / `STA port` / `INY` / `BNE` copy measures 3,601 against 3,601 (both +0.000%, inside 1%).
+
+| Operation | Estimate | Budget | Fails if over | Measured (min to max of 8 runs) | Result |
+|---|---|---|---|---|---|
+| Drop a menu (160x112) | 7.8 ms | 100 ms (6 frames) | 100 ms | 33,694 to 33,743 cycles = 8.42 to 8.44 ms (0.51 frame) | met |
+| Open a dialog (320x160), including saving what is under it | 22 ms plus the save, about 2 frames | 200 ms | 200 ms | 193,153 to 193,382 cycles = 48.29 to 48.35 ms (2.90 frames) | met |
+| Close a dialog (restore the screen) | about 1 frame | 100 ms | 100 ms | 94,308 to 94,470 cycles = 23.58 to 23.62 ms (1.42 frames) | met |
+| A 40-character line of proportional text | 16 ms | 50 ms | 50 ms | 104,990 to 105,267 cycles = 26.25 to 26.32 ms (1.58 frames) | met |
+| Full-screen redraw (repaint the desktop) | 112 ms | 500 ms | 1 s | 457,604 to 457,767 cycles = 114.40 to 114.44 ms (6.87 frames) | met |
+| The nine-band split, as CPU per frame | 1.4% | 5% | 10% | 1,025 to 1,027 cycles a frame = 1.54% of 66,667 | met |
+| Late band switches, idle, with no sound playing | none expected | 0 in 10 s | any repeatable visible glitch | 0 late of 24,000 switches in 3,000 frames (5 runs of 600 frames, 50 s) | met |
+| Late band switches, with a beep or chime playing | an occasional single line | rare, one line | a glitch visible on every sound | 0 of 50 sounds had a late switch (25 beeps, 25 chimes); most lines any switch was late: 0 | met |
+
+**The band-split row.** The cycles are those of the band IRQs, 600 frames in each of 8 runs: from the 7-cycle
+interrupt entry to the `RTI`, for every interrupt in which the band handler ran, with any jiffy work in the
+same interrupt taken off (none had any: 0 of 43,166 coincided). That is 9 interrupts a frame (5,391 to 5,400
+in 600 frames), each 114 to 115 cycles. The estimate of about 91 assumed a handler of about 20 cycles; this one
+is table-driven, about 49 with its `RTS`, which accounts for the difference. The jiffy IRQ alone measured 66
+cycles with no sound playing.
+
+**The late-switch rows.** Every frame, `VIC::frameBands()` gives the lines on which the eight font switches
+landed. Band k should begin on its compare line, 48 k, and a switch is late if its band begins on a later
+line; each switch's font set was also checked. No frame had fewer than 9 bands and no switch carried the wrong
+set. The beeps are the kernel's `BEEP` (9 frames each) and the chimes are started as the kernel's boot
+does it (`CHIME_ON`, `CHIME_IDX`, `CHIME_WAIT`; 89 frames each); a frame counts as having a sound if one was
+playing in it or in the frame before. As a check that the count can see a late switch, the same count with a
+main line that holds `SEI` for about 700 cycles at a time found 422 of 480 switches late, by up to 5 lines.
+The emulator raises the jiffy IRQ on the frame boundary (line 0) and the first compare line is 48, so the jiffy half
+of `IRQ_HANDLER`, with or without a beep or chime, never overlapped a compare in these runs; the zeros are a
+property of that arrangement.
+
+**Figures with no budget.** Same method; no result word.
+
+| Figure | Estimate | Measured (min to max of 8 runs) |
+|---|---|---|
+| A full 4 KB region redraw through `VREG_FONT_DATA` (16x16 cells, 128x256 pixels, from a RAM buffer) | 57,344 cycles = 14.3 ms | 59,557 to 59,786 cycles = 14.89 to 14.95 ms |
+| A 240-glyph band copy (3,840 bytes from a RAM buffer into the spare set 9, through the port) | none | 54,854 to 55,083 cycles = 13.71 to 13.77 ms |
+| The same copy loop, writing RAM instead of the port | none | 54,740 to 55,017 cycles = 13.69 to 13.75 ms |
+
+"A port access costs the same as a RAM access" held: the two loops, run with interrupts masked, took the same 53,990
+cycles, and the emulator times a store by its addressing mode, not its target, so this confirms the model
+and not any hardware.
+
+The results fall under the first bullet of "What a result means", **Every budget met: build option A as designed.**
+
 ## Licensing plan for the implementation beads
 
 Nothing from mist64/geos is adapted in this spike, so there is **no README or `vendor/` change here**.
