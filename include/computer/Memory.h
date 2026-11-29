@@ -20,6 +20,7 @@ namespace Computer
     class RTC;
     class PowerSwitch;
     class TimingCircuit;
+    class Mouse;
 
     /**
      * @class Memory
@@ -182,6 +183,12 @@ namespace Computer
         void setTimingCircuit(TimingCircuit *timing);
 
         /**
+         * @brief Attach the mouse.
+         * @param mouse Mouse to route $FED5-$FEDB to
+         */
+        void setMouse(Mouse *mouse);
+
+        /**
          * @brief Install the always-mapped DOS ROM image ($8800-$AFFF)
          * @param image DOS ROM image; truncated/zero-padded to kDosRomSize (10KB)
          * @note Once installed the region is read-only (writes ignored). Passing
@@ -230,6 +237,7 @@ namespace Computer
         RTC *rtc_ = nullptr;                  ///< real-time clock ($FE55-$FE60), or null
         PowerSwitch *power_ = nullptr;        ///< soft power switch ($FE61), or null
         TimingCircuit *timing_ = nullptr;     ///< the clock's speed latch ($FED4), or null
+        Mouse *mouse_ = nullptr;              ///< the mouse ($FED5-$FEDB), or null
 
         /// Module ROM images, indexed by bank (1..255). Each entry is either
         /// empty (no module installed) or exactly kModuleWindowSize bytes.

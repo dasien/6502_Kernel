@@ -12,6 +12,7 @@
 #include "RTC.h"
 #include "PowerSwitch.h"
 #include "TimingCircuit.h"
+#include "Mouse.h"
 
 #include <algorithm>
 
@@ -72,6 +73,11 @@ namespace Computer
         if (timing_ && TimingCircuit::isSpeedAddress(address))
         {
             return timing_->read(address);
+        }
+
+        if (mouse_ && Mouse::isMouseAddress(address))
+        {
+            return mouse_->read(address);
         }
 
         if (rtc_ && RTC::isRtcAddress(address))
@@ -154,6 +160,12 @@ namespace Computer
         if (timing_ && TimingCircuit::isSpeedAddress(address))
         {
             timing_->write(address, value);
+            return;
+        }
+
+        if (mouse_ && Mouse::isMouseAddress(address))
+        {
+            mouse_->write(address, value);
             return;
         }
 
@@ -253,6 +265,11 @@ namespace Computer
     void Memory::setTimingCircuit(TimingCircuit *timing)
     {
         timing_ = timing;
+    }
+
+    void Memory::setMouse(Mouse *mouse)
+    {
+        mouse_ = mouse;
     }
 
     void Memory::loadBank(uint8_t bank, const std::vector<uint8_t> &image)

@@ -37,6 +37,7 @@ add_executable(cpu_alu_tests
     ${CMAKE_SOURCE_DIR}/src/computer/CPU6502.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/Memory.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/TimingCircuit.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/Mouse.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/SID.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/RTC.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/PowerSwitch.cpp
@@ -67,6 +68,7 @@ add_executable(cpu_interrupt_tests
     ${CMAKE_SOURCE_DIR}/src/computer/CPU6502.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/Memory.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/TimingCircuit.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/Mouse.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/SID.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/RTC.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/PowerSwitch.cpp
@@ -97,6 +99,7 @@ add_executable(cpu_cycle_tests
     ${CMAKE_SOURCE_DIR}/src/computer/CPU6502.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/Memory.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/TimingCircuit.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/Mouse.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/SID.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/RTC.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/PowerSwitch.cpp
@@ -121,6 +124,7 @@ add_executable(memory_banking_tests
     test_memory_banking.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/Memory.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/TimingCircuit.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/Mouse.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/SID.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/RTC.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/PowerSwitch.cpp
@@ -150,6 +154,7 @@ add_executable(block_device_tests
     test_block_device.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/Memory.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/TimingCircuit.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/Mouse.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/SID.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/RTC.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/PowerSwitch.cpp
@@ -195,6 +200,7 @@ add_executable(dos_blockio_tests
     ${CMAKE_SOURCE_DIR}/src/computer/PIA.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/ResetCircuit.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/TimingCircuit.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/Mouse.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/MapFileParser.cpp
 )
 
@@ -227,6 +233,7 @@ add_executable(dos_fat16_tests
     ${CMAKE_SOURCE_DIR}/src/computer/PIA.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/ResetCircuit.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/TimingCircuit.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/Mouse.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/MapFileParser.cpp
 )
 
@@ -258,6 +265,7 @@ add_executable(acia_xmodem_tests
     ${CMAKE_SOURCE_DIR}/src/computer/PIA.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/ResetCircuit.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/TimingCircuit.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/Mouse.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/MapFileParser.cpp
 )
 
@@ -288,6 +296,7 @@ add_executable(print_char_tests
     ${CMAKE_SOURCE_DIR}/src/computer/PIA.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/ResetCircuit.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/TimingCircuit.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/Mouse.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/MapFileParser.cpp
 )
 
@@ -472,6 +481,7 @@ add_executable(pia_keystate_tests
     ${CMAKE_SOURCE_DIR}/src/computer/CPU6502.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/Memory.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/TimingCircuit.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/Mouse.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/VIC.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/SID.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/RTC.cpp
@@ -508,6 +518,7 @@ add_executable(edit_splash_tests
     ${CMAKE_SOURCE_DIR}/src/computer/PIA.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/ResetCircuit.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/TimingCircuit.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/Mouse.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/MapFileParser.cpp
 )
 
@@ -535,6 +546,7 @@ add_executable(term_ansi_tests
     ${CMAKE_SOURCE_DIR}/src/computer/PIA.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/ResetCircuit.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/TimingCircuit.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/Mouse.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/MapFileParser.cpp
 )
 
@@ -563,6 +575,7 @@ add_executable(term_xmodem_tests
     ${CMAKE_SOURCE_DIR}/src/computer/PIA.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/ResetCircuit.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/TimingCircuit.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/Mouse.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/MapFileParser.cpp
 )
 
@@ -591,6 +604,7 @@ add_executable(irc_tests
     ${CMAKE_SOURCE_DIR}/src/computer/PIA.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/ResetCircuit.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/TimingCircuit.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/Mouse.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/MapFileParser.cpp
 )
 
@@ -620,6 +634,7 @@ add_executable(gopher_tests
     ${CMAKE_SOURCE_DIR}/src/computer/PIA.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/ResetCircuit.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/TimingCircuit.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/Mouse.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/MapFileParser.cpp
 )
 
@@ -656,6 +671,7 @@ add_executable(dos_startup_tests
     ${CMAKE_SOURCE_DIR}/src/computer/PIA.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/ResetCircuit.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/TimingCircuit.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/Mouse.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/MapFileParser.cpp
 )
 
@@ -699,6 +715,7 @@ add_executable(game_colour_tests
     ${CMAKE_SOURCE_DIR}/src/computer/PIA.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/ResetCircuit.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/TimingCircuit.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/Mouse.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/MapFileParser.cpp
 )
 
@@ -734,6 +751,7 @@ add_executable(kpanic_tests
     ${CMAKE_SOURCE_DIR}/src/computer/PIA.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/ResetCircuit.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/TimingCircuit.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/Mouse.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/MapFileParser.cpp
 )
 
@@ -771,6 +789,7 @@ add_executable(say_tests
     ${CMAKE_SOURCE_DIR}/src/computer/PIA.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/ResetCircuit.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/TimingCircuit.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/Mouse.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/MapFileParser.cpp
 )
 target_link_libraries(say_tests gtest_main gtest)
@@ -801,6 +820,7 @@ add_executable(venture_tests
     ${CMAKE_SOURCE_DIR}/src/computer/PIA.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/ResetCircuit.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/TimingCircuit.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/Mouse.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/MapFileParser.cpp
 )
 
@@ -834,6 +854,7 @@ add_executable(monitor_integration_tests
     ${CMAKE_SOURCE_DIR}/src/computer/PIA.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/ResetCircuit.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/TimingCircuit.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/Mouse.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/MapFileParser.cpp
 )
 
@@ -966,6 +987,7 @@ add_executable(clock_tests
     ${CMAKE_SOURCE_DIR}/src/computer/ACIA.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/ResetCircuit.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/TimingCircuit.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/Mouse.cpp
     ${CMAKE_SOURCE_DIR}/src/computer/MapFileParser.cpp
 )
 
@@ -980,6 +1002,37 @@ target_include_directories(clock_tests PRIVATE
 add_test(NAME clock
     COMMAND clock_tests)
 
+
+# The mouse ($FED5-$FEDB): the device alone, then routed through Memory with the
+# whole machine wired as Computer6502 wires it. Same source list as clock_tests.
+add_executable(mouse_tests
+    test_mouse.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/Computer6502.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/PIA.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/CPU6502.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/Memory.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/VIC.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/SID.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/RTC.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/PowerSwitch.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/BlockDevice.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/ACIA.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/ResetCircuit.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/TimingCircuit.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/Mouse.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/MapFileParser.cpp
+)
+
+target_link_libraries(mouse_tests gtest_main gtest)
+
+target_include_directories(mouse_tests PRIVATE
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/include/computer
+)
+
+add_test(NAME mouse
+    COMMAND mouse_tests)
 
 # Add custom test for ROM validation
 add_test(NAME validate_kernel_rom

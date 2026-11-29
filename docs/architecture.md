@@ -124,8 +124,8 @@ $0200-$03FF  System variables (command buffer, DOS/monitor state)
 $0800-$87FF  User RAM — disk programs load and run at $0800 (2 KB C stack near the top)
 $B000-$EFFF  Bank-switched module window (BASIC 1, FORTH 3, MONITOR 4; 2 free)
 $F000-$FFFF  Kernel BIOS; jump table at $FF00, vectors at $FFFA
-$FE00-$FED4  Memory-mapped I/O — PIA, VIC port, ACIA, SID, RTC, power, VIC font, sprites, palette,
-             frame, sprite patterns, raster, clock speed (carved out of the ROM window; $FED5-$FEFF free)
+$FE00-$FEDB  Memory-mapped I/O — PIA, VIC port, ACIA, SID, RTC, power, VIC font, sprites, palette,
+             frame, sprite patterns, raster, clock speed, mouse (carved out of the ROM window; $FEDC-$FEFF free)
 ```
 
 See `Part 2 (Memory and zero-page map)` for the full zero-page allocation, the I/O
@@ -204,7 +204,7 @@ by the kernel (`kernel.asm`), the BASIC source (`basic.asm`), and the linker con
 | `$8800-$AFFF` | 10 KB | The DOS ROM, which is always mapped and holds the FAT16 filesystem and the DOS shell |
 | `$B000-$EFFF` | 16 KB | The module window. Bank 0 is RAM and banks 1 to 255 are ROM modules, of which BASIC is bank 1 |
 | `$F000-$FFFF` | 4 KB | The kernel BIOS. |
-| `$FE00-$FED4` | | PIA I/O, the `MODULE_BANK` register at `$FE23`, and the block-device registers at `$FE24-$FE28`. All of it sits within the kernel region |
+| `$FE00-$FEDB` | | PIA I/O, the `MODULE_BANK` register at `$FE23`, and the block-device registers at `$FE24-$FE28`. All of it sits within the kernel region |
 
 The VIC is an 80 by 25 colour text chip whose character and colour planes live inside the chip rather than in the
 64K map, and they are reached through a VDC-style register port at `$FE2D-$FE37` that
@@ -343,6 +343,13 @@ itself.
 | `$FED2` | `VREG_RASTER_HI` | Read: bit 0 = line bit 8, bit 7 = in blanking. Write: compare line bit 8 |
 | `$FED3` | `VREG_RASTER_CTL` | Raster interrupt. Read: bit 7 pending, bit 0 enabled. Write: bit 0 enable, bit 7 acknowledge |
 | `$FED4` | `CPU_SPEED` | The clock's slow switch (`TimingCircuit`). Bit 0: 0 = 4 MHz, 1 = 1 MHz. Reads back the setting; reset and the DOS prompt clear it. See "CPU clock" |
+| `$FED5` | `MOUSE_X_LO` | Host pointer X, bits 7-0 (0-639), in nominal pixels (`Mouse`). Reading it latches `MOUSE_X_HI` and `MOUSE_Y_*` so the three read as a pair |
+| `$FED6` | `MOUSE_X_HI` | X bits 9-8, from the latch |
+| `$FED7` | `MOUSE_Y_LO` | Y bits 7-0 (0-399), from the latch |
+| `$FED8` | `MOUSE_Y_HI` | Y bit 8, from the latch |
+| `$FED9` | `MOUSE_BTN` | Bit 0 left, bit 1 right, bit 2 middle, held right now |
+| `$FEDA` | `MOUSE_WHEEL` | Wrapping count of wheel steps; reading does not clear it |
+| `$FEDB` | `MOUSE_CTL` | Bit 0: capture, set by the guest to say it owns the mouse (the host then hides its cursor and stops text selection). With no host pointer attached (console build, headless harness) every register, this one included, reads 0, so the guest falls back to the keyboard |
 
 The soft-font port, the sprite block, the palette, the frame counter and the pattern
 port sit above the RTC rather than beside the rest because the port block ends at

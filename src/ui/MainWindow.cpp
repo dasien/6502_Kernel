@@ -173,6 +173,8 @@ void MainWindow::setupUI()
     // Create display widget
     display_widget_ = new DisplayWidget(computer_->getVideoChip(), computer_->getMemory(), this);
     display_layout_->addWidget(display_widget_);
+    // The host pointer is the chipset mouse's source ($FED5-$FEDB).
+    display_widget_->setMouse(computer_->getMouse());
     
     // Connect display widget keyboard input to PIA
     connect(display_widget_, &DisplayWidget::keyPressed, this, &MainWindow::onDisplayKeyPressed);

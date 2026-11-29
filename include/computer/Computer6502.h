@@ -11,6 +11,7 @@
 #include "CPU6502.h"
 #include "ResetCircuit.h"
 #include "TimingCircuit.h"
+#include "Mouse.h"
 #include "VIC.h"
 #include "PIA.h"
 #include "BlockDevice.h"
@@ -226,6 +227,12 @@ namespace Computer
             return &pia;
         }
 
+        /// The mouse ($FED5-$FEDB), which the host's pointer feeds.
+        Mouse *getMouse()
+        {
+            return &mouse;
+        }
+
         /**
          * @brief Get pointer to the CPU
          * @return CPU6502* Pointer to the 6502 CPU for direct access
@@ -270,6 +277,7 @@ namespace Computer
         CPU6502 cpu; ///< MOS 65C02 microprocessor
         ResetCircuit reset_circuit; ///< Reset circuit for system initialization
         TimingCircuit timing_circuit; ///< the clock's speed latch, CPU_SPEED ($FED4)
+        Mouse mouse; ///< the mouse, MOUSE_* ($FED5-$FEDB)
     };
 } // namespace Computer
 
