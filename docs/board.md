@@ -67,7 +67,7 @@ $B000 ├═══════════════════════�
 $F000 ├════════════════════════════════════════════════┤
       │  KERNEL BIOS ROM (4 KB)                        │
       │    $FE00-$FEFF  I/O page  ── decoded below     │
-      │    $FF00        ABI jump table (24 entries)    │
+      │    $FF00        ABI jump table (30 entries)    │
       │    $FFFA        NMI / RESET / IRQ vectors      │
 $FFFF └────────────────────────────────────────────────┘
 ```

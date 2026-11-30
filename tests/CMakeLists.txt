@@ -1034,6 +1034,37 @@ target_include_directories(mouse_tests PRIVATE
 add_test(NAME mouse
     COMMAND mouse_tests)
 
+# Kernel 4.5's GUI set ($FF48-$FF57), the STOP-key clear gated on PTR_SHOWN and the
+# RESET clear of GUI_RETURN, on the real kernel.rom. Same source list as mouse_tests.
+add_executable(gui_kernel_tests
+    test_gui_kernel.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/Computer6502.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/PIA.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/CPU6502.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/Memory.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/VIC.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/SID.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/RTC.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/PowerSwitch.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/BlockDevice.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/ACIA.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/ResetCircuit.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/TimingCircuit.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/Mouse.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/MapFileParser.cpp
+)
+
+target_link_libraries(gui_kernel_tests gtest_main gtest)
+
+target_include_directories(gui_kernel_tests PRIVATE
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/include/computer
+)
+
+add_test(NAME gui_kernel
+    COMMAND gui_kernel_tests)
+
 # Add custom test for ROM validation
 add_test(NAME validate_kernel_rom
     COMMAND ${CMAKE_COMMAND}

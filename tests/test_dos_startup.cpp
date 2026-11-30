@@ -140,7 +140,7 @@ TEST_F(DosStartupTest, TheBootReportIsPacedAndNamesTheSegmentsAndTheRoms)
     EXPECT_NE(at5_25.find("DOS ROM installed"), std::string::npos) << at5_25;
 
     EXPECT_NE(seen.find("CODE segment loaded at  $F000-$F"), std::string::npos);
-    EXPECT_NE(seen.find("JUMPS segment loaded at $FF00-$FF47 (72 bytes)"), std::string::npos);
+    EXPECT_NE(seen.find("JUMPS segment loaded at $FF00-$FF59 (90 bytes)"), std::string::npos);
     EXPECT_NE(seen.find("VECS segment loaded at  $FFFA-$FFFF (6 bytes)"), std::string::npos);
     EXPECT_NE(seen.find("BASIC ROM installed as module bank 1 (16384 bytes)"), std::string::npos);
     EXPECT_NE(seen.find("FORTH ROM installed as module bank 3 (16384 bytes)"), std::string::npos);

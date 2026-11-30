@@ -106,6 +106,22 @@ BOOT_NUM           = $02E3         ; 4 bytes ($02E3-$02E6): the boot report's co
                                    ; kept 32-bit so PRINT_DEC can print it in place
 BOOT_TIMED         = $02E7         ; non-zero: the timer runs, so the report is paced
 BOOT_UNTIL         = $02E8         ; the jiffy a boot pause ends on
+; The pointer and cell-rectangle state behind K_PTR_POLL .. K_CELL_BLIT, and the
+; GUI's relaunch flag. Page 2, not zero page: K_PTR_POLL runs from a raster handler,
+; and a handler that wrote zero page would change it under whatever program it
+; interrupted. RESET clears $0200-$02F4, so all of it starts at 0.
+PTR_X              = $02E9         ; pointer X, 2 bytes ($02E9-$02EA), 0-639
+PTR_Y              = $02EB         ; pointer Y, 2 bytes ($02EB-$02EC), 0-399
+PTR_BTN            = $02ED         ; held buttons: bit 0 button 1, bit 1 button 2, bit 2 middle
+PTR_RAMP           = $02EE         ; keyboard pointer: calls a direction has been held (0-28)
+PTR_FLAGS          = $02EF         ; bit 0 PTR_SHOWN: K_PTR_SHOW turned the pointer on
+CELL_X             = $02F0         ; K_CELL_FILL / K_CELL_BLIT rectangle: left column
+CELL_Y             = $02F1         ;   top row
+CELL_W             = $02F2         ;   width in cells
+CELL_H             = $02F3         ;   height in rows
+GUI_RETURN         = $02F4         ; non-zero: DOS_WARM relaunches the desktop (cleared by STOP and RESET)
+PTR_SHOWN          = $01           ; PTR_FLAGS: the pointer is shown (gates the NMI screen clear)
+PTR_RAMP_MAX       = 28            ; step = PTR_RAMP/4 + 1, so the ramp tops out at 8 pixels
 MON_SNAP_BUF       = $0400         ; 256-byte page snapshot for T:/Z: (free RAM)
 ; $0500-$07FF is the assembler's workspace (identifier buffers + symbol table; see
 ; assembler.inc). It lives here rather than in user RAM because this page sits
@@ -229,6 +245,18 @@ MOUSE_Y_HI         = $FED8         ; Y bit 8, from the latch
 MOUSE_BTN          = $FED9         ; bit 0 left, 1 right, 2 middle, held now
 MOUSE_WHEEL        = $FEDA         ; wrapping wheel-step counter; reading does not clear
 MOUSE_CTL          = $FEDB         ; bit 0 capture (guest owns the mouse); reads 0 with no host pointer
+MOUSE_CAPTURE      = $01           ; MOUSE_CTL bit 0
+; VIC soft-font port: a 16-bit byte index into the sixteen 4 KB font sets, and an
+; auto-incrementing data port. K_FONT_PUT streams glyphs through it.
+VREG_FONT_LO       = $FE62         ; font byte index low
+VREG_FONT_HI       = $FE63         ; font byte index high
+VREG_FONT_DATA     = $FE64         ; font data port; auto-increments
+; Sprite 16, the pointer (the topmost of the 17 sprites at $FE65 + 6n).
+SPR16_X_LO         = $FEC5         ; X bits 7-0
+SPR16_X_HI         = $FEC6         ; bits 1-0 X bits 9-8; bits 7-2 size/magnify
+SPR16_Y_LO         = $FEC7         ; Y bits 7-0
+SPR16_Y_HI         = $FEC8         ; bits 1-0 Y bits 9-8; bit 6 bitmap; bit 7 enable
+SPR_ENABLE         = $80           ; Y high byte bit 7
 RASTER_IRQ_ACK     = $81           ; acknowledge and stay enabled
 TIMER_PENDING      = $80           ; reading TIMER_IRQ_ACK: bit 7 = the timer is pulling IRQ
 
