@@ -3,8 +3,8 @@
 ; ================================================================
 ; Filename:     kernel.asm
 ; Author:       Brian Gentry
-; Date:         2026-10-02
-; Version:      4.4
+; Date:         2026-11-30
+; Version:      4.5
 ; Assembler:    ca65
 ;
 ; Description:  Machine language monitor for MFC 6502 system
@@ -15,10 +15,10 @@
 ; MEMORY USAGE SUMMARY
 ; ================================================================
 ; ROM (Reserved):  $F000-$FFFF (4096 bytes)
-; ROM (Used):      1625 bytes of the 4 KB window
-;   CODE segment:  $F000-$F610 (1553 bytes)
+; ROM (Used):      2935 bytes of the 4 KB window (CODE + JUMPS + VECS)
+;   CODE segment:  $F000-$FB16 (2839 bytes); 745 free below IORESV
 ;   IORESV segment:$FE00-$FEFF (256 bytes) - reserved I/O page (shadowed by host)
-;   JUMPS segment: $FF00-$FF44 (69 bytes) - kernel API jump table (23 entries)
+;   JUMPS segment: $FF00-$FF59 (90 bytes) - kernel API jump table (30 entries)
 ;   VECS segment:  $FFFA-$FFFF (6 bytes)  - NMI/RESET/IRQ vectors
 ;
 ; Zero Page:    placed above EhBASIC's $00-$13 and below its ~$5B-$FF (~21 bytes used)
@@ -26,11 +26,13 @@
 ;               $35-$39 decimal workspace
 ;   (free):     $1C-$20 (former scroll vars) and $29-$34 (former hex table)
 ;
-; RAM Usage:    $0200-$02DD
+; RAM Usage:    $0200-$02F4
 ;   Cmd buffer: $0200-$024F (80 bytes) - overlaps BASIC's page-2 area,
 ;               but the monitor and BASIC never run concurrently
 ;   Variables:  $0269-$028D - relocated above BASIC's $0200-$0268
 ;   Last cmd:   $028E-$02DD (80 bytes)
+;   Boot:       $02E0-$02E8 - the boot chime and boot report
+;   Pointer:    $02E9-$02F4 - pointer, cell rectangle and GUI_RETURN
 ;
 ; Stack:        $0100-$01FF (256 bytes)
 ; Screen:       not in the 64K map. The 80x25 CP437 character and colour planes
@@ -280,6 +282,25 @@
 ;                   and only a pending TIMER advances the jiffy -- it used to assume
 ;                   every interrupt was one. K_RASTER_IRQ ($FF45) installs a handler
 ;                   (A/X) and enables the interrupt, or with 0 disables it.
+; 2026-11-30  v4.5  The graphical desktop's kernel set, promoted whole: six entries
+;                   appended after K_RASTER_IRQ, so every earlier address stands.
+;                   K_PTR_POLL ($FF48) keeps one pointer model (PTR_X/PTR_Y/PTR_BTN,
+;                   page 2) fed by the mouse while capture reads back and by the held
+;                   keys at KEY_STATE otherwise, and moves sprite 16 to it; it touches
+;                   no zero page, so a raster handler can call it. K_PTR_SHOW ($FF4B)
+;                   turns sprite 16, the capture bit and PTR_FLAGS's PTR_SHOWN on or
+;                   off. K_CELL_FILL ($FF4E) and K_CELL_BLIT ($FF51) fill or copy the
+;                   CELL_X/Y/W/H rectangle of the cell and colour planes. K_FONT_PUT
+;                   ($FF54) streams glyphs into soft-font RAM. K_DEC_STR ($FF57) is
+;                   K_PRINT_DEC into memory, for a screen that is not text.
+;                   NMI: STOP clears GUI_RETURN, and when PTR_SHOWN is set it also
+;                   turns the raster interrupt off, clears the screen (ROM font, set 0,
+;                   sprites off), releases capture and enters the monitor with its
+;                   banner; any other program's screen is left as it was. RESET now
+;                   clears page 2 up to GUI_RETURN ($0200-$02F4), so the pointer state
+;                   and the relaunch flag start at 0. COMPUTE_CELL shares a new
+;                   ROW_X80 with the rectangle routines, and PRINT_DEC shares its
+;                   value copy (DEC32_LOAD) with K_DEC_STR.
 ; 2026-10-02  v4.4  CPU_SPEED ($FED4), the clock's slow switch: write 1 and the
 ;                   machine runs at 1 MHz, timer and display still in real time, for
 ;                   software that times itself in cycles (S.A.M.). RESET clears it --
@@ -483,10 +504,13 @@ RNG_SEED_OK:
     LDA #>RASTER_NOP
     STA RASTER_VEC+1
 
-    ; Initialize monitor variables and state: clear $0200-$02E9 (234 bytes). Counts
+    ; Initialize monitor variables and state: clear $0200-$02F4 (245 bytes). Counts
     ; down to 1 against a base one lower, because X starts above $7F -- the loop
-    ; this replaced tested BPL and so ran once, clearing only $02E9.
-    LDX #$EA
+    ; this replaced tested BPL and so ran once, clearing only $02E9. The top of the
+    ; range is GUI_RETURN ($02F4): a relaunch flag left set before a reset would
+    ; otherwise send the next program's quit back into the desktop. The pointer and
+    ; rectangle state below it ($02E9-$02F3) starts clean with it.
+    LDX #<(GUI_RETURN - $01FF)
 
 CLEAR_MON_VAR_LOOP:
     STZ $01FF,X                 ; $0200 + X - 1
@@ -692,50 +716,59 @@ HEX_QUAD_ERROR:
 ; ================================================================
 
 ; Compute the linear cell index for the logical cursor: cell = CURSOR_Y*80 + X.
-; Result in VID_CELL_LO/HI. Uses A and the VID_TMP scratch only (X/Y preserved,
-; so it is safe to call from PRINT_CHAR which must preserve Y for PRINT_MESSAGE).
-; 80 = 64 + 16, so Y*80 = (Y<<6) + (Y<<4): build Y<<4, copy it, shift on to Y<<6,
-; then add the saved Y<<4 and finally CURSOR_X.
+; Result in VID_CELL_LO/HI. Uses A and VID_TMP_LO only (X/Y preserved, so it is
+; safe to call from PRINT_CHAR which must preserve Y for PRINT_MESSAGE).
 COMPUTE_CELL:
     LDA CURSOR_Y
+    JSR ROW_X80
+    LDA CURSOR_X
+    BRA CELL_ADD_COL
+
+; The top-left cell of the K_CELL_FILL / K_CELL_BLIT rectangle:
+; VID_CELL = CELL_Y*80 + CELL_X. Uses A and VID_TMP_LO; preserves X/Y.
+CELL_START:
+    LDA CELL_Y
+    JSR ROW_X80
+    LDA CELL_X
+    ; fall through
+; VID_CELL += A (a column). Uses A only.
+CELL_ADD_COL:
+    CLC
+    ADC VID_CELL_LO
+    STA VID_CELL_LO
+    BCC @ok
+    INC VID_CELL_HI
+@ok:
+    RTS
+
+; VID_CELL = A * 80, for a row A of 0-51. 80 = 5 * 16, and row*5 still fits a
+; byte, so: row*4 + row, then four 16-bit doublings. Uses A and VID_TMP_LO;
+; preserves X/Y.
+ROW_X80:
+    STA VID_TMP_LO
+    ASL A                       ; *2
+    ASL A                       ; *4
+    CLC
+    ADC VID_TMP_LO              ; *5
     STA VID_CELL_LO
     STZ VID_CELL_HI
-    ASL VID_CELL_LO             ; *2
+    ASL VID_CELL_LO             ; *10
     ROL VID_CELL_HI
-    ASL VID_CELL_LO             ; *4
+    ASL VID_CELL_LO             ; *20
     ROL VID_CELL_HI
-    ASL VID_CELL_LO             ; *8
+    ASL VID_CELL_LO             ; *40
     ROL VID_CELL_HI
-    ASL VID_CELL_LO             ; *16  (= Y<<4)
+    ASL VID_CELL_LO             ; *80
     ROL VID_CELL_HI
-    LDA VID_CELL_LO             ; save Y*16
-    STA VID_TMP_LO
-    LDA VID_CELL_HI
-    STA VID_TMP_HI
-    ASL VID_CELL_LO             ; *32
-    ROL VID_CELL_HI
-    ASL VID_CELL_LO             ; *64  (= Y<<6)
-    ROL VID_CELL_HI
-    CLC                         ; Y*64 + Y*16 = Y*80
-    LDA VID_CELL_LO
-    ADC VID_TMP_LO
-    STA VID_CELL_LO
-    LDA VID_CELL_HI
-    ADC VID_TMP_HI
-    STA VID_CELL_HI
-    CLC                         ; + CURSOR_X
-    LDA VID_CELL_LO
-    ADC CURSOR_X
-    STA VID_CELL_LO
-    LDA VID_CELL_HI
-    ADC #$00
-    STA VID_CELL_HI
     RTS
 
 ; Point the data-port cell index (VREG_ADDR) at the logical cursor cell so the
 ; next VREG_CHAR write lands there. Preserves X/Y.
 SET_VREG_ADDR:
     JSR COMPUTE_CELL
+    ; fall through
+; Point VREG_ADDR at VID_CELL. Uses A only.
+CELL_SEEK:
     LDA VID_CELL_LO
     STA VREG_ADDR_LO
     LDA VID_CELL_HI
@@ -1499,18 +1532,9 @@ MULT10_OVERFLOW:
 ; Method: bit-serial divide-by-10, pushing digits onto the stack, then padding
 ;         to the field width and emitting them high-to-low.
 PRINT_DEC:
-    STA JUMP_VECTOR             ; source pointer for the copy
-    STX JUMP_VECTOR+1
     PHY                         ; save the field width
-    LDY #$00
-@cp:
-    LDA (JUMP_VECTOR),Y         ; copy the value into the workspace (destructive divide)
-    STA DEC32_VAL,Y
-    INY
-    CPY #$04
-    BNE @cp
+    JSR DEC32_LOAD
     PLY                         ; restore the field width
-    STZ DEC32_CNT
 @gen:
     JSR DIV10_32                ; A = next decimal digit (low first); value /= 10
     ORA #'0'
@@ -1534,6 +1558,58 @@ PRINT_DEC:
     JSR PRINT_CHAR
     DEC DEC32_CNT
     BNE @emit
+    RTS
+
+; DEC32_LOAD - copy the 4-byte value at A/X into DEC32_VAL (the divide is
+; destructive) and zero DEC32_CNT. Shared by PRINT_DEC and DEC_STR. Uses A, Y and
+; JUMP_VECTOR.
+DEC32_LOAD:
+    STA JUMP_VECTOR
+    STX JUMP_VECTOR+1
+    LDY #$00
+@cp:
+    LDA (JUMP_VECTOR),Y
+    STA DEC32_VAL,Y
+    INY
+    CPY #$04
+    BNE @cp
+    STZ DEC32_CNT
+    RTS
+
+; ================================================================
+; DEC_STR - a 32-bit value as a decimal string in memory (ABI $FF57)
+; ================================================================
+; In:  A/X = pointer to a 4-byte little-endian value
+;      MON_MSG_PTR ($16-$17) = where the string goes (11 bytes is always enough)
+; Out: NUL-terminated digits at (MON_MSG_PTR), leading zeros suppressed (0 is
+;      "0"); Y = the digit count, not counting the NUL
+; Modifies: A, X, Y, JUMP_VECTOR and the $35-$39 decimal workspace. MON_MSG_PTR
+;      is left as it was.
+; K_PRINT_DEC's twin for a display that is not the text screen. It cannot share
+; PRINT_DEC's digit loop -- that pushes the digits on the stack, so a subroutine
+; generating them would return with them under its own return address -- but it
+; shares the copy and DIV10_32.
+DEC_STR:
+    JSR DEC32_LOAD
+@gen:
+    JSR DIV10_32                ; A = next digit, low first
+    ORA #'0'
+    PHA
+    INC DEC32_CNT
+    LDA DEC32_VAL
+    ORA DEC32_VAL+1
+    ORA DEC32_VAL+2
+    ORA DEC32_VAL+3
+    BNE @gen
+    LDY #$00
+@pop:
+    PLA                         ; high digit first
+    STA (MON_MSG_PTR_LO),Y
+    INY
+    CPY DEC32_CNT
+    BNE @pop
+    LDA #$00
+    STA (MON_MSG_PTR_LO),Y      ; the terminator; Y stays the length
     RTS
 
 ; DIV10_32 - divide DEC32_VAL (32-bit) by 10 in place; remainder -> A. Clobbers X.
@@ -1734,6 +1810,30 @@ NMI_HANDLER_BREAK:
     STZ PAGE_IN_BREAK           ; STOP pressed AT a --MORE-- prompt skipped the
                                 ;   clear after HANDLE_PAGE_BREAK, which left the
                                 ;   pager permanently disabled system-wide
+    STZ GUI_RETURN              ; Q from the monitor lands at ']', never in a
+                                ;   relaunched desktop
+    ; A program that showed the pointer (K_PTR_SHOW) owns the screen: its cell plane
+    ; holds pixel tiles in a soft font, and its raster handler may sit in the module
+    ; window this break is about to unmap. Turn the raster interrupt off first, so no
+    ; band handler can run again or race the clear, then give the monitor a readable
+    ; text screen -- ROM font, set 0, sprites off, default colours -- and hand the
+    ; host its cursor back. Gated on PTR_SHOWN, not MOUSE_CTL, because capture
+    ; reads 0 with no host pointer attached while the screen is still the GUI's.
+    ; Any other program keeps today's behaviour: its screen is left as it was.
+    LDA PTR_FLAGS
+    AND #PTR_SHOWN
+    BEQ @text
+    LDA #$00
+    TAX
+    JSR RASTER_IRQ              ; raster off, RASTER_VEC back to RASTER_NOP
+    JSR CLEAR_SCREEN
+    STZ MOUSE_CTL               ; release capture
+    STZ PTR_FLAGS               ; the pointer is gone with the screen
+    LDA #MON_BANK
+    STA MODULE_BANK
+    CLI
+    JMP MON_ENTRY_COLD          ; the banner, on the cleared screen
+@text:
     ; The monitor itself is bank MON_BANK now, so break-in maps it rather than
     ; unmapping whatever was there. That is also what makes STOP reliable: a program
     ; that scribbles on MODULE_BANK cannot lock you out of the monitor,
@@ -2046,7 +2146,7 @@ BOOT_BYTES:
     JSR PRINT_MSG_AY
     JMP BOOT_PAUSE
 
-MSG_BOOT_HDR:    .BYTE "MFC 6502 KERNEL 4.4", $0D, 0
+MSG_BOOT_HDR:    .BYTE "MFC 6502 KERNEL 4.5", $0D, 0
 MSG_BOOT_CODE:   .BYTE "  CODE segment loaded at  $", 0
 MSG_BOOT_JUMPS:  .BYTE "  JUMPS segment loaded at $", 0
 MSG_BOOT_VECS:   .BYTE "  VECS segment loaded at  $", 0
@@ -2092,6 +2192,298 @@ GET_JIFFIES:
     LDA JIFFY_LO
     LDX JIFFY_HI
     PLP                         ; restore interrupt state
+    RTS
+
+; ================================================================
+; POINTER, CELL-RECTANGLE AND FONT ROUTINES ($FF48-$FF54)
+; ================================================================
+; One related set, promoted whole for the graphical desktop (docs/gui_os_design.md,
+; Question 4) but usable by any program: one pointer model fed by the mouse or the
+; keyboard and drawn as sprite 16, rectangle fills and copies on the cell plane,
+; and glyph uploads into soft-font RAM.
+
+;; PTR_POLL ($FF48) - update the pointer and move sprite 16 to it.
+;;
+;; In:  nothing
+;; Out: PTR_X, PTR_Y, PTR_BTN updated; sprite 16's position = PTR_X, PTR_Y (its
+;;      size, magnify, bitmap and enable bits are kept)
+;; Modifies: A, X, Y. No zero page at all, so it is safe in a raster handler:
+;;      the IRQ handler saves A, X and Y around one, and the interrupted program
+;;      finds every zero-page byte as it left it.
+;;
+;; Two feeders, one model. While MOUSE_CTL reads capture back (a host pointer is
+;; attached and K_PTR_SHOW claimed it) the position and buttons are the mouse's.
+;; Otherwise the held keys at KEY_STATE drive it: the arrows move it, Fire is
+;; button 1 and Button 2 is button 2. Holding a direction steps 1 pixel a call for
+;; four calls, then 2, ... up to 8 (PTR_RAMP / 4 + 1); letting go of every arrow
+;; starts the ramp again, so a small target is reached by tapping. X is clamped
+;; to 0-639 and Y to 0-399.
+PTR_POLL:
+    LDA MOUSE_CTL
+    AND #MOUSE_CAPTURE
+    BEQ @keys
+    LDA MOUSE_X_LO              ; latches X_HI and Y: one coherent position
+    STA PTR_X
+    LDA MOUSE_X_HI
+    STA PTR_X+1
+    LDA MOUSE_Y_LO
+    STA PTR_Y
+    LDA MOUSE_Y_HI
+    STA PTR_Y+1
+    LDA MOUSE_BTN
+    STA PTR_BTN
+    STZ PTR_RAMP
+    BRA @sprite
+@keys:
+    LDA KEY_STATE               ; b4 Fire, b5 Button 2 -> PTR_BTN b0, b1
+    LSR A
+    LSR A
+    LSR A
+    LSR A
+    AND #$03
+    STA PTR_BTN
+    LDA KEY_STATE
+    AND #$0F                    ; any arrow held?
+    BNE @held
+    STZ PTR_RAMP
+    BRA @sprite
+@held:
+    LDA PTR_RAMP                ; Y = this call's step, 1-8
+    LSR A
+    LSR A
+    INC A
+    TAY
+    LDA PTR_RAMP
+    CMP #PTR_RAMP_MAX
+    BCS @step
+    INC PTR_RAMP
+@step:                          ; one pixel per pass, Y passes, each axis clamped
+    LDA KEY_STATE               ; b0 up, b1 down, b2 left, b3 right
+    LSR A
+    PHA
+    BCC @noup
+    LDX #PTR_Y-PTR_X
+    JSR PTR_DEC
+@noup:
+    PLA
+    LSR A
+    PHA
+    BCC @nodown
+    LDX #PTR_Y-PTR_X
+    JSR PTR_INC
+@nodown:
+    PLA
+    LSR A
+    PHA
+    BCC @noleft
+    LDX #0
+    JSR PTR_DEC
+@noleft:
+    PLA
+    LSR A
+    BCC @noright
+    LDX #0
+    JSR PTR_INC
+@noright:
+    DEY
+    BNE @step
+@sprite:
+    LDA PTR_X
+    STA SPR16_X_LO
+    LDA SPR16_X_HI              ; keep size and magnify
+    AND #$FC
+    ORA PTR_X+1
+    STA SPR16_X_HI
+    LDA PTR_Y
+    STA SPR16_Y_LO
+    LDA SPR16_Y_HI              ; keep size, magnify, bitmap and enable
+    AND #$FC
+    ORA PTR_Y+1
+    STA SPR16_Y_HI
+    RTS
+
+; One axis of the pointer (X = 0 for PTR_X, 2 for PTR_Y) down a pixel, not below
+; 0, or up a pixel, not past PTR_MAX. Uses A only.
+PTR_DEC:
+    LDA PTR_X,X
+    BNE @lo
+    LDA PTR_X+1,X
+    BEQ @out                    ; at 0 already
+    DEC PTR_X+1,X
+@lo:
+    DEC PTR_X,X
+@out:
+    RTS
+
+PTR_INC:
+    LDA PTR_X,X                 ; C set if the axis is at or past its maximum
+    CMP PTR_MAX,X
+    LDA PTR_X+1,X
+    SBC PTR_MAX+1,X
+    BCS @out
+    INC PTR_X,X
+    BNE @out
+    INC PTR_X+1,X
+@out:
+    RTS
+
+PTR_MAX:
+    .WORD 639, 399              ; indexed like PTR_X / PTR_Y
+
+;; PTR_SHOW ($FF4B) - show or hide the pointer.
+;;
+;; In:  A = 0 hide, anything else show
+;; Out: sprite 16's enable bit, MOUSE_CTL's capture bit and PTR_FLAGS's
+;;      PTR_SHOWN bit all set (show) or all clear (hide)
+;; Modifies: A. Preserves X and Y.
+;;
+;; Claiming capture is what makes K_PTR_POLL follow the host mouse; with no host
+;; pointer attached the capture bit is not kept and the keyboard drives it. The
+;; caller loads sprite 16's picture (pattern slot, bitmap bit) itself. PTR_SHOWN is
+;; what tells the STOP key a program owns the screen and it must be cleared.
+PTR_SHOW:
+    PHP
+    SEI                         ; a raster handler's K_PTR_POLL also rewrites Y_HI
+    CMP #$00
+    BEQ @hide
+    LDA SPR16_Y_HI
+    ORA #SPR_ENABLE
+    STA SPR16_Y_HI
+    LDA #MOUSE_CAPTURE
+    STA MOUSE_CTL
+    LDA PTR_FLAGS
+    ORA #PTR_SHOWN
+    BRA @flags
+@hide:
+    LDA SPR16_Y_HI
+    AND #<~SPR_ENABLE
+    STA SPR16_Y_HI
+    STZ MOUSE_CTL
+    LDA PTR_FLAGS
+    AND #<~PTR_SHOWN
+@flags:
+    STA PTR_FLAGS
+    PLP
+    RTS
+
+;; CELL_FILL ($FF4E) - fill a rectangle of the screen with one glyph and colour.
+;;
+;; In:  A = glyph, X = attribute; CELL_X, CELL_Y, CELL_W, CELL_H = the rectangle
+;;      (columns 0-79, rows 0-24; it must lie on the screen, as a row that runs
+;;      past column 79 wraps into the next)
+;; Out: those cells hold the glyph in the cell plane and the attribute in the
+;;      colour plane; no other cell changes. CELL_W or CELL_H of 0 writes nothing.
+;; Modifies: A, X, Y, VID_CELL and VID_TMP ($1A-$1D), VREG_ADDR. The attribute
+;;      latch (VREG_ATTR) and the CELL_* block are left as they were.
+CELL_FILL:
+    PHA
+    PHX
+    JSR CELL_START              ; VID_CELL = the top-left cell
+    PLA
+    STA VID_TMP_HI              ; attribute
+    PLA
+    STA VID_TMP_LO              ; glyph
+    LDA CELL_W
+    BEQ @done
+    LDX CELL_H
+    BEQ @done
+@row:
+    JSR CELL_SEEK
+    LDY CELL_W
+    LDA VID_TMP_LO
+@glyph:
+    STA VREG_CHAR               ; (colours the cell from the latch; overwritten next)
+    DEY
+    BNE @glyph
+    JSR CELL_SEEK
+    LDY CELL_W
+    LDA VID_TMP_HI
+@colour:
+    STA VREG_COLOR
+    DEY
+    BNE @colour
+    JSR CELL_NEXT_ROW
+    DEX
+    BNE @row
+@done:
+    RTS
+
+; VID_CELL += 80, the same column one row down. Uses A only.
+CELL_NEXT_ROW:
+    LDA #SCREEN_WIDTH
+    JMP CELL_ADD_COL
+
+;; CELL_BLIT ($FF51) - copy a block of bytes into a rectangle of one plane.
+;;
+;; In:  JUMP_VECTOR ($18-$19) = the source, CELL_W * CELL_H bytes row by row;
+;;      X = 0 glyphs (cell plane), 1 attributes (colour plane);
+;;      CELL_X, CELL_Y, CELL_W, CELL_H = the rectangle, as for K_CELL_FILL
+;; Out: the rectangle holds the source. Glyphs go through VREG_CHAR, which also
+;;      colours each cell from the attribute latch (as K_PRINT_CHAR does); blit
+;;      the attributes after the glyphs to set colours of their own.
+;; Modifies: A, Y, VID_CELL and VID_TMP ($1A-$1D), VREG_ADDR, and JUMP_VECTOR,
+;;      which is left just past the source. Preserves X.
+CELL_BLIT:
+    JSR CELL_START              ; preserves X
+    LDA CELL_W
+    BEQ @done
+    LDA CELL_H
+    BEQ @done
+    STA VID_TMP_HI              ; rows left
+@row:
+    JSR CELL_SEEK
+    LDY #$00
+@byte:
+    LDA (JUMP_VECTOR),Y
+    STA VREG_CHAR,X             ; VREG_COLOR is VREG_CHAR+1: X picks the plane
+    INY
+    CPY CELL_W
+    BNE @byte
+    TYA                         ; the source moves on a row
+    CLC
+    ADC JUMP_VECTOR
+    STA JUMP_VECTOR
+    BCC @next
+    INC JUMP_VECTOR+1
+@next:
+    JSR CELL_NEXT_ROW
+    DEC VID_TMP_HI
+    BNE @row
+@done:
+    RTS
+
+;; FONT_PUT ($FF54) - copy glyphs into soft-font RAM.
+;;
+;; In:  A/X = font byte index (low/high): set * 4096 + glyph * 16 for the first one;
+;;      JUMP_VECTOR ($18-$19) = the source, 16 bytes a glyph, top row first;
+;;      Y = glyph count (0 copies nothing)
+;; Out: Y * 16 bytes written from that index on, through VREG_FONT_DATA
+;; Modifies: A, X, Y, VREG_FONT_LO/HI, and JUMP_VECTOR, which is left just past
+;;      the source.
+FONT_PUT:
+    STA VREG_FONT_LO
+    STX VREG_FONT_HI
+    TYA
+    BEQ @done
+    TAX                         ; X = glyphs left
+@glyph:
+    LDY #$00
+@byte:
+    LDA (JUMP_VECTOR),Y
+    STA VREG_FONT_DATA          ; auto-increments, across glyphs too
+    INY
+    CPY #16
+    BNE @byte
+    TYA
+    CLC
+    ADC JUMP_VECTOR
+    STA JUMP_VECTOR
+    BCC @next
+    INC JUMP_VECTOR+1
+@next:
+    DEX
+    BNE @glyph
+@done:
     RTS
 
 ; (The boot sign-on lives in the DOS shell now -- see _DOS_SPLASH in dos.asm.)
@@ -2218,6 +2610,12 @@ K_HEX_PAIR:      JMP HEX_PAIR_TO_BYTE   ; $FF3C - 2 hex digits -> byte (K_PARSE_
 K_PARSE_DEC_VAL: JMP PARSE_DECIMAL_VALUE; $FF3F - decimal digits -> DEC_RESULT, no side effects
 K_WAIT_FRAME:    JMP WAIT_FRAME         ; $FF42 - block until the next frame boundary
 K_RASTER_IRQ:    JMP RASTER_IRQ         ; $FF45 - install (A/X) or remove (0) a raster handler
+K_PTR_POLL:      JMP PTR_POLL           ; $FF48 - update the pointer (mouse or keys), move sprite 16
+K_PTR_SHOW:      JMP PTR_SHOW           ; $FF4B - A=0 hide, else show the pointer (and claim capture)
+K_CELL_FILL:     JMP CELL_FILL          ; $FF4E - A=glyph, X=attr into the CELL_X..CELL_H rectangle
+K_CELL_BLIT:     JMP CELL_BLIT          ; $FF51 - (JUMP_VECTOR) into the rectangle; X=0 glyphs, 1 colours
+K_FONT_PUT:      JMP FONT_PUT           ; $FF54 - Y glyphs from (JUMP_VECTOR) to font byte index A/X
+K_DEC_STR:       JMP DEC_STR            ; $FF57 - 32-bit value at A/X -> decimal string at (MON_MSG_PTR)
 ; ================================================================
 ; RESET VECTORS
 ; ================================================================

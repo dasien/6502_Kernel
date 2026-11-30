@@ -279,7 +279,14 @@ because the two never run at the same time.
 | `$02E0-$02E2` | Kernel | the boot chime's player: `CHIME_ON`, `CHIME_IDX`, `CHIME_WAIT` (see "The boot chime") |
 | `$02E3-$02E6` | Kernel | `BOOT_NUM`, the boot report's 32-bit counter |
 | `$02E7-$02E8` | Kernel | `BOOT_TIMED`, `BOOT_UNTIL`: the boot report's pacing |
-| `$02E9-$02FF` | free | available system RAM |
+| `$02E9-$02EA` | Kernel | `PTR_X`, the pointer's X, 0-639 (`K_PTR_POLL`) |
+| `$02EB-$02EC` | Kernel | `PTR_Y`, the pointer's Y, 0-399 |
+| `$02ED` | Kernel | `PTR_BTN`, held buttons: bit 0 button 1, bit 1 button 2, bit 2 middle |
+| `$02EE` | Kernel | `PTR_RAMP`, the keyboard pointer's acceleration |
+| `$02EF` | Kernel | `PTR_FLAGS`, bit 0 `PTR_SHOWN`: `K_PTR_SHOW` turned the pointer on (gates the STOP-key clear) |
+| `$02F0-$02F3` | Kernel | `CELL_X`, `CELL_Y`, `CELL_W`, `CELL_H`: the rectangle `K_CELL_FILL` and `K_CELL_BLIT` work on |
+| `$02F4` | Kernel | `GUI_RETURN`, non-zero: quitting a program relaunches the desktop. STOP and RESET clear it |
+| `$02F5-$02FF` | free | available system RAM |
 | `$0300-$03BD` | DOS | the DOS's workspace (`dos.asm`): mount state, the open file, the config reader |
 
 #### Monitor variables (`$0269-$028D`)
@@ -547,11 +554,11 @@ input rather than misbehaving. `programs/kpanic/glue.s` shows the accessor.
 
 | Segment | Range | Purpose |
 |---------|-------|---------|
-| `CODE` | `$F000-$F61C` (1565 B) | BIOS code and data |
+| `CODE` | `$F000-$FB16` (2839 B) | BIOS code and data |
 | `IORESV` | `$FE00-$FEFF` (256 B) | Reserved I/O page (PIA + `MODULE_BANK` + VIC + SID) |
-| `JUMPS` | `$FF00-$FF47` (72 B) | Kernel API jump table (24 entries) |
+| `JUMPS` | `$FF00-$FF59` (90 B) | Kernel API jump table (30 entries) |
 | `VECS` | `$FFFA-$FFFF` (6 B) | Interrupt/reset vectors |
-| (free) | `$F61D-$FDFF` | ~2.0 KB unused |
+| (free) | `$FB17-$FDFF` | 745 B unused |
 
 #### Kernel API jump table (`$FF00`)
 
@@ -581,6 +588,12 @@ input rather than misbehaving. `programs/kpanic/glue.s` shows the accessor.
 | `$FF3F` | `K_PARSE_DEC_VAL` | `PARSE_DECIMAL_VALUE` — parse a decimal value |
 | `$FF42` | `K_WAIT_FRAME` | `WAIT_FRAME` — block until the VIC frame counter at `$FECD` changes; returns the new frame in A, preserves X and Y |
 | `$FF45` | `K_RASTER_IRQ` | `RASTER_IRQ` — A/X = a raster-interrupt handler (ends in RTS): install it and enable the interrupt; 0 disables it. Set the compare line first. Preserves Y |
+| `$FF48` | `K_PTR_POLL` | `PTR_POLL` — no input; updates `PTR_X`, `PTR_Y`, `PTR_BTN` from the mouse (while `MOUSE_CTL` reads capture back) or the held keys at `KEY_STATE`, and moves sprite 16 there. Clobbers A, X, Y; no zero page |
+| `$FF4B` | `K_PTR_SHOW` | `PTR_SHOW` — A = 0 hides, anything else shows: sprite 16's enable bit, `MOUSE_CTL` capture and `PTR_FLAGS` `PTR_SHOWN`, together. Clobbers A; preserves X, Y |
+| `$FF4E` | `K_CELL_FILL` | `CELL_FILL` — A = glyph, X = attribute; fills the `CELL_X`/`CELL_Y`/`CELL_W`/`CELL_H` rectangle of the cell and colour planes. Clobbers A, X, Y, `$1A-$1D` |
+| `$FF51` | `K_CELL_BLIT` | `CELL_BLIT` — `JUMP_VECTOR` (`$18-$19`) = source, `CELL_W` x `CELL_H` bytes; X = 0 glyphs, 1 colours; copies it into the rectangle. Clobbers A, Y, `$1A-$1D`, advances `JUMP_VECTOR`; preserves X |
+| `$FF54` | `K_FONT_PUT` | `FONT_PUT` — A/X = font byte index, `JUMP_VECTOR` = source, Y = glyph count; writes Y x 16 bytes into soft-font RAM. Clobbers A, X, Y, advances `JUMP_VECTOR` |
+| `$FF57` | `K_DEC_STR` | `DEC_STR` — A/X = pointer to a 32-bit value, `MON_MSG_PTR` (`$16-$17`) = destination; writes the NUL-terminated decimal digits there, Y = their count. Clobbers A, X, Y, `JUMP_VECTOR`, `$35-$39` |
 
 The jump table is also the module ABI. A ROM module reaches kernel services only
 through these entries, so it is independent of where the kernel's internal
@@ -642,9 +655,9 @@ chime plays out first, then one line every half second, then a half second's hol
 screen, so the DOS signs on to a blank screen as it always did:
 
 ```
-MFC 6502 KERNEL 4.4
-  CODE segment loaded at  $F000-$F945 (2374 bytes)
-  JUMPS segment loaded at $FF00-$FF47 (72 bytes)
+MFC 6502 KERNEL 4.5
+  CODE segment loaded at  $F000-$FB16 (2839 bytes)
+  JUMPS segment loaded at $FF00-$FF59 (90 bytes)
   VECS segment loaded at  $FFFA-$FFFF (6 bytes)
   BASIC ROM installed as module bank 1 (16384 bytes)
   FORTH ROM installed as module bank 3 (16384 bytes)
@@ -681,15 +694,15 @@ vectors, with `VEC_IN` and `VEC_OUT` pointing at the keyboard and screen and
 
 | Address | Vector | Handler |
 |---------|--------|---------|
-| `$FFFA-$FFFB` | NMI | `NMI_HANDLER` — STOP key: sets BASIC's `ON NMI` flag if armed, else breaks to the monitor (clearing the pager guard and unmapping any module bank) |
-| `$FFFC-$FFFD` | RESET | `RESET` (power-on entry) |
+| `$FFFA-$FFFB` | NMI | `NMI_HANDLER` — STOP key: sets BASIC's `ON NMI` flag if armed, else breaks to the monitor (clearing the pager guard and `GUI_RETURN`, and mapping the monitor bank). If `PTR_FLAGS` has `PTR_SHOWN` set it first turns the raster interrupt off, clears the screen (ROM font, set 0, sprites off), releases `MOUSE_CTL` capture and clears `PTR_FLAGS`, and the monitor prints its banner; any other program's screen is left as it was |
+| `$FFFC-$FFFD` | RESET | `RESET` (power-on entry); clears page 2 from `$0200` to `GUI_RETURN` (`$02F4`) |
 | `$FFFE-$FFFF` | IRQ | `IRQ_HANDLER` — acknowledges the ~60 Hz timer, advances the `K_GET_JIFFIES` counter, sets BASIC's `ON IRQ` flag if armed |
 
 ### Free RAM for User Programs
 
 - `$45-$5A` is a small free zero-page gap, useful for fast addressing when BASIC
   is not in use.
-- `$02E9-$02FF` is leftover system-variable space; `$0300` up is the DOS's.
+- `$02F5-$02FF` is leftover system-variable space; `$0300` up is the DOS's.
 - `$0800-$87FF` is the main user RAM, 32 KB. Below it, `$0400` holds the `T:` and
   `Z:` page snapshot and `$0500-$07FF` holds the assembler's identifier buffers
   and symbol table, and above it `$8800-$AFFF` is the DOS ROM. When BASIC is
@@ -802,6 +815,12 @@ Two consequences are worth knowing when adding to the kernel.
 | `$FF3F` | `K_PARSE_DEC_VAL` | Parse a decimal value |
 | `$FF42` | `K_WAIT_FRAME` | Block until the next frame begins |
 | `$FF45` | `K_RASTER_IRQ` | Install (A/X) or remove (0) a raster-interrupt handler |
+| `$FF48` | `K_PTR_POLL` | Update the pointer from the mouse or the keys; move sprite 16 |
+| `$FF4B` | `K_PTR_SHOW` | Show (A != 0) or hide (A = 0) the pointer |
+| `$FF4E` | `K_CELL_FILL` | Fill the `CELL_*` rectangle: A = glyph, X = attribute |
+| `$FF51` | `K_CELL_BLIT` | Copy (`JUMP_VECTOR`) into the rectangle; X = 0 glyphs, 1 colours |
+| `$FF54` | `K_FONT_PUT` | Copy Y glyphs from (`JUMP_VECTOR`) to font byte index A/X |
+| `$FF57` | `K_DEC_STR` | 32-bit value at A/X as a decimal string at (`MON_MSG_PTR`); Y = length |
 
 ### Details
 
@@ -904,6 +923,57 @@ internally so the two bytes cannot tear, and the caller's interrupt-enable state
 is preserved. Use it for frame pacing in real-time programs, as a fixed-tick
 accumulator loop, rather than counting instructions, which drifts with host
 speed.
+
+#### Pointer, cell rectangles and fonts
+
+These six are one set, added in kernel 4.5 for the graphical desktop
+(`docs/gui_os_design.md`, Question 4), but nothing in them is specific to it.
+Their state is in page 2 (`$02E9-$02F4`, in the table in Part 2), which RESET
+clears.
+
+| Entry | Reads | Writes | Clobbers |
+|---|---|---|---|
+| `K_PTR_POLL` `$FF48` | `MOUSE_*` or `KEY_STATE`; `PTR_X`, `PTR_Y`, `PTR_RAMP` | `PTR_X`, `PTR_Y`, `PTR_BTN`, `PTR_RAMP`; sprite 16's position bytes | A, X, Y. No zero page |
+| `K_PTR_SHOW` `$FF4B` | A | sprite 16's enable bit, `MOUSE_CTL`, `PTR_FLAGS` | A |
+| `K_CELL_FILL` `$FF4E` | A, X, `CELL_X`-`CELL_H` | the rectangle in both planes | A, X, Y, `$1A-$1D`, `VREG_ADDR` |
+| `K_CELL_BLIT` `$FF51` | X, `JUMP_VECTOR`, `CELL_X`-`CELL_H` | the rectangle in one plane | A, Y, `$1A-$1D`, `VREG_ADDR`; `JUMP_VECTOR` is left past the source |
+| `K_FONT_PUT` `$FF54` | A, X, Y, `JUMP_VECTOR` | Y x 16 bytes of soft-font RAM | A, X, Y, `VREG_FONT_LO/HI`; `JUMP_VECTOR` is left past the source |
+| `K_DEC_STR` `$FF57` | A, X, `MON_MSG_PTR` | the string at (`MON_MSG_PTR`) | A, X, Y (Y returns the length), `JUMP_VECTOR`, `$35-$39` |
+
+`K_PTR_POLL` keeps one pointer for two feeders. While `MOUSE_CTL` reads its capture
+bit back -- a host pointer is attached and `K_PTR_SHOW` claimed it -- the position
+and buttons are the mouse's. Otherwise the held keys drive it: the arrows move it,
+Fire (Space) is button 1 and Button 2 (Left Shift) is button 2. A held direction
+moves 1 pixel a call for four calls, then 2, and so on up to 8; releasing every
+arrow starts the ramp again. X is clamped to 0-639 and Y to 0-399. Sprite 16 is
+moved to the pointer, keeping its size, magnify, bitmap and enable bits; the
+caller loads its picture. It uses no zero page, so a raster handler can call it
+every frame: the IRQ handler saves A, X and Y around the handler, and the program
+it interrupted finds zero page as it left it.
+
+`K_PTR_SHOW` sets or clears three things together: sprite 16's enable bit, the
+`MOUSE_CTL` capture bit (which the host keeps only while a pointer is attached)
+and `PTR_SHOWN` in `PTR_FLAGS`. `PTR_SHOWN` is what tells the STOP key that a
+program owns the screen. STOP then turns the raster interrupt off, clears the
+screen to the ROM font and set 0 with every sprite off, releases capture and
+enters the monitor with its banner. With `PTR_SHOWN` clear, STOP leaves the screen
+as it was, as it always has.
+
+`K_CELL_FILL` and `K_CELL_BLIT` work on the rectangle at `CELL_X`, `CELL_Y`
+(column, row) of `CELL_W` by `CELL_H` cells, which must lie on the 80x25 screen;
+a width or height of 0 writes nothing, and the block is not changed. `K_CELL_FILL`
+writes the glyph and the attribute, and leaves the attribute latch alone. Glyphs
+from `K_CELL_BLIT` go through `VREG_CHAR`, which colours each cell from the
+attribute latch as `K_PRINT_CHAR` does; blit the colours afterwards to set
+colours of their own. Its source is `CELL_W` x `CELL_H` bytes, row by row.
+
+`K_FONT_PUT` takes the font byte index of the first glyph in A (low) and X (high):
+set x 4096 + glyph x 16. The source is 16 bytes a glyph, top row first. Y = 0
+copies nothing.
+
+`K_DEC_STR` is `K_PRINT_DEC` into memory, for a display that is not the text
+screen: leading zeros suppressed, 0 is `"0"`, and the longest, `4294967295`, takes
+11 bytes with the NUL.
 
 ---
 

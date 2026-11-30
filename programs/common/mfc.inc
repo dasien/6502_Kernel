@@ -19,8 +19,8 @@
 .ifndef MFC_INC
 MFC_INC = 1
 
-; ---- kernel ABI, $FF00-$FF41 ----------------------------------------------
-; 24 entries, three bytes each. Call these rather than reaching into the ROM:
+; ---- kernel ABI, $FF00-$FF59 ----------------------------------------------
+; 30 entries, three bytes each. Call these rather than reaching into the ROM:
 ; the addresses are the contract, the routines behind them are not.
 K_PRINT_CHAR       = $FF00      ; A = char -> screen
 K_PRINT_MESSAGE    = $FF03      ; A/Y = null-terminated string
@@ -46,6 +46,29 @@ K_HEX_PAIR         = $FF3C      ; 2 hex digits -> byte
 K_PARSE_DEC_VAL    = $FF3F      ; decimal digits -> DEC_RESULT, no side effects
 K_WAIT_FRAME       = $FF42      ; block until the VIC starts a new frame
 K_RASTER_IRQ       = $FF45      ; A/X = raster-interrupt handler (RTS-ending), 0 = off
+K_PTR_POLL         = $FF48      ; update PTR_X/PTR_Y/PTR_BTN (mouse or keys), move sprite 16
+K_PTR_SHOW         = $FF4B      ; A = 0 hide, else show: sprite 16, capture, PTR_SHOWN
+K_CELL_FILL        = $FF4E      ; A = glyph, X = attribute into the CELL_X..CELL_H rectangle
+K_CELL_BLIT        = $FF51      ; (JUMP_VECTOR) into the rectangle; X = 0 glyphs, 1 colours
+K_FONT_PUT         = $FF54      ; Y glyphs from (JUMP_VECTOR) to font byte index A/X
+K_DEC_STR          = $FF57      ; 32-bit value at A/X -> decimal at (MON_MSG_PTR), Y = length
+
+; The parameters those entries take outside the registers. MON_MSG_PTR and
+; JUMP_VECTOR are two-byte zero-page pointers; the rest is page 2, which RESET
+; clears. docs/architecture.md says what each entry reads, writes and clobbers.
+MON_MSG_PTR_LO     = $16        ; K_DEC_STR's destination ($16-$17)
+JUMP_VECTOR        = $18        ; K_CELL_BLIT's / K_FONT_PUT's source ($18-$19)
+PTR_X              = $02E9      ; pointer X, 2 bytes, 0-639
+PTR_Y              = $02EB      ; pointer Y, 2 bytes, 0-399
+PTR_BTN            = $02ED      ; bit 0 button 1, bit 1 button 2, bit 2 middle
+PTR_RAMP           = $02EE      ; keyboard pointer's acceleration (kernel-owned)
+PTR_FLAGS          = $02EF      ; bit 0 PTR_SHOWN
+CELL_X             = $02F0      ; rectangle: left column
+CELL_Y             = $02F1      ;   top row
+CELL_W             = $02F2      ;   width in cells
+CELL_H             = $02F3      ;   height in rows
+GUI_RETURN         = $02F4      ; non-zero: quitting relaunches the desktop
+PTR_SHOWN          = $01        ; PTR_FLAGS: the pointer is shown
 
 ; ---- DOS ABI, $AF00-$AF23 --------------------------------------------------
 ; The FS_ entries report failure in carry and leave X undefined.
