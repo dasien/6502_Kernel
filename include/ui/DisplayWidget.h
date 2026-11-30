@@ -35,6 +35,11 @@ public:
     void setScale(int factor);
     void setFont(const QFont& font);
 
+    /// The chipset mouse this widget feeds. The widget attaches itself as the
+    /// host pointer source (so the registers stop reading 0) and sets mouse
+    /// tracking so the position follows the host pointer without a button held.
+    void setMouse(Computer::Mouse* mouse);
+
     // Refresh control
     void setRefreshRate(int hz);
     void startRefresh() const;
@@ -66,6 +71,7 @@ protected:
     void mousePressEvent(QMouseEvent* event) override;
     void mouseMoveEvent(QMouseEvent* event) override;
     void mouseReleaseEvent(QMouseEvent* event) override;
+    void wheelEvent(QWheelEvent* event) override;
 
 private:
     /// Map a Qt key to its PIA::kKey* bit, or 0 if it isn't a control key.
@@ -97,6 +103,14 @@ private:
     // Cursor state
     bool show_cursor_;
     QTimer* cursor_timer_;
+
+    // The chipset mouse ($FED5-$FEDB), or null. While the guest has set capture
+    // the sprite is the cursor: no drag-selection, and the host cursor is hidden.
+    Computer::Mouse* mouse_ = nullptr;
+    bool cursor_hidden_ = false;
+    int  wheel_remainder_ = 0;   // sub-step wheel delta (1/8 degree units)
+    void feedMouse(const QMouseEvent* event);   // position and buttons -> the device
+    void syncCaptureCursor();                   // host cursor follows capture
 
     // Text-selection state (mouse drag -> copy). Cells are linear indices
     // (row * kScreenWidth + col) in reading order.

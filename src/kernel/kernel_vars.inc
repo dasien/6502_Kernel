@@ -219,6 +219,16 @@ VREG_PAL_DATA      = $FECC         ; palette data port (auto-increments)
 VREG_FRAME         = $FECD
 VREG_RASTER_CTL    = $FED3         ; raster IRQ: R bit7 pending/bit0 enabled; W bit0 enable, bit7 ack
 CPU_SPEED          = $FED4         ; clock: R/W bit 0, 0 = 4 MHz, 1 = 1 MHz (TimingCircuit)
+; Mouse (Mouse): the host pointer, absolute, in nominal pixels. Reading MOUSE_X_LO
+; latches X-high and Y so the three read as a coherent pair. With no host pointer
+; every register, MOUSE_CTL included, reads 0.
+MOUSE_X_LO         = $FED5         ; X bits 7-0 (0-639); read latches X_HI, Y
+MOUSE_X_HI         = $FED6         ; X bits 9-8, from the latch
+MOUSE_Y_LO         = $FED7         ; Y bits 7-0 (0-399), from the latch
+MOUSE_Y_HI         = $FED8         ; Y bit 8, from the latch
+MOUSE_BTN          = $FED9         ; bit 0 left, 1 right, 2 middle, held now
+MOUSE_WHEEL        = $FEDA         ; wrapping wheel-step counter; reading does not clear
+MOUSE_CTL          = $FEDB         ; bit 0 capture (guest owns the mouse); reads 0 with no host pointer
 RASTER_IRQ_ACK     = $81           ; acknowledge and stay enabled
 TIMER_PENDING      = $80           ; reading TIMER_IRQ_ACK: bit 7 = the timer is pulling IRQ
 

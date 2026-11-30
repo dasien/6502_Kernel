@@ -6,6 +6,7 @@
 #include "DisplayWidget.h"
 #include "Cp437Font.h"
 #include "computer/PIA.h"   // kKey* bit definitions for the live key-state port
+#include "computer/Mouse.h"
 #include "host/LatencyProbe.h"
 #include <QImage>
 #include <QPainter>
@@ -15,6 +16,7 @@
 #include <QFocusEvent>
 #include <QGuiApplication>
 #include <QClipboard>
+#include <QWheelEvent>
 #include <algorithm>
 #include <cstdio>
 
@@ -95,6 +97,17 @@ void DisplayWidget::setScale(int factor)
     // Native cell is 8x16 (classic VGA 80x25). Zoom multiplies both; the glyph
     // blit nearest-neighbor scales into the cell, so integer factors stay crisp.
     setCharacterSize(8 * factor, 16 * factor);
+}
+
+void DisplayWidget::setMouse(Computer::Mouse* mouse)
+{
+    if (mouse_)
+        mouse_->setSourceAttached(false);
+    mouse_ = mouse;
+    if (mouse_)
+        mouse_->setSourceAttached(true);
+    setMouseTracking(mouse_ != nullptr);
+    syncCaptureCursor();
 }
 
 void DisplayWidget::setFont(const QFont& font)
@@ -269,6 +282,7 @@ void DisplayWidget::resizeEvent(QResizeEvent* event)
 
 void DisplayWidget::refreshDisplay()
 {
+    syncCaptureCursor();
     if (video_chip_ && (video_chip_->isDirty() || needs_full_redraw_))
     {
         update();
@@ -714,8 +728,59 @@ QString DisplayWidget::selectionText() const
     return out;
 }
 
+// The guest owns the pointer while MOUSE_CTL capture is set: its sprite is the
+// cursor, so the host's is hidden and left-drag no longer selects text.
+void DisplayWidget::syncCaptureCursor()
+{
+    const bool captured = mouse_ && mouse_->captured();
+    if (captured == cursor_hidden_) return;
+    cursor_hidden_ = captured;
+    if (captured)
+    {
+        setCursor(Qt::BlankCursor);
+        if (has_selection_ || selecting_)
+        {
+            has_selection_ = false;
+            selecting_ = false;
+            update();
+        }
+    }
+    else
+    {
+        unsetCursor();
+    }
+}
+
+// Widget pixels -> nominal 640x400 pixels. The cell is (8*zoom) x (16*zoom), so
+// the zoom is char_width_/8; the device clamps to the grid.
+void DisplayWidget::feedMouse(const QMouseEvent* event)
+{
+    if (!mouse_) return;
+    const int zoom = std::max(1, char_width_ / 8);
+    const QPoint pos = event->position().toPoint();
+    mouse_->setPosition(pos.x() / zoom, pos.y() / zoom);
+    uint8_t buttons = 0;
+    if (event->buttons() & Qt::LeftButton)   buttons |= Computer::Mouse::kButtonLeft;
+    if (event->buttons() & Qt::RightButton)  buttons |= Computer::Mouse::kButtonRight;
+    if (event->buttons() & Qt::MiddleButton) buttons |= Computer::Mouse::kButtonMiddle;
+    mouse_->setButtons(buttons);
+}
+
+void DisplayWidget::wheelEvent(QWheelEvent* event)
+{
+    if (!mouse_) { QWidget::wheelEvent(event); return; }
+    wheel_remainder_ += event->angleDelta().y();
+    const int steps = wheel_remainder_ / 120;       // one notch is 120 units
+    wheel_remainder_ -= steps * 120;
+    if (steps != 0) mouse_->addWheel(steps);
+    event->accept();
+}
+
 void DisplayWidget::mousePressEvent(QMouseEvent* event)
 {
+    feedMouse(event);
+    syncCaptureCursor();
+    if (cursor_hidden_) { event->accept(); return; }
     if (event->button() != Qt::LeftButton) { QWidget::mousePressEvent(event); return; }
     selecting_ = true;
     has_selection_ = true;
@@ -725,6 +790,7 @@ void DisplayWidget::mousePressEvent(QMouseEvent* event)
 
 void DisplayWidget::mouseMoveEvent(QMouseEvent* event)
 {
+    feedMouse(event);
     if (!selecting_) { QWidget::mouseMoveEvent(event); return; }
     sel_cursor_cell_ = cellIndexAt(event->pos());
     update();
@@ -732,6 +798,7 @@ void DisplayWidget::mouseMoveEvent(QMouseEvent* event)
 
 void DisplayWidget::mouseReleaseEvent(QMouseEvent* event)
 {
+    feedMouse(event);
     if (!selecting_) { QWidget::mouseReleaseEvent(event); return; }
     selecting_ = false;
     sel_cursor_cell_ = cellIndexAt(event->pos());

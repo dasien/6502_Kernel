@@ -177,4 +177,16 @@ CPU_SPEED          = $FED4      ; R/W bit 0: 0 = 4 MHz, 1 = 1 MHz
 CPU_FULL           = $00
 CPU_SLOW           = $01
 
+; The mouse: the host pointer, absolute, in nominal pixels (X 0-639, Y 0-399).
+; Reading MOUSE_X_LO latches X-high and Y so the three read as a coherent pair.
+; With no host pointer (console build, headless harness) every register, MOUSE_CTL
+; included, reads 0, even after capture is written: use the keyboard then.
+MOUSE_X_LO         = $FED5      ; X bits 7-0; read latches X_HI, Y
+MOUSE_X_HI         = $FED6      ; X bits 9-8, from the latch
+MOUSE_Y_LO         = $FED7      ; Y bits 7-0, from the latch
+MOUSE_Y_HI         = $FED8      ; Y bit 8, from the latch
+MOUSE_BTN          = $FED9      ; bit 0 left, 1 right, 2 middle, held now
+MOUSE_WHEEL        = $FEDA      ; wrapping wheel-step counter; reading does not clear
+MOUSE_CTL          = $FEDB      ; bit 0 capture (guest owns the mouse)
+
 .endif

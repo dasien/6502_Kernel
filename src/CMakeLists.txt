@@ -10,6 +10,7 @@ set(SOURCES
     computer/CPU6502.cpp
     computer/ResetCircuit.cpp
     computer/TimingCircuit.cpp
+    computer/Mouse.cpp
     computer/Computer6502.cpp
     computer/VIC.cpp
     computer/PIA.cpp
