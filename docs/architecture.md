@@ -57,7 +57,7 @@ The rest of this part describes those components and how they connect.
         ┌─────────────────────────────────────────────────┴────────────────┐
         │                          Memory (64K)                            │
         │  RAM  •  ROM overlay ($F000-$FFFF)  •  bank window ($B000-$EFFF) │
-        │  •  I/O page routed to peripherals ($FE00-$FED4)                 │
+        │  •  I/O page routed to peripherals ($FE00-$FEDB)                 │
         └───┬──────┬───────┬───────┬───────┬───────┬───────────────────────┘
             ▼      ▼       ▼       ▼       ▼       ▼
         ┌──────┐┌─────┐┌──────┐┌─────┐┌─────┐┌───────────┐
@@ -354,7 +354,7 @@ itself.
 The soft-font port, the sprite block, the palette, the frame counter and the pattern
 port sit above the RTC rather than beside the rest because the port block ends at
 `$FE37` with the SID immediately after.
-`$FED5-$FEFF` is the remaining free space in the I/O page.
+`$FEDC-$FEFF` is the remaining free space in the I/O page.
 
 A sprite occupies one cell of 8 by 16 nominal pixels unless its size bits say
 otherwise, and it may reach 8 by 8 cells. A multi-cell sprite draws consecutive glyph
