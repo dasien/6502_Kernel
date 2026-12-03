@@ -150,7 +150,8 @@ Defined once in `src/kernel/kernel_vars.inc`, not in `monitor.asm`:
 - **$028E-$02DE**: Last-command buffer and length, for the `.` recall
 - **$02DF**: `MON_DUMP_SNAP`, the flag that makes a dump read the snapshot
 - **$0400**: `MON_SNAP_BUF`, the 256-byte page snapshot used by `T:` and `Z:`
-- **$02E0-$02E8** is the kernel's boot chime and boot report; **$02E9-$02FF** is free. The gap below $026A is BASIC's ($0200-$0268); the
+- **$02E0-$02E8** is the kernel's boot chime and boot report; **$02E9-$02F4** is the GUI
+  kernel state (pointer, cell rectangle, `GUI_RETURN`; kernel 4.5); **$02F5-$02FF** is free. The gap below $026A is BASIC's ($0200-$0268); the
   command buffer overlaps it only because the two are never active at once.
 - The message pointer is zero page, `MON_MSG_PTR` at **$16/$17**.
 
