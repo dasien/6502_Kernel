@@ -111,28 +111,38 @@ namespace
             return out;
         }
 
+        // Sprite 16 is the pointer; its Y-high register carries the enable bit.
+        static constexpr uint16_t kSpr16YHi =
+            VIC::kRegSpriteFirst + 16 * VIC::kSpriteStride + 3;      // $FEC8
+        static constexpr uint8_t kSprEnable = 0x80;
+
         // Set up what a running desktop leaves in the machine, by hand: the pointer
-        // shown with capture claimed, the raster interrupt on, the relaunch flag set,
-        // and a soft font set 3 with 'A' scribbled.
+        // shown (sprite 16 enabled) with capture claimed, the raster interrupt on, the
+        // relaunch flag set, and 'A' scribbled in every one of the 16 font sets.
         void dirtyTheMachine()
         {
             box_.getMouse()->setSourceAttached(true);
             poke(Mouse::kRegControl, 0x01);                       // capture
             ASSERT_TRUE(box_.getMouse()->captured());
             poke(PTR_FLAGS, peek(PTR_FLAGS) | PTR_SHOWN);
+            poke(kSpr16YHi, uint8_t(peek(kSpr16YHi) | kSprEnable));
+            ASSERT_NE(peek(kSpr16YHi) & kSprEnable, 0);
             poke(VIC::kRegRasterCtl, VIC::kRasterEnable);
             ASSERT_NE(peek(VIC::kRegRasterCtl) & VIC::kRasterEnable, 0);
             poke(GUI_RETURN, 1);
-            const uint16_t at = 3 * 4096 + 'A' * 16;
-            poke(VIC::kRegFontLo, uint8_t(at & 0xFF));
-            poke(VIC::kRegFontHi, uint8_t(at >> 8));
-            for (int i = 0; i < 16; ++i) poke(VIC::kRegFontData, 0xFF);
+            for (int set = 0; set < 16; ++set)
+            {
+                const uint16_t at = uint16_t(set * 4096 + 'A' * 16);
+                poke(VIC::kRegFontLo, uint8_t(at & 0xFF));
+                poke(VIC::kRegFontHi, uint8_t(at >> 8));
+                for (int i = 0; i < 16; ++i) poke(VIC::kRegFontData, 0xFF);
+            }
         }
 
-        // Font set 3's 'A' read back through the font port.
-        bool setThreeAIsCp437()
+        // One font set's 'A' read back through the font port.
+        bool setAIsCp437(int set)
         {
-            const uint16_t at = 3 * 4096 + 'A' * 16;
+            const uint16_t at = uint16_t(set * 4096 + 'A' * 16);
             poke(VIC::kRegFontLo, uint8_t(at & 0xFF));
             poke(VIC::kRegFontHi, uint8_t(at >> 8));
             for (int i = 0; i < 16; ++i)
@@ -198,16 +208,23 @@ namespace
             boot();
             launch();
             dirtyTheMachine();
-            ASSERT_FALSE(setThreeAIsCp437());
+            for (int set = 0; set < 16; ++set)
+                ASSERT_FALSE(setAIsCp437(set)) << "font set " << set << " not dirtied";
 
             type(std::string(1, q));
 
             expectAtPrompt();
+            // An end-state check: the clear on the way back to ] also turns the raster
+            // off, so this holds even without DESK's own K_RASTER_IRQ call.
             EXPECT_EQ(peek(VIC::kRegRasterCtl) & VIC::kRasterEnable, 0) << "raster still on";
-            EXPECT_TRUE(setThreeAIsCp437()) << "font set 3 not reset to CP437";
+            // The clear does not reload font RAM, so these depend on DESK's font reset.
+            for (int set = 0; set < 16; ++set)
+                EXPECT_TRUE(setAIsCp437(set)) << "font set " << set << " not reset to CP437";
             EXPECT_EQ(peek(GUI_RETURN), 0);
             // Ruling 68: K_PTR_SHOW with A=0 -- hidden, capture released, PTR_SHOWN clear.
             EXPECT_EQ(peek(PTR_FLAGS) & PTR_SHOWN, 0) << "PTR_SHOWN left set";
+            // End state, like the raster: the clear also turns every sprite off.
+            EXPECT_EQ(peek(kSpr16YHi) & kSprEnable, 0) << "pointer sprite still enabled";
             EXPECT_FALSE(box_.getMouse()->captured());
             EXPECT_EQ(peek(Mouse::kRegControl), 0x00);
         }

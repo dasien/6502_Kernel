@@ -228,10 +228,10 @@ namespace Computer
         memory.setRomWriteProtect(true);
 
         // Module bank table: pre-load each module ROM into a switchable bank in
-        // the $B000-$DFFF window (MODULE_BANK selects one; the kernel B: menu maps
-        // them on demand). Banks must match the kernel's MODULE_DIR: 1 = BASIC,
-        // 2 = GUI (DESK; not in MODULE_DIR, DESK.PRG maps it). Add new modules here
-        // and in MODULE_DIR together.
+        // the $B000-$EFFF window (MODULE_BANK selects one). 1 = BASIC, 2 = GUI,
+        // 3 = FORTH, 4 = MONITOR. A module launched by name (BASIC, FORTH, the
+        // monitor) needs an entry here and one in the kernel's MODULE_DIR. The GUI
+        // is not in MODULE_DIR: DESK.PRG on the disk maps bank 2 itself.
         auto installBank = [this](uint8_t bank, const std::string &path, const char *name)
         {
             std::ifstream file(path, std::ios::binary | std::ios::ate);
