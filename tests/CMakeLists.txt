@@ -1099,7 +1099,8 @@ target_compile_features(gui_desk_tests PRIVATE cxx_std_20)
 
 target_compile_definitions(gui_desk_tests PRIVATE
     DESK_PRG_PATH="${CMAKE_BINARY_DIR}/programs/desk/desk/DESK.PRG"
-    GUI_ROM_PATH="${CMAKE_BINARY_DIR}/kernel/gui.rom")
+    GUI_ROM_PATH="${CMAKE_BINARY_DIR}/kernel/gui.rom"
+    GUI_LBL_PATH="${CMAKE_BINARY_DIR}/kernel/gui.lbl")
 
 foreach(_dep dos_rom kernel_rom gui_rom desk_prg)
     if(TARGET ${_dep})
