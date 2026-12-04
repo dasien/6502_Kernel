@@ -111,7 +111,7 @@ if(CA65_FOUND AND LD65_FOUND AND AR65_FOUND)
     add_custom_target(gui_rom ALL
         COMMAND ca65 ${GUI_ASM_SOURCE} -I ${CMAKE_SOURCE_DIR}/src/kernel -o ${GUI_OBJECT}
         COMMAND ca65 ${CMAKE_SOURCE_DIR}/src/kernel/romid/gui.s -I ${CMAKE_SOURCE_DIR}/src/kernel -o ${CMAKE_BINARY_DIR}/kernel/romid_gui.o
-        COMMAND ld65 -C ${GUI_CONFIG} ${GUI_OBJECT} ${CMAKE_BINARY_DIR}/kernel/romid_gui.o -o ${GUI_ROM} -m ${GUI_MAP}
+        COMMAND ld65 -C ${GUI_CONFIG} ${GUI_OBJECT} ${CMAKE_BINARY_DIR}/kernel/romid_gui.o -o ${GUI_ROM} -m ${GUI_MAP} -Ln ${CMAKE_BINARY_DIR}/kernel/gui.lbl
         COMMENT "Building GUI module ROM (bank 2)"
         WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/kernel
         DEPENDS ${GUI_ASM_SOURCE} ${GUI_CONFIG}

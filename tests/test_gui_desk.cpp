@@ -16,7 +16,9 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -44,6 +46,29 @@ namespace
     constexpr uint16_t PTR_FLAGS = 0x02EF;
     constexpr uint16_t GUI_RETURN = 0x02F4;
     constexpr uint8_t PTR_SHOWN = 0x01;
+
+    // The linker's label file ("al 00B003 .GUI_IDLE"), name -> address.
+    std::map<std::string, uint16_t> readLabels(const char *path)
+    {
+        std::map<std::string, uint16_t> out;
+        std::ifstream f(path);
+        std::string kind, addr, name;
+        while (f >> kind >> addr >> name)
+            if (kind == "al" && name.size() > 1)
+                out[name.substr(1)] = static_cast<uint16_t>(std::stoul(addr, nullptr, 16));
+        return out;
+    }
+
+    // The desktop pattern: an 8x8 pattern indexed by y and 7, bit 7 the leftmost pixel.
+    constexpr uint8_t kDeskPattern[8] = {0xAA, 0x55, 0xAA, 0x55, 0xAA, 0x55, 0xAA, 0x55};
+    constexpr uint8_t kDeskAttr = 0x07;
+    constexpr uint64_t kCyclesPerFrame =
+        Computer::Computer6502::kDefaultClockHz / Computer::Computer6502::kJiffyHz;
+
+    // The module's zero page and state page (src/kernel/gui/gui.asm).
+    constexpr uint16_t MAP_X = 0x45, MAP_Y = 0x47, MAP_SET = 0x49, MAP_GLYPH = 0x4A,
+                       MAP_ROW = 0x4B, MAP_BIT = 0x4C, MAP_FONT = 0x4D;
+    constexpr uint16_t BAND_SET = 0x0400;
 
     std::vector<uint8_t> readFile(const std::string &path)
     {
@@ -158,6 +183,123 @@ namespace
             EXPECT_EQ(s.find("DESK"), std::string::npos) << "the screen was not cleared\n" << s;
         }
 
+        // ---- the machine, stepped with the real frame and jiffy events -------------
+        // The same event rules as Computer6502::runCycles (raster poll after every
+        // instruction; the jiffy IRQ and the frame boundary every 66,666 cycles), one
+        // instruction at a time so an elapsed time is the CPU's own cycle count.
+        void startClock()
+        {
+            labels_ = readLabels(GUI_LBL_PATH);
+            ASSERT_FALSE(labels_.empty()) << "no label file at " << GUI_LBL_PATH;
+            idle_ = labels_.at("GUI_IDLE");
+            bandIrq_ = labels_.at("GUI_BAND_IRQ");
+            irqVec_ = uint16_t(peek(0xFFFE) | (peek(0xFFFF) << 8));
+            auto *cpu = box_.getCpu();
+            box_.getVideoChip()->endFrame(cpu->getCycles());
+            nextJiffy_ = cpu->getCycles() + kCyclesPerFrame;
+            frames_ = 0;
+        }
+
+        void tick()
+        {
+            auto *cpu = box_.getCpu();
+            auto *vic = box_.getVideoChip();
+            const uint16_t pc0 = cpu->reg.PC;
+            const bool rti = inIrq_ && peek(pc0) == 0x40;
+            const uint64_t c0 = cpu->getCycles();
+            cpu->executeSingleInstruction();
+            const uint64_t dc = cpu->getCycles() - c0;
+            if (!inIrq_)
+            {
+                if (dc == 7 && cpu->reg.PC == irqVec_)
+                {
+                    inIrq_ = true; episode_ = 7; episodeIsBand_ = false;
+                }
+            }
+            else
+            {
+                episode_ += dc;
+                if (pc0 == bandIrq_) episodeIsBand_ = true;
+                if (rti)
+                {
+                    inIrq_ = false;
+                    if (episodeIsBand_) { bandCycles_ += episode_; ++bandIrqs_; }
+                }
+            }
+            if (cpu->getCycles() >= vic->nextRasterEvent()) vic->pollRaster();
+            if (cpu->getCycles() >= nextJiffy_)
+            {
+                const uint64_t boundary = nextJiffy_;
+                nextJiffy_ += kCyclesPerFrame;
+                box_.getPia()->pulseTimerIrq();
+                vic->endFrame(boundary);
+                ++frames_;
+                if (onFrame_) onFrame_();
+            }
+        }
+
+        // Step until the module is back at its idle poll (a clean main-line point).
+        void runToIdle()
+        {
+            for (long n = 0; box_.getCpu()->reg.PC != idle_; ++n)
+            {
+                ASSERT_LT(n, 20'000'000L) << "never reached GUI_IDLE";
+                tick();
+            }
+        }
+
+        void runFrames(long n)
+        {
+            const long goal = frames_ + n;
+            while (frames_ < goal) tick();
+        }
+
+        // JSR addr from the idle poll; the elapsed cycles to its RTS, interrupts and all.
+        uint64_t call(uint16_t addr)
+        {
+            runToIdle();
+            auto *cpu = box_.getCpu();
+            const uint16_t ret = uint16_t(idle_ - 1);
+            cpu->pushByte(uint8_t(ret >> 8));
+            cpu->pushByte(uint8_t(ret & 0xFF));
+            cpu->reg.PC = addr;
+            const uint64_t t0 = cpu->getCycles();
+            for (long n = 0; cpu->reg.PC != idle_; ++n)
+            {
+                if (n > 20'000'000L) { ADD_FAILURE() << "call never returned"; break; }
+                tick();
+            }
+            return cpu->getCycles() - t0;
+        }
+
+        // The first `sets` font sets through the font port.
+        std::vector<uint8_t> readFont(int sets)
+        {
+            poke(VIC::kRegFontLo, 0);
+            poke(VIC::kRegFontHi, 0);
+            std::vector<uint8_t> out(size_t(sets) * 4096);
+            for (auto &b : out) b = peek(VIC::kRegFontData);
+            return out;
+        }
+
+        // Boot, launch, and run until the display is set up and the bands are running.
+        void bootDesk()
+        {
+            boot();
+            launch();
+            ASSERT_NO_FATAL_FAILURE(startClock());
+            ASSERT_NO_FATAL_FAILURE(runToIdle());
+            runFrames(3);
+        }
+
+        std::map<std::string, uint16_t> labels_;
+        uint16_t idle_ = 0, bandIrq_ = 0, irqVec_ = 0;
+        uint64_t nextJiffy_ = 0;
+        long frames_ = 0;
+        std::function<void()> onFrame_;
+        bool inIrq_ = false, episodeIsBand_ = false;
+        uint64_t episode_ = 0, bandCycles_ = 0, bandIrqs_ = 0;
+
         Computer::Computer6502 box_;
         std::vector<uint8_t> deskPrg_;
         std::string image_;
@@ -227,7 +369,156 @@ namespace
             EXPECT_EQ(peek(kSpr16YHi) & kSprEnable, 0) << "pointer sprite still enabled";
             EXPECT_FALSE(box_.getMouse()->captured());
             EXPECT_EQ(peek(Mouse::kRegControl), 0x00);
+            // The hardware cursor is back, and the next frame is drawn from the ROM font,
+            // set 0, with no band split left.
+            uint16_t cell = 0;
+            bool hidden = true;
+            box_.getVideoChip()->getCursorCell(cell, hidden);
+            EXPECT_FALSE(hidden) << "hardware cursor still hidden";
+            ASSERT_NO_FATAL_FAILURE(startClock());
+            runFrames(3);
+            const auto &bands = box_.getVideoChip()->frameBands();
+            ASSERT_EQ(bands.size(), 1u) << "bands still split";
+            EXPECT_FALSE(bands[0].state.font_ram_active) << "not the ROM font";
+            EXPECT_EQ(bands[0].state.font_set, 0);
         }
+    }
+
+    // ---- the display core ------------------------------------------------------
+
+    TEST_F(DeskTest, TheTileMapperTurnsAPixelIntoSetGlyphRowAndBit)
+    {
+        bootDesk();
+        struct P { int x, y; };
+        const P pts[] = {{0, 0}, {639, 399}, {7, 15}, {8, 16}, {5, 47}, {5, 48},
+                         {639, 0}, {0, 399}, {320, 200}, {123, 321}, {600, 383}, {600, 384}};
+        for (const P &p : pts)
+        {
+            SCOPED_TRACE("pixel " + std::to_string(p.x) + "," + std::to_string(p.y));
+            poke(MAP_X, uint8_t(p.x & 0xFF)); poke(MAP_X + 1, uint8_t(p.x >> 8));
+            poke(MAP_Y, uint8_t(p.y & 0xFF)); poke(MAP_Y + 1, uint8_t(p.y >> 8));
+            call(labels_.at("GUI_MAP"));
+            const int cx = p.x / 8, cy = p.y / 16, band = cy / 3;
+            const int glyph = (cy % 3) * 80 + cx, row = p.y % 16, bit = 7 - (p.x % 8);
+            EXPECT_EQ(peek(MAP_SET), band);
+            EXPECT_EQ(peek(MAP_GLYPH), glyph);
+            EXPECT_EQ(peek(MAP_ROW), row);
+            EXPECT_EQ(peek(MAP_BIT), bit);
+            EXPECT_EQ(peek(MAP_FONT) | (peek(MAP_FONT + 1) << 8), band * 4096 + glyph * 16 + row);
+        }
+        // The set comes from the band table, not from the band number.
+        const uint8_t saved = peek(BAND_SET + 3);
+        poke(BAND_SET + 3, 12);
+        poke(MAP_X, 16); poke(MAP_X + 1, 0); poke(MAP_Y, 160); poke(MAP_Y + 1, 0);   // cell row 10: band 3
+        call(labels_.at("GUI_MAP"));
+        EXPECT_EQ(peek(MAP_SET), 12);
+        EXPECT_EQ(peek(MAP_FONT + 1) >> 4, 12);
+        poke(BAND_SET + 3, saved);
+    }
+
+    TEST_F(DeskTest, TheDesktopIsHiddenCursorColoursAndPatternInNineFontSets)
+    {
+        bootDesk();
+        uint16_t cell = 0;
+        bool hidden = false;
+        box_.getVideoChip()->getCursorCell(cell, hidden);
+        EXPECT_TRUE(hidden) << "hardware cursor still shown";
+
+        // The cell plane: every cell holds its band's glyph code and the desktop colours.
+        for (int cy = 0; cy < 25; ++cy)
+            for (int cx = 0; cx < 80; ++cx)
+            {
+                ASSERT_EQ(box_.getVideoChip()->getCharacterAt(uint16_t(cx), uint16_t(cy)),
+                          (cy % 3) * 80 + cx) << "glyph at " << cx << "," << cy;
+                ASSERT_EQ(box_.getVideoChip()->getColorAt(uint16_t(cx), uint16_t(cy)), kDeskAttr)
+                    << "colour at " << cx << "," << cy;
+            }
+
+        // The font sets: every pixel of the 640x400 plane is the pattern.
+        const std::vector<uint8_t> font = readFont(9);
+        long wrong = 0;
+        for (int y = 0; y < 400; ++y)
+            for (int x = 0; x < 640; ++x)
+            {
+                const int cx = x / 8, cy = y / 16, band = cy / 3;
+                const int glyph = (cy % 3) * 80 + cx;
+                const uint8_t byte = font[size_t(band) * 4096 + size_t(glyph) * 16 + size_t(y % 16)];
+                const int bit = 7 - (x % 8);
+                const int want = (kDeskPattern[y & 7] >> bit) & 1;
+                if (((byte >> bit) & 1) != want) ++wrong;
+            }
+        EXPECT_EQ(wrong, 0) << "pixels that differ from the desktop pattern";
+    }
+
+    TEST_F(DeskTest, NineBandsEveryFrameOnTheirCompareLinesAndNeverPresent)
+    {
+        bootDesk();
+        box_.getVideoChip()->takePresent();               // forget anything before DESK ran
+        long checked = 0, bad = 0;
+        onFrame_ = [&]
+        {
+            const auto &b = box_.getVideoChip()->frameBands();
+            ++checked;
+            bool ok = b.size() == 9;
+            for (size_t k = 0; ok && k < b.size(); ++k)
+                ok = b[k].line == 48 * k && b[k].state.font_set == k && b[k].state.font_ram_active;
+            if (!ok) ++bad;
+        };
+        runFrames(90);
+        onFrame_ = nullptr;
+        EXPECT_GE(checked, 90);
+        EXPECT_EQ(bad, 0) << "frames without 9 bands on lines 0, 48 ... 384 with sets 0-8";
+        // $FECD is never written: a write would present, and a presenting frame is
+        // not drawn in bands.
+        EXPECT_FALSE(box_.getVideoChip()->takePresent());
+        EXPECT_FALSE(box_.getVideoChip()->presentDriven());
+        EXPECT_TRUE(box_.getVideoChip()->drawInBands());
+    }
+
+    TEST_F(DeskTest, TheModuleHasNoStoreToTheFrameRegister)
+    {
+        const std::vector<uint8_t> rom = readFile(GUI_ROM_PATH);
+        ASSERT_EQ(rom.size(), 0x4000u);
+        for (size_t i = 0; i + 2 < rom.size(); ++i)
+            if (rom[i + 1] == 0xCD && rom[i + 2] == 0xFE)
+                EXPECT_TRUE(rom[i] != 0x8D && rom[i] != 0x8E && rom[i] != 0x8C && rom[i] != 0x9C)
+                    << "a store to $FECD at module offset " << i;
+    }
+
+    TEST_F(DeskTest, ThePaintOfTheWholeDesktopFitsItsBudget)
+    {
+        bootDesk();
+        // Blank the nine sets so the paint has something to do and the check means it.
+        poke(VIC::kRegFontLo, 0);
+        poke(VIC::kRegFontHi, 0);
+        for (int i = 0; i < 9 * 4096; ++i) poke(VIC::kRegFontData, 0x00);
+        const uint64_t cycles = call(labels_.at("GUI_PAINT_DESKTOP"));
+        std::printf("[ MEASURE ] full desktop paint: %llu cycles = %.2f ms at 4 MHz\n",
+                    static_cast<unsigned long long>(cycles), cycles / 4000.0);
+        RecordProperty("paint_cycles", std::to_string(cycles));
+        EXPECT_LE(cycles, 2'000'000u) << "over the 500 ms full-screen redraw budget";
+        const std::vector<uint8_t> font = readFont(9);
+        for (size_t set = 0; set < 9; ++set)
+            for (size_t i = 0; i < (set == 8 ? 80u : 240u) * 16; ++i)   // a band's glyphs
+                ASSERT_EQ(font[set * 4096 + i], kDeskPattern[(i % 16) & 7])
+                    << "set " << set << " byte " << i;
+    }
+
+    TEST_F(DeskTest, TheBandInterruptsCostUnderFivePercentOfAFrame)
+    {
+        bootDesk();
+        bandCycles_ = bandIrqs_ = 0;
+        runFrames(600);
+        const double perFrame = double(bandCycles_) / 600.0;
+        std::printf("[ MEASURE ] band IRQs: %llu interrupts in 600 frames, %llu cycles = "
+                    "%.1f cycles a frame = %.2f%% of %llu\n",
+                    static_cast<unsigned long long>(bandIrqs_),
+                    static_cast<unsigned long long>(bandCycles_), perFrame,
+                    100.0 * perFrame / double(kCyclesPerFrame),
+                    static_cast<unsigned long long>(kCyclesPerFrame));
+        RecordProperty("band_cycles_per_frame", std::to_string(perFrame));
+        EXPECT_GE(bandIrqs_, 9u * 599u) << "the band handler is not running 9 times a frame";
+        EXPECT_LE(perFrame, 3333.0);
     }
 
     TEST_F(DeskTest, AnotherKeyDoesNotQuit)

@@ -234,6 +234,12 @@ or studied:
   domain or MIT) -- the PNG and GIF reader inside `png2art`, the host tool that turns
   an image into a sprite drawing. Used unmodified; the original is kept under
   `vendor/stb/`.
+- **GEOS** by **Berkeley Softworks**, reverse-engineered into source by **Maciej Witkowiak**
+  and **Michael Steil** (<https://github.com/mist64/geos>) -- the graphical OS whose design the
+  MFC desktop (`DESK`, module bank 2) follows. The 8-bit GEOS freeware release (2003 for the
+  Apple II, 2004 for the C64/128) is the basis for reuse; no formal open-source licence was
+  ever published. The desktop's pattern routine is adapted from `graph/pattern.s`
+  (`_SetPattern`); the original is kept under `vendor/geos/`. The pattern art is new.
 - **The Sunless Vault** (`VAULT.PRG`) — an original text roguelike written from
   scratch for MFC (no ported code). Its integer, turn-based, data-driven engine
   follows the design of the author's own **Dungeon of Yacor**, and its play draws
