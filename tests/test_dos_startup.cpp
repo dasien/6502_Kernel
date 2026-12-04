@@ -113,22 +113,22 @@ TEST_F(DosStartupTest, ADiskWithNoConfigBootsExactlyAsBefore)
 
    Paced, on emulated time (runCycles ticks the timer): the chime plays out first,
    ~1.5 s, then a line every half second, then a half second's hold and a clear --
-   so the header is up at ~1.5 s, the DOS line at ~5 s, and the screen is clear at
-   ~5.5 s.
+   so the header is up at ~1.5 s, the DOS line at ~5.5 s, and the screen is clear at
+   ~6 s.
    Sampled every quarter second, and judged at instants clear of those edges. */
 TEST_F(DosStartupTest, TheBootReportIsPacedAndNamesTheSegmentsAndTheRoms)
 {
     bootWith("");                       // the disk; the boot itself is re-run below
     box_.power_on();
     constexpr uint64_t kQuarter = 1'000'000;            // 4 MHz
-    std::string seen, at1, at2, at5_25, at8;
+    std::string seen, at1, at2, at5_75, at8;
     for (int q = 1; q <= 32; q++) {                     // 8 s
         box_.runCycles(kQuarter);
         const std::string s = screen();
         seen += s;
         if (q == 4)  at1 = s;
         if (q == 8)  at2 = s;
-        if (q == 21) at5_25 = s;
+        if (q == 23) at5_75 = s;
         if (q == 32) at8 = s;
     }
 
@@ -137,16 +137,18 @@ TEST_F(DosStartupTest, TheBootReportIsPacedAndNamesTheSegmentsAndTheRoms)
     EXPECT_NE(at2.find("MFC 6502 KERNEL"), std::string::npos) << at2;
     EXPECT_EQ(at2.find("DOS ROM installed"), std::string::npos)
         << "the lines were not paced\n" << at2;
-    EXPECT_NE(at5_25.find("DOS ROM installed"), std::string::npos) << at5_25;
+    EXPECT_NE(at5_75.find("DOS ROM installed"), std::string::npos) << at5_75;
 
     EXPECT_NE(seen.find("CODE segment loaded at  $F000-$F"), std::string::npos);
     EXPECT_NE(seen.find("JUMPS segment loaded at $FF00-$FF59 (90 bytes)"), std::string::npos);
     EXPECT_NE(seen.find("VECS segment loaded at  $FFFA-$FFFF (6 bytes)"), std::string::npos);
     EXPECT_NE(seen.find("BASIC ROM installed as module bank 1 (16384 bytes)"), std::string::npos);
+    EXPECT_NE(seen.find("GUI ROM installed as module bank 2 (16384 bytes)"), std::string::npos);
     EXPECT_NE(seen.find("FORTH ROM installed as module bank 3 (16384 bytes)"), std::string::npos);
     EXPECT_NE(seen.find("MONITOR ROM installed as module bank 4 (16384 bytes)"), std::string::npos);
     EXPECT_NE(seen.find("DOS ROM installed at $8800-$AFFF (10240 bytes)"), std::string::npos);
-    EXPECT_EQ(seen.find("bank 2"), std::string::npos) << "an empty bank was reported";
+    // Banks 1-4 are installed; bank 5 is still empty and must not be reported.
+    EXPECT_EQ(seen.find("bank 5"), std::string::npos) << "an empty bank was reported";
 
     // Then a clear screen, and the sign-on as it always was.
     EXPECT_EQ(at8.find("ROM installed"), std::string::npos) << "the report was not cleared\n" << at8;

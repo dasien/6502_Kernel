@@ -398,6 +398,10 @@ public:
         // catalog must not offer a module that is not installed -- launching it
         // would map an empty bank. (Screen was cleared by CLEAR just above.)
         verifyAbsent("ASM", "BANKS no longer lists the retired ASM module");
+        // Bank 2 is the GUI now, but it is launched by DESK.PRG, not by a MODULE_DIR
+        // record, so BANKS (which lists only MODULE_DIR) is unchanged by it.
+        verifyAbsent("GUI", "BANKS does not list the GUI (bank 2 is not in MODULE_DIR)");
+        verifyAbsent("DESK", "BANKS does not list DESK");
     }
 
     // A verb that needs an argument and is given none must print USAGE and leave the

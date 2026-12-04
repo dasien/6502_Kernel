@@ -204,6 +204,12 @@ endif()
 add_custom_target(programs COMMENT "Building the disk programs")
 add_dependencies(programs ${PROGRAM_TARGETS})
 
+# The DESK test boots from a disk holding the real DESK.PRG, which the catalog build
+# defines after tests/ is read, so the ordering is declared here.
+if(TARGET gui_desk_tests AND TARGET desk_prg)
+    add_dependencies(gui_desk_tests desk_prg)
+endif()
+
 # `ninja disk` - build the programs, then assemble disk.img from the catalog.
 add_custom_target(disk
     COMMAND ${CMAKE_COMMAND} -E rm -rf ${DISKROOT}
@@ -227,7 +233,7 @@ add_custom_target(everything
     COMMENT "Building every program, ROM and the disk"
 )
 set(EVERYTHING_DEPS disk mkdisk 6502-kernel)
-foreach(t kernel_rom dos_rom basic_rom forth_rom monitor_rom
+foreach(t kernel_rom dos_rom basic_rom forth_rom monitor_rom gui_rom
           xmodem_bin term_bin irc_bin edit_bin venture_bin kpanic_bin
           vault_bin frontier_bin say_bin)
     if(TARGET ${t})

@@ -44,6 +44,13 @@ desc    = boot config: DOS commands run before the sign-on
 
 # ---- applications ----------------------------------------------------------
 
+[desk]
+dir     = programs/desk
+sources = desk.s
+config  = desk.cfg
+program = DESK.PRG -> DESK.PRG
+desc    = the desktop: a 21-byte stub that maps the GUI ROM (module bank 2)
+
 [edit]
 dir     = programs/edit
 sources = edit.c

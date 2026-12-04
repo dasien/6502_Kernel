@@ -324,7 +324,7 @@ The kernel code follows these patterns:
 - **`MODULE_BANK` at `$FE23`** selects which 16 KB module is visible in the
   `$B000-$EFFF` window. Write `n` to map bank `n`.
 - Bank 0 is plain scratch RAM and is what boots. BASIC is 1, FORTH is 3, MONITOR
-  (assembler included) is 4. Bank 2 is free.
+  (assembler included) is 4. Bank 2 is the GUI (DESK).
 - Banking affects **only** `$B000-$EFFF`. The DOS ROM, kernel and I/O page are always
   visible; nothing can bank them out.
 - `Memory` answers `$FE23` itself, before any peripheral is consulted — it is a decoder
@@ -363,7 +363,7 @@ the ACIA the serial port, and the SID needs no reset sequence.
 Refer to `docs/architecture.md` for complete details, but key locations include:
 - **`$FE23`**: `MODULE_BANK` — the bank-select register (there is no `$00/$01` port)
 - **`$01FF`**: Initial stack pointer location
-- **$B000-$EFFF**: Bank-switched module window, 16 KB (BASIC 1, FORTH 3, MONITOR 4 with the assembler built in; bank 2 free)
+- **$B000-$EFFF**: Bank-switched module window, 16 KB (BASIC 1, FORTH 3, MONITOR 4 with the assembler built in; GUI 2, mapped by DESK.PRG)
 - **`$FE00-$FEDB`**: Memory-mapped I/O — PIA (incl. the live held-key port at `$FE0F`),
   `MODULE_BANK`, BlockDevice, ACIA, VIC register port, SID, RTC, PowerSwitch, VIC
   soft-font port, VIC sprite block, the VIC frame counter, the sprite pattern port, the

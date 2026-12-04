@@ -122,7 +122,7 @@ $0000-$00FF  Zero page (kernel/monitor/DOS workspace)
 $0100-$01FF  Stack
 $0200-$03FF  System variables (command buffer, DOS/monitor state)
 $0800-$87FF  User RAM — disk programs load and run at $0800 (2 KB C stack near the top)
-$B000-$EFFF  Bank-switched module window (BASIC 1, FORTH 3, MONITOR 4; 2 free)
+$B000-$EFFF  Bank-switched module window (BASIC 1, GUI 2, FORTH 3, MONITOR 4)
 $F000-$FFFF  Kernel BIOS; jump table at $FF00, vectors at $FFFA
 $FE00-$FEDB  Memory-mapped I/O — PIA, VIC port, ACIA, SID, RTC, power, VIC font, sprites, palette,
              frame, sprite patterns, raster, clock speed, mouse (carved out of the ROM window; $FEDC-$FEFF free)
@@ -202,7 +202,7 @@ by the kernel (`kernel.asm`), the BASIC source (`basic.asm`), and the linker con
 | `$0400-$07FF` | 1 KB | `$0400` holds the `T:` and `Z:` page snapshot, and `$0500-$07FF` holds the assembler's identifier buffers and symbol table. A program that uses neither may treat it as scratch |
 | `$0800-$87FF` | 32 KB | Free RAM for user programs. BASIC keeps its program, variables and strings here when it runs, and the assembler reserves `$7800-$87FF` for source, with its symbol table down at `$0520-$07FF` while it builds |
 | `$8800-$AFFF` | 10 KB | The DOS ROM, which is always mapped and holds the FAT16 filesystem and the DOS shell |
-| `$B000-$EFFF` | 16 KB | The module window. Bank 0 is RAM and banks 1 to 255 are ROM modules, of which BASIC is bank 1 |
+| `$B000-$EFFF` | 16 KB | The module window. Bank 0 is RAM and banks 1 to 255 are ROM modules, of which BASIC is bank 1 and the GUI is bank 2 (mapped by `DESK.PRG`, not in `MODULE_DIR`) |
 | `$F000-$FFFF` | 4 KB | The kernel BIOS. |
 | `$FE00-$FEDB` | | PIA I/O, the `MODULE_BANK` register at `$FE23`, and the block-device registers at `$FE24-$FE28`. All of it sits within the kernel region |
 
@@ -660,6 +660,7 @@ MFC 6502 KERNEL 4.5
   JUMPS segment loaded at $FF00-$FF59 (90 bytes)
   VECS segment loaded at  $FFFA-$FFFF (6 bytes)
   BASIC ROM installed as module bank 1 (16384 bytes)
+  GUI ROM installed as module bank 2 (16384 bytes)
   FORTH ROM installed as module bank 3 (16384 bytes)
   MONITOR ROM installed as module bank 4 (16384 bytes)
   DOS ROM installed at $8800-$AFFF (10240 bytes)
