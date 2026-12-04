@@ -21,7 +21,8 @@
 ;     touches no other shared VIC state;
 ;   - a parameterised VIC command from the main line runs inside PHP / SEI ... PLP
 ;     (GUI_FONT_SET), because the handler shares VREG_CMD_PARAM;
-;   - nothing else in the GUI runs from the IRQ.
+;   - nothing else in the GUI runs from the IRQ but K_PTR_POLL, once a frame, from the
+;     last band's interrupt (the pointer, sprite 16; Question 2).
 ; ================================================================
 
 .PC02
@@ -33,6 +34,7 @@ K_GET_KEYSTROKE  = $FF09
 K_RETURN_MODULE  = $FF12
 K_SET_ATTR       = $FF2D
 K_RASTER_IRQ     = $FF45
+K_PTR_POLL       = $FF48
 K_PTR_SHOW       = $FF4B
 K_CELL_FILL      = $FF4E
 K_CELL_BLIT      = $FF51
@@ -40,6 +42,12 @@ K_CELL_BLIT      = $FF51
 ; VIC raster compare line (not in kernel_vars.inc).
 VREG_RASTER_LO   = $FED1        ; compare line bits 7-0
 VREG_RASTER_HI   = $FED2        ; bit 0 = compare line bit 8
+VREG_SPRPAT_LO   = $FECE        ; sprite pattern RAM byte index, low
+VREG_SPRPAT_HI   = $FECF        ;   and high
+VREG_SPRPAT_DATA = $FED0        ; pattern data port, auto-incrementing
+SPR16_GLYPH      = $FEC9        ; sprite 16: pattern slot
+SPR16_ATTR       = $FECA        ; sprite 16: attribute
+SPR_BITMAP       = $40          ; Y-high bit 6: the sprite shows a bitmap pattern
 
 kCmdFontRom      = $08          ; VIC command: render from the CP437 ROM font
 kCmdFontRam      = $09          ; VIC command: render from font RAM
@@ -107,14 +115,37 @@ GUI_INIT:
         LDA #0
         JSR GUI_FONT_SET        ; set 0 for the top band
         JSR GUI_CELLS
+        JSR GUI_POINTER         ; the arrow, shown BEFORE the handler exists (ruling 73):
+                                ;   from here a STOP takes the kernel's clearing path
         LDA #1
-        STA BAND_IDX            ; the first interrupt starts band 1, on line 48
+        STA BAND_IDX           ; the first interrupt starts band 1, on line 48
         LDA #48
         STA VREG_RASTER_LO      ; the compare line first,
         STZ VREG_RASTER_HI
         LDA #<GUI_BAND_IRQ
         LDX #>GUI_BAND_IRQ
         JMP K_RASTER_IRQ        ;   then the handler, which enables the interrupt
+
+; ----------------------------------------------------------------
+; GUI_POINTER - load the arrow into pattern slot 0, make sprite 16 a bitmap sprite
+; showing it, and turn the pointer on (K_PTR_SHOW A=1: sprite enabled, capture claimed,
+; PTR_SHOWN set). K_PTR_POLL moves it from then on.
+; ----------------------------------------------------------------
+GUI_POINTER:
+        STZ VREG_SPRPAT_LO      ; pattern byte index 0: slot 0
+        STZ VREG_SPRPAT_HI
+        LDX #0
+@pat:   LDA ARROW_PATTERN,X
+        STA VREG_SPRPAT_DATA    ; auto-increments
+        INX
+        CPX #128
+        BNE @pat
+        STZ SPR16_GLYPH         ; pattern slot 0
+        STZ SPR16_ATTR
+        LDA #SPR_BITMAP         ; bitmap sprite, 16x16, not yet enabled, Y high bits 0
+        STA SPR16_Y_HI
+        LDA #1
+        JMP K_PTR_SHOW
 
 ; ----------------------------------------------------------------
 ; GUI_CELLS - the cell plane: every cell gets the desktop colours, and glyph
@@ -307,7 +338,8 @@ GUI_FONT_SET:
 ; A/X/Y and has acknowledged the interrupt). BAND_IDX is the band that starts at the
 ; next compare line, so: switch to its font set FIRST, then set the compare line of
 ; the band after it. Band 0 starts on line 400, in the blanking lines, so a frame
-; begins on set 0. Touches nothing but VREG_CMD(_PARAM), VREG_RASTER and BAND_IDX.
+; begins on set 0. Touches nothing but VREG_CMD(_PARAM), VREG_RASTER and BAND_IDX,
+; plus, in the last band's interrupt, K_PTR_POLL's own state (page 2 and sprite 16).
 ; ----------------------------------------------------------------
 GUI_BAND_IRQ:
         LDX BAND_IDX
@@ -324,7 +356,10 @@ GUI_BAND_IRQ:
         STA VREG_RASTER_LO
         LDA BAND_LINE_HI,X
         STA VREG_RASTER_HI
-        RTS
+        CPX #0
+        BNE @done               ; X = 0: this was the last band's interrupt, so once
+        JMP K_PTR_POLL          ;   a frame move the pointer (uses no zero page; its RTS
+@done:  RTS                     ;   returns to the kernel). The band switch is done first.
 
 ; ----------------------------------------------------------------
 ; GUI_KEY - act on the key in A.
@@ -364,6 +399,27 @@ GUI_QUIT:
 ; the leftmost pixel. 0 is a one-pixel checkerboard: 50% grey.
 PATTERN_TAB:
         .byte   $AA, $55, $AA, $55, $AA, $55, $AA, $55
+
+; The arrow pointer: 16x16, 4 bits a pixel, two pixels a byte with the left one in the
+; high nibble, 8 bytes a row. 0 is transparent, 8 (dark grey) the outline, 15 (white)
+; the fill. The hot spot is the top-left pixel, the arrow's tip.
+ARROW_PATTERN:
+        .byte   $80, $00, $00, $00, $00, $00, $00, $00   ; O...............
+        .byte   $88, $00, $00, $00, $00, $00, $00, $00   ; OO..............
+        .byte   $8F, $80, $00, $00, $00, $00, $00, $00   ; OWO.............
+        .byte   $8F, $F8, $00, $00, $00, $00, $00, $00   ; OWWO............
+        .byte   $8F, $FF, $80, $00, $00, $00, $00, $00   ; OWWWO...........
+        .byte   $8F, $FF, $F8, $00, $00, $00, $00, $00   ; OWWWWO..........
+        .byte   $8F, $FF, $FF, $80, $00, $00, $00, $00   ; OWWWWWO.........
+        .byte   $8F, $FF, $FF, $F8, $00, $00, $00, $00   ; OWWWWWWO........
+        .byte   $8F, $FF, $FF, $FF, $80, $00, $00, $00   ; OWWWWWWWO.......
+        .byte   $8F, $FF, $FF, $FF, $F8, $00, $00, $00   ; OWWWWWWWWO......
+        .byte   $8F, $FF, $FF, $88, $88, $80, $00, $00   ; OWWWWWOOOOO.....
+        .byte   $8F, $F8, $FF, $80, $00, $00, $00, $00   ; OWWOWWO.........
+        .byte   $8F, $80, $8F, $F8, $00, $00, $00, $00   ; OWO.OWWO........
+        .byte   $88, $00, $8F, $F8, $00, $00, $00, $00   ; OO..OWWO........
+        .byte   $80, $00, $08, $FF, $80, $00, $00, $00   ; O....OWWO.......
+        .byte   $00, $00, $08, $88, $00, $00, $00, $00   ; .....OOO........
 
 ; Row of a band's cell rows (cell row mod 3), times 80 glyphs.
 ROW_OFFSET:
