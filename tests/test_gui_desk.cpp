@@ -521,6 +521,215 @@ namespace
         EXPECT_LE(perFrame, 3333.0);
     }
 
+    // ---- the pointer -----------------------------------------------------------
+
+    class PointerTest : public DeskTest
+    {
+    protected:
+        static constexpr uint16_t kSprX = 0xFEC5, kSprXHi = 0xFEC6, kSprY = 0xFEC7;
+        static constexpr uint16_t PTR_BTN = 0x02ED;
+
+        void bootPointer(bool withMouse)
+        {
+            boot();
+            if (withMouse) box_.getMouse()->setSourceAttached(true);
+            launch();
+            ASSERT_NO_FATAL_FAILURE(startClock());
+            ASSERT_NO_FATAL_FAILURE(runToIdle());
+            runFrames(3);
+        }
+
+        int sprX() { return peek(kSprX) | ((peek(kSprXHi) & 3) << 8); }
+        int sprY() { return peek(kSprY) | ((peek(kSpr16YHi) & 3) << 8); }
+
+        // Everything the plane is made of: nine font sets, glyph and colour planes.
+        std::vector<uint8_t> planes()
+        {
+            std::vector<uint8_t> out = readFont(9);
+            for (int cy = 0; cy < 25; ++cy)
+                for (int cx = 0; cx < 80; ++cx)
+                {
+                    out.push_back(uint8_t(box_.getVideoChip()->getCharacterAt(uint16_t(cx), uint16_t(cy))));
+                    out.push_back(uint8_t(box_.getVideoChip()->getColorAt(uint16_t(cx), uint16_t(cy))));
+                }
+            return out;
+        }
+    };
+
+    TEST_F(PointerTest, StartUploadsTheArrowAndShowsSprite16)
+    {
+        bootPointer(true);
+        EXPECT_NE(peek(kSpr16YHi) & kSprEnable, 0) << "pointer not enabled";
+        EXPECT_NE(peek(kSpr16YHi) & 0x40, 0) << "not a bitmap sprite";
+        EXPECT_EQ(peek(PTR_FLAGS) & PTR_SHOWN, PTR_SHOWN);
+        EXPECT_TRUE(box_.getMouse()->captured());
+        // Pixel (0,0) is the outline, the tip's hot spot; (15,15) is transparent.
+        const VIC::Sprite &sp = box_.getVideoChip()->sprite(16);
+        EXPECT_EQ(box_.getVideoChip()->spritePixel(sp, 0, 0), 8);
+        EXPECT_EQ(box_.getVideoChip()->spritePixel(sp, 1, 2), 15);
+        EXPECT_EQ(box_.getVideoChip()->spritePixel(sp, 15, 15), 0);
+    }
+
+    TEST_F(PointerTest, ItFollowsTheHostMouseWithinTwoFrames)
+    {
+        bootPointer(true);
+        const std::vector<uint8_t> before = planes();
+        struct P { int x, y; };
+        for (const P p : {P{320, 200}, P{0, 0}, P{639, 399}, P{17, 301}})
+        {
+            SCOPED_TRACE("host " + std::to_string(p.x) + "," + std::to_string(p.y));
+            box_.getMouse()->setPosition(p.x, p.y);
+            runFrames(2);
+            EXPECT_EQ(sprX(), p.x);
+            EXPECT_EQ(sprY(), p.y);
+        }
+        EXPECT_EQ(peek(PTR_BTN), 0);
+        box_.getMouse()->setButtons(Mouse::kButtonLeft);
+        runFrames(2);
+        EXPECT_EQ(peek(PTR_BTN), 1);
+        box_.getMouse()->setButtons(Mouse::kButtonLeft | Mouse::kButtonRight);
+        runFrames(2);
+        EXPECT_EQ(peek(PTR_BTN), 3);
+        box_.getMouse()->setButtons(0);
+        runFrames(2);
+        EXPECT_EQ(peek(PTR_BTN), 0);
+        EXPECT_EQ(planes(), before) << "moving the pointer changed the font sets or planes";
+    }
+
+    TEST_F(PointerTest, WithNoHostSourceTheKeysRampTheArrowAndStopAtTheEdge)
+    {
+        bootPointer(false);
+        ASSERT_FALSE(box_.getMouse()->captured());
+        const std::vector<uint8_t> before = planes();
+        auto *pia = box_.getPia();
+        pia->setKeyState(Computer::PIA::kKeyRight);
+        int x[61];
+        x[0] = sprX();
+        for (int i = 1; i <= 60; ++i) { runFrames(1); x[i] = sprX(); }
+        const int start = x[10] - x[0], end = x[60] - x[50];
+        EXPECT_GT(x[60], 0) << "the pointer did not move right";
+        EXPECT_GT(end, start) << "no ramp: " << start << " px in the first 10 frames, " << end
+                              << " in the last 10";
+        EXPECT_LE(end, 10 * 8) << "faster than 8 px a frame";
+        pia->setKeyState(Computer::PIA::kKeyRight);
+        runFrames(120);
+        EXPECT_EQ(sprX(), 639);
+        runFrames(5);
+        EXPECT_EQ(sprX(), 639) << "went past the edge";
+
+        EXPECT_EQ(peek(PTR_BTN), 0);
+        pia->setKeyState(Computer::PIA::kKeyFire);
+        runFrames(2);
+        EXPECT_EQ(peek(PTR_BTN) & 1, 1) << "Fire is not button 1";
+        pia->setKeyState(0);
+        runFrames(2);
+        EXPECT_EQ(peek(PTR_BTN), 0);
+        EXPECT_EQ(planes(), before) << "moving the pointer changed the font sets or planes";
+    }
+
+    TEST_F(PointerTest, NineBandsStillOnTheirLinesWithThePointerRunning)
+    {
+        bootPointer(true);
+        box_.getMouse()->setPosition(100, 100);
+        long checked = 0, bad = 0;
+        onFrame_ = [&]
+        {
+            const auto &b = box_.getVideoChip()->frameBands();
+            ++checked;
+            bool ok = b.size() == 9;
+            for (size_t k = 0; ok && k < b.size(); ++k)
+                ok = b[k].line == 48 * k && b[k].state.font_set == k && b[k].state.font_ram_active;
+            if (!ok) ++bad;
+            box_.getMouse()->setPosition(int(checked * 7 % 640), int(checked * 5 % 400));
+        };
+        runFrames(600);
+        onFrame_ = nullptr;
+        EXPECT_GE(checked, 600);
+        EXPECT_EQ(bad, 0);
+    }
+
+    TEST_F(PointerTest, BandInterruptsIncludingThePollCostUnderFivePercentOfAFrame)
+    {
+        bootPointer(true);
+        onFrame_ = [&] { box_.getMouse()->setPosition(int(frames_ * 3 % 640), int(frames_ % 400)); };
+        bandCycles_ = bandIrqs_ = 0;
+        runFrames(600);
+        onFrame_ = nullptr;
+        const double perFrame = double(bandCycles_) / 600.0;
+        std::printf("[ MEASURE ] band IRQs with K_PTR_POLL: %llu interrupts in 600 frames, "
+                    "%llu cycles = %.1f cycles a frame = %.2f%% of %llu\n",
+                    static_cast<unsigned long long>(bandIrqs_),
+                    static_cast<unsigned long long>(bandCycles_), perFrame,
+                    100.0 * perFrame / double(kCyclesPerFrame),
+                    static_cast<unsigned long long>(kCyclesPerFrame));
+        RecordProperty("band_poll_cycles_per_frame", std::to_string(perFrame));
+        EXPECT_GE(bandIrqs_, 9u * 599u);
+        EXPECT_LE(perFrame, 3333.0);
+    }
+
+    TEST_F(PointerTest, QuitHidesThePointerAndReleasesCapture)
+    {
+        bootPointer(true);
+        ASSERT_NE(peek(kSpr16YHi) & kSprEnable, 0);
+        ASSERT_TRUE(box_.getMouse()->captured());
+        type("q");
+        expectAtPrompt();
+        EXPECT_EQ(peek(kSpr16YHi) & kSprEnable, 0) << "sprite 16 still on";
+        EXPECT_EQ(peek(Mouse::kRegControl), 0x00);
+        EXPECT_FALSE(box_.getMouse()->captured());
+        EXPECT_EQ(peek(PTR_FLAGS) & PTR_SHOWN, 0);
+    }
+
+    // Ruling 73: the pointer is shown (PTR_SHOWN set) before the band handler exists.
+    TEST_F(PointerTest, ThePointerIsShownBeforeTheBandHandlerIsInstalled)
+    {
+        boot();
+        for (char c : std::string("DESK\r")) box_.getPia()->addKeypress(static_cast<uint8_t>(c));
+        long n = 0;
+        while ((peek(PTR_FLAGS) & PTR_SHOWN) == 0 && n++ < 5'000'000)
+            box_.runInstructions(1);
+        ASSERT_NE(peek(PTR_FLAGS) & PTR_SHOWN, 0) << "DESK never showed the pointer";
+        EXPECT_EQ(peek(VIC::kRegRasterCtl) & VIC::kRasterEnable, 0)
+            << "the raster was already on when the pointer was shown";
+        n = 0;
+        while ((peek(VIC::kRegRasterCtl) & VIC::kRasterEnable) == 0 && n++ < 5'000'000)
+            box_.runInstructions(1);
+        EXPECT_NE(peek(VIC::kRegRasterCtl) & VIC::kRasterEnable, 0);
+    }
+
+    // Ruling 73: STOP at any point while DESK runs takes the clearing path.
+    TEST_F(PointerTest, StopFromARunningDeskReachesAReadableMonitor)
+    {
+        {
+            ASSERT_NO_FATAL_FAILURE(bootPointer(true));
+            box_.getCpu()->requestNmi();
+            runFrames(30);
+            EXPECT_EQ(peek(VIC::kRegRasterCtl) & VIC::kRasterEnable, 0) << "raster still on";
+            EXPECT_EQ(peek(MODULE_BANK), 4) << "not in the monitor";
+            EXPECT_EQ(peek(PTR_FLAGS) & PTR_SHOWN, 0);
+            EXPECT_EQ(peek(kSpr16YHi) & kSprEnable, 0);
+            EXPECT_FALSE(box_.getMouse()->captured());
+            EXPECT_EQ(peek(GUI_RETURN), 0);
+            EXPECT_EQ(std::memcmp(box_.getVideoChip()->glyphRows('A'), &Computer::kCp437Font['A' * 16], 16), 0) << "the ROM font is not showing";
+            EXPECT_NE(screen().find("MFC MONITOR"), std::string::npos) << screen();
+            const auto &bands = box_.getVideoChip()->frameBands();
+            ASSERT_EQ(bands.size(), 1u) << "bands still split";
+            EXPECT_FALSE(bands[0].state.font_ram_active);
+            EXPECT_EQ(bands[0].state.font_set, 0);
+        }
+    }
+
+    TEST_F(PointerTest, StopFromARunningDeskWithNoHostPointerAlsoClears)
+    {
+        bootPointer(false);
+        box_.getCpu()->requestNmi();
+        runFrames(30);
+        EXPECT_EQ(peek(VIC::kRegRasterCtl) & VIC::kRasterEnable, 0) << "raster still on";
+        EXPECT_EQ(peek(MODULE_BANK), 4);
+        EXPECT_EQ(std::memcmp(box_.getVideoChip()->glyphRows('A'), &Computer::kCp437Font['A' * 16], 16), 0) << "the ROM font is not showing";
+        EXPECT_NE(screen().find("MFC MONITOR"), std::string::npos) << screen();
+    }
+
     TEST_F(DeskTest, AnotherKeyDoesNotQuit)
     {
         boot();
