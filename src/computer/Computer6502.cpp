@@ -230,7 +230,8 @@ namespace Computer
         // Module bank table: pre-load each module ROM into a switchable bank in
         // the $B000-$DFFF window (MODULE_BANK selects one; the kernel B: menu maps
         // them on demand). Banks must match the kernel's MODULE_DIR: 1 = BASIC,
-        // 2 = assembler. Add new modules here and in MODULE_DIR together.
+        // 2 = GUI (DESK; not in MODULE_DIR, DESK.PRG maps it). Add new modules here
+        // and in MODULE_DIR together.
         auto installBank = [this](uint8_t bank, const std::string &path, const char *name)
         {
             std::ifstream file(path, std::ios::binary | std::ios::ate);
@@ -252,7 +253,9 @@ namespace Computer
         };
 
         installBank(1, "../kernel/basic.rom", "BASIC");
-        // Bank 2 was the DEV TOOLS assembler; it is part of the monitor (bank 4) now.
+        // Bank 2 was the DEV TOOLS assembler (now part of the monitor, bank 4); it is
+        // the GUI, which DESK.PRG maps and jumps into.
+        installBank(2, "../kernel/gui.rom", "GUI");
         installBank(3, "../kernel/forth.rom", "FORTH");
         // Bank 4 is the monitor. It moved out of kernel ROM: as a disk program it
         // would load at $0800 and overwrite the very memory it exists to inspect,

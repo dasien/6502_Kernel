@@ -1065,6 +1065,51 @@ target_include_directories(gui_kernel_tests PRIVATE
 add_test(NAME gui_kernel
     COMMAND gui_kernel_tests)
 
+# DESK (GUI slice 1): the 21-byte launcher on a real disk, the GUI ROM in bank 2 and
+# its quit sequence, driven from the ] prompt. Boots from a disk image holding the
+# real DESK.PRG, so the ROMs and the program are built first.
+add_executable(gui_desk_tests
+    test_gui_desk.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/Computer6502.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/PIA.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/CPU6502.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/Memory.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/VIC.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/SID.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/RTC.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/PowerSwitch.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/BlockDevice.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/ACIA.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/ResetCircuit.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/TimingCircuit.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/Mouse.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/MapFileParser.cpp
+)
+
+target_link_libraries(gui_desk_tests gtest_main gtest)
+
+target_include_directories(gui_desk_tests PRIVATE
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/include/computer
+    ${CMAKE_SOURCE_DIR}/tests
+)
+
+target_compile_features(gui_desk_tests PRIVATE cxx_std_20)
+
+target_compile_definitions(gui_desk_tests PRIVATE
+    DESK_PRG_PATH="${CMAKE_BINARY_DIR}/programs/desk/desk/DESK.PRG"
+    GUI_ROM_PATH="${CMAKE_BINARY_DIR}/kernel/gui.rom")
+
+foreach(_dep dos_rom kernel_rom gui_rom desk_prg)
+    if(TARGET ${_dep})
+        add_dependencies(gui_desk_tests ${_dep})
+    endif()
+endforeach()
+
+add_test(NAME gui_desk
+    COMMAND gui_desk_tests)
+
 # Add custom test for ROM validation
 add_test(NAME validate_kernel_rom
     COMMAND ${CMAKE_COMMAND}

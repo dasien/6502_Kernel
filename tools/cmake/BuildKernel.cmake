@@ -100,6 +100,26 @@ if(CA65_FOUND AND LD65_FOUND AND AR65_FOUND)
         VERBATIM
     )
 
+    # GUI module ROM (bank 2): the desktop DESK.PRG maps and jumps into. Built like
+    # the monitor's. -I src/kernel so .include "kernel_vars.inc" resolves.
+    set(GUI_ASM_SOURCE ${CMAKE_SOURCE_DIR}/src/kernel/gui/gui.asm)
+    set(GUI_CONFIG ${CMAKE_SOURCE_DIR}/src/kernel/gui/gui_memory.cfg)
+    set(GUI_OBJECT ${CMAKE_BINARY_DIR}/kernel/gui.o)
+    set(GUI_ROM ${CMAKE_BINARY_DIR}/kernel/gui.rom)
+    set(GUI_MAP ${CMAKE_BINARY_DIR}/kernel/gui.map)
+
+    add_custom_target(gui_rom ALL
+        COMMAND ca65 ${GUI_ASM_SOURCE} -I ${CMAKE_SOURCE_DIR}/src/kernel -o ${GUI_OBJECT}
+        COMMAND ca65 ${CMAKE_SOURCE_DIR}/src/kernel/romid/gui.s -I ${CMAKE_SOURCE_DIR}/src/kernel -o ${CMAKE_BINARY_DIR}/kernel/romid_gui.o
+        COMMAND ld65 -C ${GUI_CONFIG} ${GUI_OBJECT} ${CMAKE_BINARY_DIR}/kernel/romid_gui.o -o ${GUI_ROM} -m ${GUI_MAP}
+        COMMENT "Building GUI module ROM (bank 2)"
+        WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/kernel
+        DEPENDS ${GUI_ASM_SOURCE} ${GUI_CONFIG}
+                ${CMAKE_SOURCE_DIR}/src/kernel/romid/gui.s ${CMAKE_SOURCE_DIR}/src/kernel/romid.inc
+                ${CMAKE_SOURCE_DIR}/src/kernel/kernel_vars.inc
+        VERBATIM
+    )
+
     set(FORTH_DIR ${CMAKE_SOURCE_DIR}/src/kernel/forth)
     set(FORTH_ASM_SOURCE ${FORTH_DIR}/forth.s)
     set(FORTH_CONFIG ${FORTH_DIR}/forth_memory.cfg)
