@@ -8,6 +8,7 @@ routines MFC's desktop (`src/kernel/gui/`) adapts. Nothing here is built or link
 | File here | Upstream path | Adapted into |
 |---|---|---|
 | `graph/pattern.s` | `kernal/graph/pattern.s` | `GUI_SETPATTERN` in `src/kernel/gui/gui.asm` (`_SetPattern`: pattern number times 8 into a pattern table; the table's contents are new art) |
+| `mouse/mouse1.s` | `kernal/mouse/mouse1.s` | `GUI_INREGION` in `src/kernel/gui/gui.asm` (`_IsMseInRegion`: the same four-edge inclusive compares in the same order, on a point in memory, with y widened to 16 bits for 400 lines) |
 
 ## Provenance and licensing
 
