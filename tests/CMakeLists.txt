@@ -1099,6 +1099,7 @@ target_compile_features(gui_desk_tests PRIVATE cxx_std_20)
 
 target_compile_definitions(gui_desk_tests PRIVATE
     DESK_PRG_PATH="${CMAKE_BINARY_DIR}/programs/desk/desk/DESK.PRG"
+    DESK_FNT_PATH="${CMAKE_SOURCE_DIR}/programs/desk/DESK.FNT"
     GUI_ROM_PATH="${CMAKE_BINARY_DIR}/kernel/gui.rom"
     GUI_LBL_PATH="${CMAKE_BINARY_DIR}/kernel/gui.lbl")
 
@@ -1206,6 +1207,16 @@ if(PYTHON3_EXECUTABLE)
 else()
     message(WARNING "python3 not found - skipping opcode_table_current test")
 endif()
+
+# Drift guard: the GUI's proportional font (programs/desk/DESK.FNT) is generated from
+# the CP437 ROM glyphs by tools/mkfont; this fails if the committed file differs from
+# the generator's output.
+add_test(NAME font_current
+    COMMAND ${CMAKE_COMMAND}
+    -DMKFONT=$<TARGET_FILE:mkfont>
+    -DCOMMITTED=${CMAKE_SOURCE_DIR}/programs/desk/DESK.FNT
+    -DWORK=${CMAKE_BINARY_DIR}/font_current_test
+    -P ${CMAKE_SOURCE_DIR}/tests/scripts/check_font_current.cmake)
 
 # Architectural guard: kernel.asm is the BIOS, monitor.asm is the interactive
 # monitor in bank 4. They are separate link units, so the assembler already stops

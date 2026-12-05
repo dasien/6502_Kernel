@@ -11,6 +11,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -76,6 +77,46 @@ namespace
         return std::vector<uint8_t>(std::istreambuf_iterator<char>(f), {});
     }
 
+    // The committed proportional font (programs/desk/DESK.FNT), read by the layout
+    // documented in gui.asm: header, bit-offset table, strip.
+    struct PropFont
+    {
+        std::vector<uint8_t> raw;
+        bool load()
+        {
+            raw = readFile(DESK_FNT_PATH);
+            return raw.size() > 200;
+        }
+        int stripBytes() const { return raw[6] | (raw[7] << 8); }
+        int first() const { return raw[4]; }
+        int last() const { return raw[5]; }
+        int offset(int ch) const
+        {
+            const size_t at = 8 + 2 * size_t(ch - first());
+            return raw[at] | (raw[at + 1] << 8);
+        }
+        int width(int ch) const { return offset(ch + 1) - offset(ch); }
+        // Column c (0-based) of glyph ch in pixel row y: 1 = foreground.
+        int bit(int ch, int c, int y) const
+        {
+            const int b = offset(ch) + c;
+            const size_t strip = 8 + 2 * size_t(last() - first() + 2);
+            return (raw[strip + size_t(y) * size_t(stripBytes()) + size_t(b / 8)] >> (7 - b % 8)) & 1;
+        }
+    };
+
+    // One pixel of the plane out of the nine font sets (readFont's bytes).
+    int planePixel(const std::vector<uint8_t> &font, int x, int y)
+    {
+        const int cx = x / 8, cy = y / 16, band = cy / 3;
+        const int glyph = (cy % 3) * 80 + cx;
+        return (font[size_t(band) * 4096 + size_t(glyph) * 16 + size_t(y % 16)] >> (7 - x % 8)) & 1;
+    }
+
+    constexpr uint16_t TXT_PTR = 0x54;
+    constexpr uint16_t kStringAt = 0x7F00;    // user RAM, clear of the font at $7000
+    constexpr uint8_t kBarAttr = 0x70;
+
     class DeskTest : public ::testing::Test
     {
     protected:
@@ -91,11 +132,12 @@ namespace
         }
 
         // Boot to the ] prompt from a disk that holds DESK.PRG.
-        void boot()
+        void boot(bool withFont = true)
         {
             image_ = (std::filesystem::temp_directory_path() / "mfc_desk_test.img").string();
-            const std::vector<uint8_t> img =
-                Fat16ImageBuilder::build({{"DESK.PRG", deskPrg_, ""}});
+            std::vector<Fat16File> files = {{"DESK.PRG", deskPrg_, ""}};
+            if (withFont) files.push_back({"DESK.FNT", readFile(DESK_FNT_PATH), "SYSTEM"});
+            const std::vector<uint8_t> img = Fat16ImageBuilder::build(files);
             std::ofstream f(image_, std::ios::binary | std::ios::trunc);
             f.write(reinterpret_cast<const char *>(img.data()),
                     static_cast<std::streamsize>(img.size()));
@@ -430,14 +472,15 @@ namespace
             {
                 ASSERT_EQ(box_.getVideoChip()->getCharacterAt(uint16_t(cx), uint16_t(cy)),
                           (cy % 3) * 80 + cx) << "glyph at " << cx << "," << cy;
-                ASSERT_EQ(box_.getVideoChip()->getColorAt(uint16_t(cx), uint16_t(cy)), kDeskAttr)
+                ASSERT_EQ(box_.getVideoChip()->getColorAt(uint16_t(cx), uint16_t(cy)),
+                          cy == 0 ? kBarAttr : kDeskAttr)
                     << "colour at " << cx << "," << cy;
             }
 
         // The font sets: every pixel of the 640x400 plane is the pattern.
         const std::vector<uint8_t> font = readFont(9);
         long wrong = 0;
-        for (int y = 0; y < 400; ++y)
+        for (int y = 16; y < 400; ++y)          // below the menu bar (cell row 0)
             for (int x = 0; x < 640; ++x)
             {
                 const int cx = x / 8, cy = y / 16, band = cy / 3;
@@ -728,6 +771,158 @@ namespace
         EXPECT_EQ(peek(MODULE_BANK), 4);
         EXPECT_EQ(std::memcmp(box_.getVideoChip()->glyphRows('A'), &Computer::kCp437Font['A' * 16], 16), 0) << "the ROM font is not showing";
         EXPECT_NE(screen().find("MFC MONITOR"), std::string::npos) << screen();
+    }
+
+    // ---- the proportional font and the menu bar (GUI slice 2) -------------------
+
+    TEST(PropFontFile, NarrowGlyphsAreNarrowerAndTrimmedPixelsMatchTheRomInk)
+    {
+        PropFont f;
+        ASSERT_TRUE(f.load()) << DESK_FNT_PATH;
+        ASSERT_EQ(f.raw[0], 'P');
+        ASSERT_EQ(f.raw[1], 'F');
+        EXPECT_EQ(f.raw[2], 16);                  // height
+        EXPECT_EQ(f.first(), 0x20);
+        EXPECT_EQ(f.last(), 0x7E);
+        EXPECT_LT(f.width('i'), f.width('M'));
+        EXPECT_GE(f.width('M'), 8);
+        for (int ch = f.first(); ch <= f.last(); ++ch)
+        {
+            SCOPED_TRACE(std::string("glyph ") + char(ch));
+            const uint8_t *rom = &Computer::kCp437Font[ch * 16];
+            int lo = 8, hi = -1;
+            for (int y = 0; y < 16; ++y)
+                for (int x = 0; x < 8; ++x)
+                    if (rom[y] & (0x80 >> x)) { lo = std::min(lo, x); hi = std::max(hi, x); }
+            if (hi < 0) continue;                 // the space: no ink to compare
+            const int ink = hi - lo + 1;
+            EXPECT_EQ(f.width(ch), ink + 1);      // ink plus one pixel of spacing
+            for (int y = 0; y < 16; ++y)
+            {
+                for (int c = 0; c < ink; ++c)
+                    ASSERT_EQ(f.bit(ch, c, y), (rom[y] >> (7 - (lo + c))) & 1) << "row " << y << " col " << c;
+                ASSERT_EQ(f.bit(ch, ink, y), 0) << "the spacing column has ink, row " << y;
+            }
+        }
+    }
+
+    TEST_F(DeskTest, WithNoFontFileDeskReturnsToThePromptCleanly)
+    {
+        boot(false);
+        dirtyTheMachine();
+        type("DESK\r");
+        expectAtPrompt();
+        EXPECT_EQ(peek(VIC::kRegRasterCtl) & VIC::kRasterEnable, 0) << "raster still on";
+        for (int set = 0; set < 16; ++set)
+            EXPECT_TRUE(setAIsCp437(set)) << "font set " << set << " not reset to CP437";
+        EXPECT_EQ(peek(GUI_RETURN), 0);
+    }
+
+    TEST_F(DeskTest, ATextLineAtAnUnalignedXMergesIntoThePixelsAlreadyThere)
+    {
+        bootDesk();
+        PropFont f;
+        ASSERT_TRUE(f.load());
+        const std::string text = "Hello, wide world: ijl|!";
+        const int x0 = 13, y0 = 160;              // x not a multiple of 8; cell row 10, band 3
+        for (size_t i = 0; i < text.size(); ++i) poke(uint16_t(kStringAt + i), uint8_t(text[i]));
+        poke(uint16_t(kStringAt + text.size()), 0);
+        poke(TXT_PTR, kStringAt & 0xFF); poke(TXT_PTR + 1, kStringAt >> 8);
+        poke(MAP_X, x0); poke(MAP_X + 1, 0); poke(MAP_Y, y0); poke(MAP_Y + 1, 0);
+        const std::vector<uint8_t> before = readFont(9);
+        call(labels_.at("GUI_TEXT"));
+        const std::vector<uint8_t> after = readFont(9);
+
+        // Expected: a glyph's first min(width, 8) columns replace the pixels under them;
+        // every other pixel of the plane is as it was.
+        std::vector<uint8_t> want(size_t(640) * 400);
+        for (int y = 0; y < 400; ++y)
+            for (int x = 0; x < 640; ++x) want[size_t(y) * 640 + size_t(x)] = uint8_t(planePixel(before, x, y));
+        int pen = x0;
+        for (char c : text)
+        {
+            const int w = f.width(c), cols = std::min(w, 8);
+            for (int row = 0; row < 16; ++row)
+                for (int col = 0; col < cols; ++col)
+                    want[size_t(y0 + row) * 640 + size_t(pen + col)] = uint8_t(f.bit(c, col, row));
+            pen += w;
+        }
+        long wrong = 0;
+        for (int y = 0; y < 400; ++y)
+            for (int x = 0; x < 640; ++x)
+                if (planePixel(after, x, y) != want[size_t(y) * 640 + size_t(x)]) ++wrong;
+        EXPECT_EQ(wrong, 0) << "pixels differing from the expected bitmap";
+        EXPECT_EQ(peek(MAP_X) | (peek(MAP_X + 1) << 8), pen) << "the pen did not advance by the widths";
+        // And the text really is there: some ink in the line.
+        int ink = 0;
+        for (int y = y0; y < y0 + 16; ++y)
+            for (int x = x0; x < pen; ++x) ink += planePixel(after, x, y) != planePixel(before, x, y);
+        EXPECT_GT(ink, 100);
+    }
+
+    TEST_F(DeskTest, AFortyCharacterProportionalLineFitsItsBudget)
+    {
+        bootDesk();
+        const std::string text = "The quick brown fox jumps over lazy dogs";   // 40 characters
+        ASSERT_EQ(text.size(), 40u);
+        for (size_t i = 0; i < text.size(); ++i) poke(uint16_t(kStringAt + i), uint8_t(text[i]));
+        poke(uint16_t(kStringAt + 40), 0);
+        poke(TXT_PTR, kStringAt & 0xFF); poke(TXT_PTR + 1, kStringAt >> 8);
+        poke(MAP_X, 5); poke(MAP_X + 1, 0); poke(MAP_Y, 160); poke(MAP_Y + 1, 0);
+        const uint64_t cycles = call(labels_.at("GUI_TEXT"));
+        std::printf("[ MEASURE ] 40-character proportional line: %llu cycles = %.2f ms at 4 MHz\n",
+                    static_cast<unsigned long long>(cycles), cycles / 4000.0);
+        RecordProperty("text_line_cycles", std::to_string(cycles));
+        EXPECT_LE(cycles, 200'000u) << "over the 50 ms text budget";
+    }
+
+    TEST_F(DeskTest, TheMenuBarColoursRowZeroAndDrawsTheTitles)
+    {
+        bootDesk();
+        for (int cx = 0; cx < 80; ++cx)
+        {
+            EXPECT_EQ(box_.getVideoChip()->getColorAt(uint16_t(cx), 0), kBarAttr) << "bar colour, cell " << cx;
+            EXPECT_EQ(box_.getVideoChip()->getCharacterAt(uint16_t(cx), 0), cx) << "bar glyph, cell " << cx;
+            EXPECT_EQ(box_.getVideoChip()->getColorAt(uint16_t(cx), 1), kDeskAttr) << "row 1, cell " << cx;
+        }
+
+        // The titles come from MENU_TAB: x (word), NUL-terminated text; $FFFF ends it.
+        // The module is ROM, so read the table out of the ROM image at its label.
+        const std::vector<uint8_t> rom = readFile(GUI_ROM_PATH);
+        size_t at = labels_.at("MENU_TAB") - 0xB000;
+        PropFont f;
+        ASSERT_TRUE(f.load());
+        const std::vector<uint8_t> font = readFont(9);
+        std::vector<int> covered(640, 0);         // columns under a drawn glyph
+        std::string first;
+        int titles = 0;
+        while (!(rom[at] == 0xFF && rom[at + 1] == 0xFF))
+        {
+            int pen = rom[at] | (rom[at + 1] << 8);
+            at += 2;
+            std::string title;
+            while (rom[at]) title.push_back(char(rom[at++]));
+            ++at;
+            if (titles++ == 0) first = title;
+            for (char c : title)
+            {
+                const int cols = std::min(f.width(c), 8);
+                for (int row = 0; row < 16; ++row)
+                    for (int col = 0; col < cols; ++col)
+                        ASSERT_EQ(planePixel(font, pen + col, row), f.bit(c, col, row))
+                            << "title " << title << " pixel " << pen + col << "," << row;
+                for (int col = 0; col < f.width(c); ++col) covered[size_t(pen + col)] = 1;
+                pen += f.width(c);
+            }
+        }
+        EXPECT_EQ(first, "File");
+        EXPECT_GE(titles, 1);
+        // Everything in the bar that no title covers is background.
+        long stray = 0;
+        for (int y = 0; y < 16; ++y)
+            for (int x = 0; x < 640; ++x)
+                if (!covered[size_t(x)]) stray += planePixel(font, x, y);
+        EXPECT_EQ(stray, 0);
     }
 
     TEST_F(DeskTest, AnotherKeyDoesNotQuit)
