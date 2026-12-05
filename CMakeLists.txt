@@ -115,6 +115,15 @@ if(PNG2ART_M)
     target_link_libraries(png2art PRIVATE ${PNG2ART_M})
 endif()
 
+# ----------------------------------------------------------------
+# mkfont - generate the GUI's proportional font (programs/desk/DESK.FNT) from the
+# CP437 8x16 ROM glyphs. The committed font is checked against it (font_current).
+#   ./bin/mkfont programs/desk/DESK.FNT
+# ----------------------------------------------------------------
+add_executable(mkfont tools/mkfont/mkfont.cpp)
+target_include_directories(mkfont PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_compile_features(mkfont PRIVATE cxx_std_20)
+
 # Assemble the default disk.img the GUI loads (${CMAKE_BINARY_DIR}/disk.img).
 # Explicit target -- NOT part of `ninja`/ALL -- so routine builds never rewrite the
 # disk. The programs are ordinary targets, so `ninja disk` rebuilds whichever of

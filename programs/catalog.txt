@@ -49,7 +49,8 @@ dir     = programs/desk
 sources = desk.s
 config  = desk.cfg
 program = DESK.PRG -> DESK.PRG
-desc    = the desktop: a 21-byte stub that maps the GUI ROM (module bank 2)
+data    = DESK.FNT -> SYSTEM/DESK.FNT
+desc    = the desktop: a 21-byte stub that maps the GUI ROM (module bank 2); DESK.FNT is its proportional font
 
 [edit]
 dir     = programs/edit
