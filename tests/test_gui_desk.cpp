@@ -1431,24 +1431,38 @@ namespace
         EXPECT_EQ(text.find("'q'"), std::string::npos);
     }
 
+    // DESK's main loop waits on the frame (K_WAIT_FRAME), so a key only reaches it while
+    // frames advance: run the frame clock, and check the key was read (the buffer is
+    // empty) as well as that DESK is still running. Without the first check a key that
+    // is never read would pass for one that does not quit.
     TEST_F(DeskTest, AnotherKeyDoesNotQuit)
     {
         boot();
         launch();
-        type("A");
-        EXPECT_EQ(bank(), 2);
-        type("x1 ");
-        EXPECT_EQ(bank(), 2);
+        ASSERT_NO_FATAL_FAILURE(startClock());
+        for (uint8_t key : {uint8_t('A'), uint8_t('x'), uint8_t('1'), uint8_t(' ')})
+        {
+            SCOPED_TRACE("key " + std::to_string(key));
+            box_.getPia()->addKeypress(key);
+            runFrames(5);
+            EXPECT_FALSE(box_.getPia()->hasKeypress()) << "DESK never read the key";
+            EXPECT_EQ(bank(), 2) << "DESK quit on a key";
+        }
     }
 
     TEST_F(DeskTest, ALoneEscDoesNotQuit)
     {
         boot();
         launch();
-        type("\x1B");
-        EXPECT_EQ(bank(), 2);
-        type("\x1B");
-        EXPECT_EQ(bank(), 2);
+        ASSERT_NO_FATAL_FAILURE(startClock());
+        for (int i = 0; i < 2; ++i)
+        {
+            SCOPED_TRACE("ESC " + std::to_string(i + 1));
+            box_.getPia()->addKeypress(0x1B);
+            runFrames(5);
+            EXPECT_FALSE(box_.getPia()->hasKeypress()) << "DESK never read the key";
+            EXPECT_EQ(bank(), 2) << "DESK quit on a lone ESC";
+        }
     }
 
     TEST_F(DeskTest, WithNoGuiRomDeskReturnsToThePrompt)
