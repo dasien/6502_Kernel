@@ -314,6 +314,26 @@ namespace
             return cpu->getCycles() - t0;
         }
 
+        // As call(), with A and X set at the JSR (a menu table's address, say).
+        uint64_t callAX(uint16_t addr, uint8_t a, uint8_t x)
+        {
+            runToIdle();
+            auto *cpu = box_.getCpu();
+            const uint16_t ret = uint16_t(idle_ - 1);
+            cpu->pushByte(uint8_t(ret >> 8));
+            cpu->pushByte(uint8_t(ret & 0xFF));
+            cpu->reg.PC = addr;
+            cpu->reg.A = a;
+            cpu->reg.X = x;
+            const uint64_t t0 = cpu->getCycles();
+            for (long n = 0; cpu->reg.PC != idle_; ++n)
+            {
+                if (n > 20'000'000L) { ADD_FAILURE() << "call never returned"; break; }
+                tick();
+            }
+            return cpu->getCycles() - t0;
+        }
+
         // The first `sets` font sets through the font port.
         std::vector<uint8_t> readFont(int sets)
         {
@@ -332,6 +352,75 @@ namespace
             ASSERT_NO_FATAL_FAILURE(startClock());
             ASSERT_NO_FATAL_FAILURE(runToIdle());
             runFrames(3);
+        }
+
+        // ---- menus: the module's tables read out of its ROM image --------------------
+        struct MenuItem { std::string text; int type; int target; };
+        struct Menu
+        {
+            int top, bottom, left, right, count, orient;
+            std::vector<MenuItem> items;
+        };
+
+        Menu readMenu(const std::vector<uint8_t> &rom, size_t addr)
+        {
+            auto word = [&](size_t a) { return rom[a - 0xB000] | (rom[a - 0xB000 + 1] << 8); };
+            Menu m{};
+            m.top = word(addr);
+            m.bottom = word(addr + 2);
+            m.left = word(addr + 4);
+            m.right = word(addr + 6);
+            m.count = rom[addr - 0xB000 + 8] & 0x1F;
+            m.orient = rom[addr - 0xB000 + 8] & 0x80;
+            for (int k = 0; k < m.count; ++k)
+            {
+                const size_t it = addr + 9 + 5 * size_t(k);
+                MenuItem mi{};
+                for (size_t t = size_t(word(it)); rom[t - 0xB000]; ++t) mi.text.push_back(char(rom[t - 0xB000]));
+                mi.type = rom[it - 0xB000 + 2];
+                mi.target = word(it + 3);
+                m.items.push_back(mi);
+            }
+            return m;
+        }
+
+        // The state page's title slots (BAR_X): slot i spans cells [BAR_X[i], BAR_X[i+1]).
+        static constexpr uint16_t BAR_X = 0x0472, TEST_COUNT = 0x046F, MENU_OPEN = 0x045A,
+                                  MENU_HI = 0x045B, MENU_CX = 0x045C, BAR_SEL = 0x0471,
+                                  EVT_FLAGS = 0x0430;
+        static constexpr uint8_t kMenuAttr = 0x70, kMenuHiAttr = 0x07;
+
+        int slotStart(int i) { return peek(uint16_t(BAR_X + i)) * 8; }
+        int titleX(int i) { return (slotStart(i) + slotStart(i + 1)) / 2; }
+
+        // Host mouse: move, let two frames poll it, press for three, release, settle.
+        void moveTo(int x, int y)
+        {
+            box_.getMouse()->setPosition(x, y);
+            runFrames(2);
+        }
+        void click(int x, int y)
+        {
+            moveTo(x, y);
+            box_.getMouse()->setButtons(Mouse::kButtonLeft);
+            runFrames(3);
+            box_.getMouse()->setButtons(0);
+            runFrames(2);
+        }
+
+        // Quit through the menu with the host mouse: File, then its Quit item.
+        void quitThroughMenu()
+        {
+            const std::vector<uint8_t> rom = readFile(GUI_ROM_PATH);
+            const Menu file = readMenu(rom, labels_.at("FILE_MENU"));
+            int quit = -1;
+            for (int k = 0; k < file.count; ++k)
+                if (file.items[size_t(k)].text == "Quit") quit = k;
+            ASSERT_GE(quit, 0);
+            click(titleX(0), 8);
+            ASSERT_NE(peek(MENU_OPEN), 0) << "File did not drop";
+            click(file.left + 16, file.top + 16 * quit + 8);
+            for (int i = 0; i < 20 && bank() != 0; ++i) runFrames(1);
         }
 
         std::map<std::string, uint16_t> labels_;
@@ -372,30 +461,36 @@ namespace
     {
         boot();
         launch();
-        // Stepped one instruction at a time, the CPU is in the module's window
-        // (it calls the kernel for each key poll, so not on every step).
+        // Stepped one instruction at a time, with the frame clock running (the main
+        // loop waits on the frame), the CPU is in the module's window (it calls the
+        // kernel for the keys and the frame wait, so not on every step).
+        ASSERT_NO_FATAL_FAILURE(startClock());
         int inModule = 0;
-        for (int i = 0; i < 2000; ++i)
+        for (int i = 0; i < 60000; ++i)
         {
-            box_.runInstructions(1);
+            tick();
             const uint16_t pc = box_.getCpu()->reg.PC;
             if (pc >= 0xB000 && pc < 0xF000) ++inModule;
         }
         EXPECT_GT(inModule, 0) << "the module is not what is running";
     }
 
-    TEST_F(DeskTest, QQuitsThroughTheQuitSequenceToThePrompt)
+    // Criteria 8 and 11: Quit (the File menu's last item) is the way out, and it leaves
+    // everything as the old Q key did.
+    TEST_F(DeskTest, TheQuitMenuItemQuitsThroughTheQuitSequenceToThePrompt)
     {
-        for (char q : {'Q', 'q'})
         {
-            SCOPED_TRACE(std::string("key ") + q);
             boot();
+            box_.getMouse()->setSourceAttached(true);
             launch();
+            ASSERT_NO_FATAL_FAILURE(startClock());
+            ASSERT_NO_FATAL_FAILURE(runToIdle());
+            runFrames(3);
             dirtyTheMachine();
             for (int set = 0; set < 16; ++set)
                 ASSERT_FALSE(setAIsCp437(set)) << "font set " << set << " not dirtied";
 
-            type(std::string(1, q));
+            ASSERT_NO_FATAL_FAILURE(quitThroughMenu());
 
             expectAtPrompt();
             // An end-state check: the clear on the way back to ] also turns the raster
@@ -715,7 +810,7 @@ namespace
         bootPointer(true);
         ASSERT_NE(peek(kSpr16YHi) & kSprEnable, 0);
         ASSERT_TRUE(box_.getMouse()->captured());
-        type("q");
+        ASSERT_NO_FATAL_FAILURE(quitThroughMenu());
         expectAtPrompt();
         EXPECT_EQ(peek(kSpr16YHi) & kSprEnable, 0) << "sprite 16 still on";
         EXPECT_EQ(peek(Mouse::kRegControl), 0x00);
@@ -886,23 +981,21 @@ namespace
             EXPECT_EQ(box_.getVideoChip()->getColorAt(uint16_t(cx), 1), kDeskAttr) << "row 1, cell " << cx;
         }
 
-        // The titles come from MENU_TAB: x (word), NUL-terminated text; $FFFF ends it.
-        // The module is ROM, so read the table out of the ROM image at its label.
+        // The titles come from MENU_TAB, a menu table: its items' texts, each in a slot of
+        // whole cells (BAR_X), the pen one cell in. Read the table out of the ROM image.
         const std::vector<uint8_t> rom = readFile(GUI_ROM_PATH);
-        size_t at = labels_.at("MENU_TAB") - 0xB000;
+        const Menu bar = readMenu(rom, labels_.at("MENU_TAB"));
         PropFont f;
         ASSERT_TRUE(f.load());
         const std::vector<uint8_t> font = readFont(9);
         std::vector<int> covered(640, 0);         // columns under a drawn glyph
         std::string first;
         int titles = 0;
-        while (!(rom[at] == 0xFF && rom[at + 1] == 0xFF))
+        for (const MenuItem &item : bar.items)
         {
-            int pen = rom[at] | (rom[at + 1] << 8);
-            at += 2;
-            std::string title;
-            while (rom[at]) title.push_back(char(rom[at++]));
-            ++at;
+            const std::string &title = item.text;
+            int pen = slotStart(titles) + 8;
+            EXPECT_EQ(slotStart(titles) % 8, 0);
             if (titles++ == 0) first = title;
             for (char c : title)
             {
@@ -925,24 +1018,451 @@ namespace
         EXPECT_EQ(stray, 0);
     }
 
+    // ---- GUI_TEXT's limits (criteria 13 and 14) ----------------------------------
+
+    class ClipTest : public DeskTest
+    {
+    protected:
+        void putText(const std::string &text, int x, int y)
+        {
+            for (size_t i = 0; i < text.size(); ++i) poke(uint16_t(kStringAt + i), uint8_t(text[i]));
+            poke(uint16_t(kStringAt + text.size()), 0);
+            poke(TXT_PTR, kStringAt & 0xFF); poke(TXT_PTR + 1, kStringAt >> 8);
+            poke(MAP_X, uint8_t(x & 0xFF)); poke(MAP_X + 1, uint8_t(x >> 8));
+            poke(MAP_Y, uint8_t(y & 0xFF)); poke(MAP_Y + 1, uint8_t(y >> 8));
+            call(labels_.at("GUI_TEXT"));
+        }
+    };
+
+    TEST_F(ClipTest, ATextRunningPastTheRightEdgeWritesNoCellOfTheNextRow)
+    {
+        bootDesk();
+        const std::vector<uint8_t> before = readFont(9);
+        putText("WWWWWWWWWWWWWWWWWWWW", 600, 160);      // runs from x = 600 to well past 640
+        const std::vector<uint8_t> after = readFont(9);
+        // The only bytes that may change are those of cells 75-79 of cell row 10 (band 3,
+        // cell row 1 in the band: glyph 80 + column), 16 bytes each.
+        std::vector<char> allowed(after.size(), 0);
+        for (int cx = 75; cx < 80; ++cx)
+            for (int r = 0; r < 16; ++r) allowed[size_t(3) * 4096 + size_t(80 + cx) * 16 + size_t(r)] = 1;
+        long stray = 0, changed = 0;
+        for (size_t i = 0; i < after.size(); ++i)
+        {
+            if (after[i] != before[i]) { ++changed; if (!allowed[i]) ++stray; }
+        }
+        EXPECT_GT(changed, 0) << "the text drew nothing inside the plane";
+        EXPECT_EQ(stray, 0) << "bytes outside the row's last five cells changed (the next cell row?)";
+        // And the first cell of the next cell row (x 0-7, y 176-191) is exactly as it was.
+        for (int y = 176; y < 192; ++y)
+            for (int x = 0; x < 8; ++x)
+                EXPECT_EQ(planePixel(after, x, y), planePixel(before, x, y));
+    }
+
+    TEST_F(ClipTest, APenAtOrPastX640DrawsNothing)
+    {
+        bootDesk();
+        const std::vector<uint8_t> before = readFont(9);
+        for (int x : {640, 641, 700, 767, 768, 1000})
+        {
+            SCOPED_TRACE("x " + std::to_string(x));
+            putText("Hello", x, 160);
+            EXPECT_EQ(readFont(9), before);
+        }
+    }
+
+    TEST_F(ClipTest, APenYThatIsNotACellRowOrIs400OrMoreDrawsNothing)
+    {
+        bootDesk();
+        const std::vector<uint8_t> before = readFont(9);
+        for (int y : {1, 8, 15, 161, 175, 399, 400, 416, 512, 1600})
+        {
+            SCOPED_TRACE("y " + std::to_string(y));
+            putText("Hello", 40, y);
+            EXPECT_EQ(readFont(9), before);
+        }
+        // The last cell row is still good.
+        putText("Hello", 40, 384);
+        EXPECT_NE(readFont(9), before) << "y 384 is the last cell row and must draw";
+    }
+
+    // ---- menus (GUI slice 2, second half) ---------------------------------------
+
+    class MenuTest : public PointerTest
+    {
+    protected:
+        Menu bar_{}, file_{}, edit_{};
+        PropFont font_;
+        static constexpr uint16_t kTable = 0x7E00, kStrings = 0x7F00;
+
+        void bootMenu(bool withMouse = true)
+        {
+            ASSERT_NO_FATAL_FAILURE(bootPointer(withMouse));
+            const std::vector<uint8_t> rom = readFile(GUI_ROM_PATH);
+            bar_ = readMenu(rom, labels_.at("MENU_TAB"));
+            file_ = readMenu(rom, labels_.at("FILE_MENU"));
+            edit_ = readMenu(rom, labels_.at("EDIT_MENU"));
+            ASSERT_TRUE(font_.load());
+        }
+
+        int colour(int cx, int cy) { return box_.getVideoChip()->getColorAt(uint16_t(cx), uint16_t(cy)); }
+        bool rectIs(int cx, int cy, int cw, int ch, int attr)
+        {
+            for (int y = cy; y < cy + ch; ++y)
+                for (int x = cx; x < cx + cw; ++x)
+                    if (colour(x, y) != attr) return false;
+            return true;
+        }
+        int ptrY() { return peek(0x02EB) | (peek(0x02EC) << 8); }
+
+        // Every pixel of the menu's cells: its items' text where the module sets it (a
+        // cell in from the left, the first min(width, 8) columns of each glyph) and
+        // background everywhere else.
+        void expectMenuPixels(const Menu &m, int cx0, int cy0, int cw, int ch)
+        {
+            const std::vector<uint8_t> font = readFont(9);
+            std::vector<uint8_t> want(size_t(cw) * 8 * size_t(ch) * 16, 0);
+            const int w = cw * 8;
+            for (size_t k = 0; k < m.items.size() && int(k) < ch; ++k)
+            {
+                int pen = 8;
+                for (char c : m.items[k].text)
+                {
+                    const int cols = std::min(font_.width(c), 8);
+                    for (int row = 0; row < 16; ++row)
+                        for (int col = 0; col < cols; ++col)
+                            want[(k * 16 + size_t(row)) * size_t(w) + size_t(pen + col)] = uint8_t(font_.bit(c, col, row));
+                    pen += font_.width(c);
+                }
+            }
+            long wrong = 0, ink = 0;
+            for (int y = 0; y < ch * 16; ++y)
+                for (int x = 0; x < w; ++x)
+                {
+                    const int got = planePixel(font, cx0 * 8 + x, cy0 * 16 + y);
+                    ink += got;
+                    if (got != want[size_t(y) * size_t(w) + size_t(x)]) ++wrong;
+                }
+            EXPECT_EQ(wrong, 0) << "menu pixels differ from background plus item text";
+            EXPECT_GT(ink, 50) << "no item text in the menu";
+        }
+
+        // A vertical menu table in user RAM: top, bottom, left, right, then the items.
+        void pokeMenu(int top, int bottom, int left, int right, const std::vector<std::string> &texts)
+        {
+            auto w = [&](uint16_t a, int v) { poke(a, uint8_t(v & 0xFF)); poke(uint16_t(a + 1), uint8_t(v >> 8)); };
+            w(kTable, top); w(kTable + 2, bottom); w(kTable + 4, left); w(kTable + 6, right);
+            poke(kTable + 8, uint8_t(0x80 | texts.size()));
+            uint16_t s = kStrings;
+            for (size_t k = 0; k < texts.size(); ++k)
+            {
+                const uint16_t it = uint16_t(kTable + 9 + 5 * k);
+                w(it, s);
+                poke(uint16_t(it + 2), 0);
+                w(uint16_t(it + 3), 0);
+                for (char c : texts[k]) poke(s++, uint8_t(c));
+                poke(s++, 0);
+            }
+        }
+    };
+
+    TEST_F(MenuTest, TheMenuTablesAreInTheDocumentedFormatAndOnTheCellGrid)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootMenu());
+        // The bar: a horizontal menu of titles, each dropping a menu table (SUB_MENU).
+        EXPECT_EQ(bar_.orient, 0x00);
+        ASSERT_EQ(bar_.count, 2);
+        EXPECT_EQ(bar_.items[0].text, "File");
+        EXPECT_EQ(bar_.items[0].type, 0x80);
+        EXPECT_EQ(bar_.items[0].target, labels_.at("FILE_MENU"));
+        EXPECT_EQ(bar_.items[1].target, labels_.at("EDIT_MENU"));
+        // Drop-downs: vertical, items one cell row (16 px) tall, rectangles on the 8x16 grid.
+        for (const Menu *m : {&file_, &edit_})
+        {
+            EXPECT_EQ(m->orient, 0x80);
+            EXPECT_EQ(m->left % 8, 0);
+            EXPECT_EQ((m->right + 1) % 8, 0);
+            EXPECT_EQ(m->top % 16, 0);
+            EXPECT_EQ((m->bottom + 1) % 16, 0);
+            EXPECT_EQ(m->bottom - m->top + 1, 16 * m->count) << "items are 16 pixels tall";
+            for (const MenuItem &it : m->items) EXPECT_EQ(it.type, 0x00);
+        }
+        // The File menu holds a test item and Quit, whose routine is the quit sequence.
+        ASSERT_EQ(file_.count, 2);
+        EXPECT_EQ(file_.items[0].text, "Test");
+        EXPECT_EQ(file_.items[1].text, "Quit");
+        EXPECT_EQ(file_.items[1].target, labels_.at("GUI_QUIT"));
+        EXPECT_EQ(file_.items[0].target, labels_.at("GUI_TEST_ITEM"));
+        // Each title's slot is whole cells.
+        for (int i = 0; i <= bar_.count; ++i) EXPECT_EQ(slotStart(i) % 8, 0);
+        EXPECT_EQ(slotStart(0), 0);
+        EXPECT_EQ(slotStart(1), file_.left + 48) << "the Edit menu hangs from the Edit title";
+        EXPECT_EQ(edit_.left, slotStart(1));
+    }
+
+    TEST_F(MenuTest, ClickingATitleDropsItsMenuAndOnlyThatRectangleChanges)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootMenu());
+        const std::vector<uint8_t> before = planes();
+        click(titleX(0), 8);
+        ASSERT_NE(peek(MENU_OPEN), 0);
+        const int cx0 = file_.left / 8, cy0 = file_.top / 16;
+        const int cw = (file_.right + 1) / 8 - cx0, ch = (file_.bottom + 1) / 16 - cy0;
+        EXPECT_TRUE(rectIs(cx0, cy0, cw, ch, kMenuAttr)) << "menu cells not in the menu colours";
+        expectMenuPixels(file_, cx0, cy0, cw, ch);
+        // The open title is lit: its slot's cells in row 0 are swapped, the rest of the bar not.
+        for (int cx = 0; cx < 80; ++cx)
+            EXPECT_EQ(colour(cx, 0), cx < slotStart(1) / 8 ? kMenuHiAttr : kBarAttr) << "bar cell " << cx;
+        // Nothing else of the plane moved: colours elsewhere are the desktop's.
+        for (int cy = 1; cy < 25; ++cy)
+            for (int cx = 0; cx < 80; ++cx)
+                if (!(cx >= cx0 && cx < cx0 + cw && cy >= cy0 && cy < cy0 + ch))
+                    ASSERT_EQ(colour(cx, cy), kDeskAttr) << cx << "," << cy;
+        // Glyph codes never change.
+        const std::vector<uint8_t> after = planes();
+        for (size_t i = 9 * 4096; i < after.size(); i += 2)
+            ASSERT_EQ(after[i], before[i]) << "a glyph code changed at plane byte " << i;
+    }
+
+    TEST_F(MenuTest, HoveringHighlightsExactlyTheItemUnderThePointer)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootMenu());
+        click(titleX(0), 8);
+        ASSERT_NE(peek(MENU_OPEN), 0);
+        const int cx0 = file_.left / 8, cy0 = file_.top / 16, cw = (file_.right + 1) / 8 - cx0;
+        auto check = [&](int lit)
+        {
+            for (int k = 0; k < file_.count; ++k)
+                EXPECT_TRUE(rectIs(cx0, cy0 + k, cw, 1, k == lit ? kMenuHiAttr : kMenuAttr))
+                    << "item " << k << " with item " << lit << " lit";
+            // And nothing outside the menu's rows and the open title changed.
+            for (int cy = file_.count + cy0; cy < 25; ++cy)
+                for (int cx = 0; cx < 80; ++cx) ASSERT_EQ(colour(cx, cy), kDeskAttr);
+        };
+        check(-1);
+        moveTo(file_.left + 20, file_.top + 5);
+        check(0);
+        moveTo(file_.left + 20, file_.top + 16 + 5);
+        check(1);
+        moveTo(file_.left + 20, file_.top + 15);       // last pixel row of item 0
+        check(0);
+        moveTo(file_.left + 20, file_.top + 16);       // first pixel row of item 1
+        check(1);
+        moveTo(500, 300);                              // off the menu: none
+        check(-1);
+    }
+
+    TEST_F(MenuTest, ClickingTheTestItemRunsItOnceAndClosesTheMenuRestoringTheDesktop)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootMenu());
+        const std::vector<uint8_t> before = planes();
+        ASSERT_EQ(peek(TEST_COUNT), 0);
+        click(titleX(0), 8);
+        ASSERT_NE(peek(MENU_OPEN), 0);
+        // Hold the press for 30 frames: one press, one call.
+        moveTo(file_.left + 20, file_.top + 8);
+        box_.getMouse()->setButtons(Mouse::kButtonLeft);
+        runFrames(30);
+        box_.getMouse()->setButtons(0);
+        runFrames(3);
+        EXPECT_EQ(peek(TEST_COUNT), 1) << "the item's routine did not run exactly once";
+        EXPECT_EQ(peek(MENU_OPEN), 0) << "menu still open";
+        EXPECT_EQ(planes(), before) << "pattern and colours under the menu not restored exactly";
+        EXPECT_EQ(bank(), 2);
+    }
+
+    TEST_F(MenuTest, ClickingOutsideAnOpenMenuClosesItAndRestoresTheDesktop)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootMenu());
+        const std::vector<uint8_t> before = planes();
+        click(titleX(0), 8);
+        ASSERT_NE(peek(MENU_OPEN), 0);
+        click(500, 300);
+        EXPECT_EQ(peek(MENU_OPEN), 0);
+        EXPECT_EQ(peek(TEST_COUNT), 0);
+        EXPECT_EQ(planes(), before);
+        // Clicking the open title again closes it too.
+        click(titleX(0), 8);
+        ASSERT_NE(peek(MENU_OPEN), 0);
+        click(titleX(0), 8);
+        EXPECT_EQ(peek(MENU_OPEN), 0);
+        EXPECT_EQ(planes(), before);
+        // Another title switches the drop-down.
+        click(titleX(0), 8);
+        click(titleX(1), 8);
+        ASSERT_NE(peek(MENU_OPEN), 0);
+        const int cx0 = edit_.left / 8, cy0 = edit_.top / 16;
+        EXPECT_TRUE(rectIs(cx0, cy0, (edit_.right + 1) / 8 - cx0, edit_.count, kMenuAttr));
+        EXPECT_EQ(colour(slotStart(0) / 8, 0), kBarAttr) << "File still lit";
+        EXPECT_EQ(colour(slotStart(1) / 8, 0), kMenuHiAttr);
+        click(500, 300);
+        EXPECT_EQ(planes(), before);
+        // A press on the desktop with no menu open does nothing.
+        click(300, 200);
+        EXPECT_EQ(planes(), before);
+    }
+
+    TEST_F(MenuTest, ADroppedMenuOffTheCellGridIsRoundedOutwardToWholeCells)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootMenu());
+        const std::vector<uint8_t> before = planes();
+        // left 13 -> 8, right 130 -> 135, top 21 -> 16, bottom 70 -> 79: cells 1-16 by 1-4.
+        pokeMenu(21, 70, 13, 130, {"One", "Two", "Three", "Four"});
+        callAX(labels_.at("GUI_OPEN_MENU"), kTable & 0xFF, kTable >> 8);
+        EXPECT_EQ(peek(MENU_CX), 1);
+        EXPECT_EQ(peek(uint16_t(MENU_CX + 1)), 1);
+        EXPECT_EQ(peek(uint16_t(MENU_CX + 2)), 16);
+        EXPECT_EQ(peek(uint16_t(MENU_CX + 3)), 4);
+        EXPECT_TRUE(rectIs(1, 1, 16, 4, kMenuAttr));
+        for (int cy = 0; cy < 25; ++cy)
+            for (int cx = 0; cx < 80; ++cx)
+                if (!(cx >= 1 && cx <= 16 && cy >= 1 && cy <= 4))
+                    ASSERT_EQ(colour(cx, cy), cy == 0 ? kBarAttr : kDeskAttr) << cx << "," << cy;
+        Menu m{};
+        m.items = {{"One", 0, 0}, {"Two", 0, 0}, {"Three", 0, 0}, {"Four", 0, 0}};
+        expectMenuPixels(m, 1, 1, 16, 4);
+        callAX(labels_.at("GUI_CLOSE_MENU"), 0, 0);
+        EXPECT_EQ(planes(), before);
+    }
+
+    TEST_F(MenuTest, DroppingA160By112MenuFitsTheHundredMillisecondBudget)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootMenu());
+        const std::vector<uint8_t> before = planes();
+        // Seven items at 16 pixels: 112 rows of pixels by 160 across (20 cells by 7 rows).
+        pokeMenu(16, 127, 0, 159, {"Item one", "Item two", "Item three", "Item four", "Item five", "Item six", "Item seven"});
+        const uint64_t cycles = callAX(labels_.at("GUI_OPEN_MENU"), kTable & 0xFF, kTable >> 8);
+        std::printf("[ MEASURE ] 160x112 menu drop (7 items): %llu cycles = %.2f ms at 4 MHz\n",
+                    static_cast<unsigned long long>(cycles), cycles / 4000.0);
+        RecordProperty("menu_drop_cycles", std::to_string(cycles));
+        EXPECT_LE(cycles, 400'000u) << "over the 100 ms budget";
+        EXPECT_TRUE(rectIs(0, 1, 20, 7, kMenuAttr));
+        callAX(labels_.at("GUI_CLOSE_MENU"), 0, 0);
+        EXPECT_EQ(planes(), before);
+        // The module's own File menu, for the record.
+        click(titleX(0), 8);
+        ASSERT_NE(peek(MENU_OPEN), 0);
+    }
+
+    TEST_F(MenuTest, TheHitTestIncludesAllFourEdgesAndTakesNineBitY)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootMenu());
+        // A menu low on the plane: its bottom edge is y 399, which needs the ninth bit.
+        pokeMenu(384, 399, 560, 639, {"Low"});
+        callAX(labels_.at("GUI_OPEN_MENU"), kTable & 0xFF, kTable >> 8);
+        ASSERT_NE(peek(MENU_OPEN), 0);
+        const int cx = 560 / 8;
+        EXPECT_TRUE(rectIs(cx, 24, 10, 1, kMenuAttr));
+        moveTo(639, 399);                              // the corner pixel: inside
+        EXPECT_TRUE(rectIs(cx, 24, 10, 1, kMenuHiAttr)) << "the bottom-right pixel is inside";
+        moveTo(559, 399);                              // one pixel left of it: outside
+        EXPECT_TRUE(rectIs(cx, 24, 10, 1, kMenuAttr));
+        moveTo(560, 383);                              // one pixel above: outside
+        EXPECT_TRUE(rectIs(cx, 24, 10, 1, kMenuAttr));
+        moveTo(560, 384);                              // the top-left pixel: inside
+        EXPECT_TRUE(rectIs(cx, 24, 10, 1, kMenuHiAttr));
+        callAX(labels_.at("GUI_CLOSE_MENU"), 0, 0);
+    }
+
+    TEST_F(MenuTest, QuitWithTheMouseLandsAtThePromptWithTheMachineRestored)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootMenu());
+        ASSERT_NO_FATAL_FAILURE(quitThroughMenu());
+        expectAtPrompt();
+        EXPECT_EQ(peek(VIC::kRegRasterCtl) & VIC::kRasterEnable, 0);
+        for (int set = 0; set < 16; ++set) EXPECT_TRUE(setAIsCp437(set)) << "set " << set;
+        EXPECT_EQ(peek(kSpr16YHi) & kSprEnable, 0);
+        EXPECT_EQ(peek(Mouse::kRegControl), 0x00);
+        EXPECT_EQ(peek(GUI_RETURN), 0);
+    }
+
+    TEST_F(MenuTest, WithNoHostMouseHeldKeysAndFireOpenFileAndQuit)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootMenu(false));
+        ASSERT_FALSE(box_.getMouse()->captured());
+        auto *pia = box_.getPia();
+        pia->setKeyState(Computer::PIA::kKeyLeft | Computer::PIA::kKeyUp);
+        runFrames(120);
+        pia->setKeyState(0);
+        runFrames(2);
+        ASSERT_EQ(sprX(), 0);
+        ASSERT_EQ(sprY(), 0);
+        pia->setKeyState(Computer::PIA::kKeyFire);      // on the File title
+        runFrames(3);
+        pia->setKeyState(0);
+        runFrames(3);
+        ASSERT_NE(peek(MENU_OPEN), 0) << "Fire on File did not drop it";
+        const int quitTop = file_.top + 16;
+        pia->setKeyState(Computer::PIA::kKeyDown);
+        for (int i = 0; i < 60 && ptrY() < quitTop + 4; ++i) runFrames(1);
+        pia->setKeyState(0);
+        runFrames(3);
+        ASSERT_GE(ptrY(), quitTop);
+        ASSERT_LT(ptrY(), quitTop + 16) << "the pointer overshot Quit";
+        pia->setKeyState(Computer::PIA::kKeyFire);
+        runFrames(3);
+        pia->setKeyState(0);
+        for (int i = 0; i < 20 && bank() != 0; ++i) runFrames(1);
+        expectAtPrompt();
+        EXPECT_EQ(peek(VIC::kRegRasterCtl) & VIC::kRasterEnable, 0);
+        for (int set = 0; set < 16; ++set) EXPECT_TRUE(setAIsCp437(set)) << "set " << set;
+        EXPECT_EQ(peek(kSpr16YHi) & kSprEnable, 0);
+        EXPECT_EQ(peek(Mouse::kRegControl), 0x00);
+        EXPECT_EQ(peek(GUI_RETURN), 0);
+    }
+
+    TEST_F(MenuTest, QAndLowercaseQNoLongerQuitAndNeitherDoesALoneEsc)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootMenu());
+        for (uint8_t key : {uint8_t('Q'), uint8_t('q'), uint8_t(0x1B)})
+        {
+            SCOPED_TRACE("key " + std::to_string(key));
+            box_.getPia()->addKeypress(key);
+            runFrames(5);
+            EXPECT_EQ(bank(), 2) << "DESK quit on a key";
+            EXPECT_EQ(peek(MENU_OPEN), 0);
+            for (int cx = 0; cx < 80; ++cx) EXPECT_EQ(colour(cx, 0), kBarAttr);
+        }
+        // The module source has no Q path left.
+        const std::filesystem::path src = std::filesystem::path(__FILE__).parent_path().parent_path() / "src/kernel/gui/gui.asm";
+        std::ifstream f(src);
+        ASSERT_TRUE(f.good()) << src;
+        const std::string text((std::istreambuf_iterator<char>(f)), {});
+        EXPECT_EQ(text.find("'Q'"), std::string::npos);
+        EXPECT_EQ(text.find("'q'"), std::string::npos);
+    }
+
+    // DESK's main loop waits on the frame (K_WAIT_FRAME), so a key only reaches it while
+    // frames advance: run the frame clock, and check the key was read (the buffer is
+    // empty) as well as that DESK is still running. Without the first check a key that
+    // is never read would pass for one that does not quit.
     TEST_F(DeskTest, AnotherKeyDoesNotQuit)
     {
         boot();
         launch();
-        type("A");
-        EXPECT_EQ(bank(), 2);
-        type("x1 ");
-        EXPECT_EQ(bank(), 2);
+        ASSERT_NO_FATAL_FAILURE(startClock());
+        for (uint8_t key : {uint8_t('A'), uint8_t('x'), uint8_t('1'), uint8_t(' ')})
+        {
+            SCOPED_TRACE("key " + std::to_string(key));
+            box_.getPia()->addKeypress(key);
+            runFrames(5);
+            EXPECT_FALSE(box_.getPia()->hasKeypress()) << "DESK never read the key";
+            EXPECT_EQ(bank(), 2) << "DESK quit on a key";
+        }
     }
 
     TEST_F(DeskTest, ALoneEscDoesNotQuit)
     {
         boot();
         launch();
-        type("\x1B");
-        EXPECT_EQ(bank(), 2);
-        type("\x1B");
-        EXPECT_EQ(bank(), 2);
+        ASSERT_NO_FATAL_FAILURE(startClock());
+        for (int i = 0; i < 2; ++i)
+        {
+            SCOPED_TRACE("ESC " + std::to_string(i + 1));
+            box_.getPia()->addKeypress(0x1B);
+            runFrames(5);
+            EXPECT_FALSE(box_.getPia()->hasKeypress()) << "DESK never read the key";
+            EXPECT_EQ(bank(), 2) << "DESK quit on a lone ESC";
+        }
     }
 
     TEST_F(DeskTest, WithNoGuiRomDeskReturnsToThePrompt)

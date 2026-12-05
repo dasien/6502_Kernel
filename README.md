@@ -239,7 +239,9 @@ or studied:
   MFC desktop (`DESK`, module bank 2) follows. The 8-bit GEOS freeware release (2003 for the
   Apple II, 2004 for the C64/128) is the basis for reuse; no formal open-source licence was
   ever published. The desktop's pattern routine is adapted from `graph/pattern.s`
-  (`_SetPattern`); the original is kept under `vendor/geos/`. The pattern art is new.
+  (`_SetPattern`) and its hit test from `mouse/mouse1.s` (`_IsMseInRegion`); the originals are
+  kept under `vendor/geos/`. The pattern art is new; the menus and event layer follow GEOS's
+  table and flag-and-vector ideas as rewrites.
 - **The Sunless Vault** (`VAULT.PRG`) — an original text roguelike written from
   scratch for MFC (no ported code). Its integer, turn-based, data-driven engine
   follows the design of the author's own **Dungeon of Yacor**, and its play draws

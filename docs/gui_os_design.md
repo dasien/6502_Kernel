@@ -413,6 +413,11 @@ What follows from it:
 - A title bar is one cell row. A button is a whole number of cells, 8x1 (64x16) by default.
 - The toolkit enforces the rule rather than trusting callers: `GUI_CENTRE` centres on whole
   cells, and a rectangle given in pixels is rounded outward to the grid before it is drawn.
+- Text sits on that grid vertically. `GUI_TEXT` (through `GUI_GLYPH`) takes a pen y that is a
+  multiple of 16 and under 400, and a pen x under 640; a glyph whose pen is outside that range is
+  **not drawn** and writes no cell (a glyph that starts inside but runs past x = 639 is clipped at
+  the right edge, never into the next cell row). This is the limit of the 16-row glyph write, not
+  a convention: a y off the cell row would spill the glyph into the cell below.
 - Pixels inside the cells are free. Text, lines, frames and icon art drawn in the colours of
   the rectangle they sit in may be at any pixel position; only a change of colour must wait
   for a cell boundary.
