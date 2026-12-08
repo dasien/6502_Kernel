@@ -88,9 +88,10 @@ MENU_HDR         = 9            ; header bytes; item k starts at MENU_HDR + 5 * 
 ; operands, ending in 0. GEOS's const.inc has OFF_DB_FORM 0, OFF_DB_TOP 1 (a byte there,
 ; a word here), and so on; the first command here is at DLG_HDR. The rectangle is
 ; rounded outward to the cell grid. Command numbers are const.inc's where GEOS has the
-; command (OK = 1, DBTXTSTR = 11), with the operands widened to words:
+; command (OK = 1, CANCEL = 2, DBTXTSTR = 11), with the operands widened to words:
 ;   DB_OK       1   x, y (words: pixels from the dialog's left and top, rounded down to a
 ;                   cell): an 8x1-cell (64x16) button labelled OK, in colours of its own
+;   DB_CANCEL   2   as DB_OK: a Cancel button, drawn the same, labelled Cancel
 ;   DBTXTSTR    11  x, y, string (words): proportional text with its pen there (y rounded
 ;                   down to a cell row, as GUI_TEXT needs)
 ;   DB_TITLE    $20 string (word): a title in the dialog's top cell row, which takes
@@ -99,6 +100,7 @@ MENU_HDR         = 9            ; header bytes; item k starts at MENU_HDR + 5 * 
 SET_DB_POS       = $00          ; form byte: the position is the table's (const.inc). DEF_DB_POS
                                 ;   ($80, centred) is not built; the form byte is not read
 DB_OK            = 1            ; GEOS const.inc: OK = 1
+DB_CANCEL        = 2            ; GEOS const.inc: CANCEL = 2
 DBTXTSTR         = 11           ; GEOS const.inc: DBTXTSTR = 11
 DB_TITLE         = $20          ; MFC's own (GEOS has none)
 DLG_HDR          = 9            ; header bytes: form 1 + four words
@@ -106,6 +108,14 @@ DLG_ATTR         = $70          ; the dialog's colours: foreground 0 on backgrou
 DLG_TITLE_ATTR   = $1F          ; its title row: foreground 15 (white) on background 1
 DLG_BUTTON_ATTR  = $0F          ; a button: foreground 15 on background 0
 DLG_BUTTON_W     = 8            ; a button's width in cells (64 pixels; one cell row tall)
+; What the dialog entry (GUI_DIALOG / GUI_DLG_OPEN) returns in A: which button closed the
+; dialog, or that it was refused (a dialog already open, or cells in more than
+; DLG_MAX_BANDS bands: there are seven spare sets). A refusal returns with the carry set
+; from GUI_DLG_OPEN and draws, copies and switches nothing.
+DLG_R_OK         = 1
+DLG_R_CANCEL     = 2
+DLG_R_REFUSED    = $FF
+DLG_MAX_BANDS    = 7
 SPARE_FIRST      = 9            ; the spare font sets are 9-15 (sets 0-8 hold the plane)
 
 ; ---- the proportional font (loaded from SYSTEM/DESK.FNT into user RAM) ----
@@ -221,11 +231,9 @@ DLG_B0           = $0496        ; the first band its cells touch
 DLG_NB           = $0497        ;   and how many
 DLG_OPEN         = $0498        ; non-zero: a dialog is showing
 DLG_DRAW         = $0499        ; bit 7: GUI_MAP maps through DLG_SPARE (drawing into the copies)
-DLG_DONE         = $049A        ; non-zero: OK was clicked, the modal loop ends
+DLG_DONE         = $049A        ; non-zero: a button was chosen (its DLG_R_*), the modal loop ends
 DLG_VEC          = $049B        ; 4  VEC_MOUSE and VEC_MAIN as they were before the dialog
-DLG_OKX          = $049F        ; the OK button's cell (8x1 cells from here)
-DLG_OKY          = $04A0
-DLG_HASOK        = $04A1        ; non-zero: the table had an OK button
+                                ; $049F-$04A1: free
 DLG_HASTTL       = $04A2        ; non-zero: the table had a title
 DLG_CMD          = $04A3        ; offset of the next command byte in the table
 DLG_MODE         = $04A4        ; DLG_COLOURS: 0 save, bit 7 restore
@@ -239,7 +247,11 @@ DLG_SRC          = $04AC        ; 2  DLG_COPY_BAND: font byte index of the sourc
 DLG_DST          = $04AE        ; 2    and of the destination
 DLG_SPARE        = $04B0        ; 16 B: the set GUI_MAP gives each band while DLG_DRAW is set
 DLG_PREV         = $04C0        ; 16 B: BAND_SET as it was before the open
-DLG_LAST         = $04CF        ; (the last byte of the block)
+DLG_BTNX         = $04D0        ; 2  the buttons' cells (8x1 cells from here), index 0 OK, 1 Cancel
+DLG_BTNY         = $04D2        ; 2
+DLG_BTNH         = $04D4        ; 2  non-zero: the table had that button
+DLG_RESULT       = $04D6        ; the Dialog item's result: what GUI_DEMO_DIALOG got (DLG_R_*)
+DLG_LAST         = $04D6        ; (the last byte of the block)
 DLG_BUF          = $0600        ; 128 B: the band copy's bounce buffer
 DLG_BUF_SIZE     = 128
 
@@ -249,7 +261,7 @@ DLG_BUF_SIZE     = 128
 ; MAP_* and TXT_PTR, and never runs with a menu table in hand -- the menu closes before
 ; an item's routine runs).
 .assert BAR_X + 16 <= DLG_FIRST, error, "dialog state overlaps the menu state"
-.assert DLG_PREV + 16 - 1 = DLG_LAST, error, "dialog state block mis-sized"
+.assert DLG_PREV + 16 = DLG_BTNX && DLG_RESULT = DLG_LAST, error, "dialog state block mis-sized"
 .assert DLG_LAST < GLYPH_RAMP, error, "dialog state overlaps GLYPH_RAMP"
 .assert GLYPH_RAMP + BAND_GLYPHS <= DLG_BUF, error, "the copy buffer overlaps GLYPH_RAMP"
 .assert DLG_BUF + DLG_BUF_SIZE <= $0800, error, "the copy buffer leaves the state page"
@@ -1547,14 +1559,22 @@ GUI_QUIT:
 GUI_DEMO_DIALOG:
         LDA #<DEMO_DLG
         LDX #>DEMO_DLG
+        JSR GUI_DIALOG
+        STA DLG_RESULT          ; DLG_R_OK, DLG_R_CANCEL or DLG_R_REFUSED
+        RTS
 ; ----------------------------------------------------------------
-; GUI_DIALOG - open the dialog at table A/X, run its modal loop until OK is clicked,
-; and close it. Its own loop in GUI_IDLE's shape, with VEC_MOUSE and VEC_MAIN swapped
+; GUI_DIALOG - open the dialog at table A/X, run its modal loop until a button is
+; clicked (or Return, the default button, OK) and close it. Returns A = DLG_R_OK or
+; DLG_R_CANCEL; a refused dialog returns A = DLG_R_REFUSED at once, no loop. ESC does
+; nothing (no key but Return acts). Its own loop in GUI_IDLE's shape, with VEC_MOUSE and VEC_MAIN swapped
 ; for its life: a press anywhere but OK does nothing, keys are drained, nothing runs per
 ; pass. Run from an item's routine, so the menu is already closed.
 ; ----------------------------------------------------------------
 GUI_DIALOG:
         JSR GUI_DLG_OPEN
+        BCC @go
+        RTS                     ; refused: A = DLG_R_REFUSED, nothing touched
+@go:
         LDX #3
 @save:  LDA VEC_MOUSE,X         ; VEC_MOUSE and VEC_MAIN, 4 bytes
         STA DLG_VEC,X
@@ -1578,7 +1598,13 @@ GUI_DLG_IDLE:
         BEQ @keys
         JSR GUI_CALL_MOUSE
 @keys:  JSR K_GET_KEYSTROKE
-        BCS @keys
+        BCC @main
+        CMP #$0D                ; Return: the default button, OK. Every other key
+        BNE @keys               ;   (ESC included) is drained and does nothing
+        LDA #DLG_R_OK
+        STA DLG_DONE
+        BRA @keys
+@main:
         JSR GUI_CALL_MAIN
         LDA DLG_DONE
         BNE @close
@@ -1589,37 +1615,55 @@ GUI_DLG_IDLE:
         STA VEC_MOUSE,X
         DEX
         BPL @rest
-        JMP GUI_DLG_CLOSE
+        JSR GUI_DLG_CLOSE
+        LDA DLG_DONE            ; which button closed it
+        RTS
 
-; GUI_DLG_CLICK - the dialog's mouse vector: a press inside OK ends the loop.
+; GUI_DLG_CLICK - the dialog's mouse vector: a press inside OK or Cancel ends the loop
+; with that button's result (DLG_R_OK = index 0 + 1, DLG_R_CANCEL = index 1 + 1).
 GUI_DLG_CLICK:
-        LDA DLG_HASOK
-        BEQ @out
         LDX #3
 @pt:    LDA EVT_X,X
         STA HIT_X,X
         DEX
         BPL @pt
-        LDA DLG_OKX
+        LDX #1
+@btn:   LDA DLG_BTNH,X
+        BEQ @next
+        LDA DLG_BTNX,X
         STA RC_X
-        LDA DLG_OKY
+        LDA DLG_BTNY,X
         STA RC_Y
         LDA #DLG_BUTTON_W
         STA RC_W
         LDA #1
         STA RC_H
+        PHX
         JSR GUI_REGION_FROM_RC
         JSR GUI_INREGION
-        BEQ @out
-        STA DLG_DONE
-@out:   RTS
+        PLX                     ; (sets the flags from X: test the hit again from A)
+        CMP #0
+        BNE @hit
+@next:  DEX
+        BPL @btn
+        RTS
+@hit:   INX
+        STX DLG_DONE
+        RTS
 
 ; ----------------------------------------------------------------
 ; GUI_DLG_OPEN - show the dialog at table A/X over the plane (see above). Returns once
-; it shows. The spare-set limit (at most seven bands) is not checked here.
+; it shows, carry clear. Refused (carry set, A = DLG_R_REFUSED) when a dialog is already
+; open or its cells touch more than DLG_MAX_BANDS bands: the refusals come before
+; anything is written that the open dialog owns, and before any copy or BAND_SET write.
 ; ----------------------------------------------------------------
 GUI_DLG_OPEN:
-        STA MENU_PTR            ; the table is read through MENU_PTR: no menu is open
+        BIT DLG_OPEN
+        BPL @free
+        LDA #DLG_R_REFUSED      ; one dialog at a time: its state and saved colours
+        SEC                     ;   belong to the open one
+        RTS
+@free:  STA MENU_PTR            ; the table is read through MENU_PTR: no menu is open
         STX MENU_PTR+1
         STA DLG_TBL
         STX DLG_TBL+1
@@ -1658,7 +1702,12 @@ GUI_DLG_OPEN:
         SBC DLG_B0
         INC A
         STA DLG_NB
-        LDX #0                  ; the sets to draw into: each band's own, but the
+        CMP #DLG_MAX_BANDS + 1  ; more bands than spare sets: nothing is drawn
+        BCC @fits
+        LDA #DLG_R_REFUSED
+        SEC
+        RTS
+@fits:  LDX #0                  ; the sets to draw into: each band's own, but the
 @sets:  LDA BAND_SET,X          ;   touched ones' copies
         STA DLG_PREV,X
         STA DLG_SPARE,X
@@ -1689,7 +1738,8 @@ GUI_DLG_OPEN:
         JSR DLG_RC
         LDA #0
         JSR GUI_RECT_PIXELS     ; the dialog's cells cleared to background
-        STZ DLG_HASOK
+        STZ DLG_BTNH
+        STZ DLG_BTNH+1
         STZ DLG_HASTTL
         LDA #DLG_HDR
         STA DLG_CMD
@@ -1716,20 +1766,26 @@ GUI_DLG_OPEN:
         STA RC_H
         LDA #DLG_TITLE_ATTR
         JSR DLG_FILL_COLOURS
-@nt:    LDA DLG_HASOK
+@nt:    LDX #1                  ; the buttons
+@bc:    LDA DLG_BTNH,X
         BEQ @nb
-        LDA DLG_OKX
+        LDA DLG_BTNX,X
         STA RC_X
-        LDA DLG_OKY
+        LDA DLG_BTNY,X
         STA RC_Y
         LDA #DLG_BUTTON_W
         STA RC_W
         LDA #1
         STA RC_H
+        PHX
         LDA #DLG_BUTTON_ATTR
         JSR DLG_FILL_COLOURS
-@nb:    LDA #$FF
+        PLX
+@nb:    DEX
+        BPL @bc
+        LDA #$FF
         STA DLG_OPEN
+        CLC
         RTS
 
 ; ----------------------------------------------------------------
@@ -1979,7 +2035,11 @@ DLG_COMMANDS:
         BEQ @end
         INY
         STY DLG_CMD
+        LDX #0                  ; the button index: OK 0, Cancel 1
         CMP #DB_OK
+        BEQ @ok
+        INX
+        CMP #DB_CANCEL
         BEQ @ok
         CMP #DBTXTSTR
         BEQ @text
@@ -1997,7 +2057,8 @@ DLG_COMMANDS:
 @text:  JSR DLG_PEN
         JSR DLG_STRING
         BRA @cmd
-@ok:    JSR DLG_PEN
+@ok:    STX DLG_N               ; (no fill is running: DLG_N is free here)
+        JSR DLG_PEN
         LDA MAP_X
         AND #$F8                ; the button on whole cells
         STA MAP_X
@@ -2010,7 +2071,8 @@ DLG_COMMANDS:
         ROR
         LSR WTMP
         ROR
-        STA DLG_OKX
+        LDX DLG_N
+        STA DLG_BTNX,X
         LDA MAP_Y+1
         LSR
         LDA MAP_Y
@@ -2018,21 +2080,26 @@ DLG_COMMANDS:
         LSR
         LSR
         LSR
-        STA DLG_OKY
+        LDX DLG_N
+        STA DLG_BTNY,X
         LDA #$FF
-        STA DLG_HASOK
-        LDA MAP_X               ; the label: 24 pixels in, about the middle of 64
+        STA DLG_BTNH,X
+        LDA MAP_X               ; the label: part-way in, about the middle of 64
         CLC
-        ADC #24
+        ADC BTN_LABEL_X,X
         STA MAP_X
         BCC @lbl
         INC MAP_X+1
-@lbl:   LDA #<STR_OK
+@lbl:   LDA BTN_LABEL_LO,X
         STA TXT_PTR
-        LDA #>STR_OK
+        LDA BTN_LABEL_HI,X
         STA TXT_PTR+1
         JSR GUI_TEXT
-        BRA @cmd
+        JMP @cmd
+
+BTN_LABEL_X:    .byte   24, 16
+BTN_LABEL_LO:   .byte   <STR_OK, <STR_CANCEL
+BTN_LABEL_HI:   .byte   >STR_OK, >STR_CANCEL
 
 ; DLG_PEN - the pen at the dialog's top-left cell plus the x and y words at DLG_CMD
 ; (y rounded down to a cell row); DLG_CMD moves past them.
@@ -2154,7 +2221,7 @@ EDIT_MENU:
         .word   GUI_NOP
 
 ; The File menu's demo dialog: 320x160 on the cell grid (cells 20-59 by rows 7-16, so
-; bands 2-5), a title, one line of text, and OK centred near the bottom.
+; bands 2-5), a title, one line of text, and OK and Cancel side by side near the bottom.
 DEMO_DLG:
         .byte   SET_DB_POS
         .word   112, 271, 160, 479      ; top, bottom, left, right
@@ -2163,7 +2230,9 @@ DEMO_DLG:
         .byte   DBTXTSTR
         .word   16, 48, STR_DLG_TEXT
         .byte   DB_OK
-        .word   128, 128                ; (320 - 64) / 2 across, the ninth row down
+        .word   64, 128                 ; 64 across, the ninth row down
+        .byte   DB_CANCEL
+        .word   192, 128                ; 192 across: 64 pixels between the buttons
         .byte   0
 
 STR_DLG_TITLE:  .byte   "Dialog", 0
@@ -2175,6 +2244,7 @@ STR_TEST:       .byte   "Test", 0
 STR_QUIT:       .byte   "Quit", 0
 STR_DIALOG:     .byte   "Dialog", 0
 STR_OK:         .byte   "OK", 0
+STR_CANCEL:     .byte   "Cancel", 0
 STR_UNDO:       .byte   "Undo", 0
 STR_CUT:        .byte   "Cut", 0
 STR_COPY:       .byte   "Copy", 0

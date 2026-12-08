@@ -1484,7 +1484,9 @@ namespace
     protected:
         // The module's dialog state and colours (src/kernel/gui/gui.asm).
         static constexpr uint16_t DLG_CX = 0x0492, DLG_B0 = 0x0496, DLG_NB = 0x0497,
-                                  DLG_OPEN = 0x0498, DLG_PREV = 0x04C0, RC_X = 0x0463;
+                                  DLG_OPEN = 0x0498, DLG_PREV = 0x04C0, RC_X = 0x0463,
+                                  DLG_BTNH = 0x04D4, DLG_RESULT = 0x04D6;
+        static constexpr uint8_t kROk = 1, kRCancel = 2, kRRefused = 0xFF;
         static constexpr uint8_t kDlgAttr = 0x70, kDlgTitleAttr = 0x1F, kDlgButtonAttr = 0x0F;
         static constexpr int kTail = 240 * 16;          // glyph 240's first byte in a set
         static constexpr int kSpareFirst = 9;
@@ -1496,7 +1498,7 @@ namespace
         };
 
         // A dialog table out of the ROM image: header, then commands to the 0. The operand
-        // counts are this module's (title 1 word, text 3, OK 2).
+        // counts are this module's (title 1 word, text 3, OK 2, Cancel 2).
         Dialog readDialog(const std::vector<uint8_t> &rom, size_t addr)
         {
             auto byte = [&](size_t a) { return int(rom[a - 0xB000]); };
@@ -1513,7 +1515,7 @@ namespace
                 const int c = byte(at++);
                 std::vector<int> cmd{c};
                 if (c == 0) { d.cmds.push_back(cmd); break; }
-                const int words = c == 0x20 ? 1 : c == 11 ? 3 : c == 1 ? 2 : 0;
+                const int words = c == 0x20 ? 1 : c == 11 ? 3 : (c == 1 || c == 2) ? 2 : 0;
                 for (int w = 0; w < words; ++w, at += 2) cmd.push_back(word(at));
                 d.cmds.push_back(cmd);
                 if (words == 0) break;
@@ -1599,12 +1601,18 @@ namespace
             ASSERT_NE(peek(DLG_OPEN), 0);
         }
 
-        // OK is the 8x1-cell button at (128, 128) inside the demo dialog.
-        int okX() const { return cx_ * 8 + 128 + 32; }
+        // OK and Cancel are the 8x1-cell buttons at (64, 128) and (192, 128) in the demo dialog.
+        int okX() const { return cx_ * 8 + 64 + 32; }
+        int cancelX() const { return cx_ * 8 + 192 + 32; }
         int okY() const { return cy_ * 16 + 128 + 8; }
         void clickOk()
         {
             click(okX(), okY());
+            ASSERT_NO_FATAL_FAILURE(runToIdle());
+        }
+        void clickCancel()
+        {
+            click(cancelX(), okY());
             ASSERT_NO_FATAL_FAILURE(runToIdle());
         }
 
@@ -1680,7 +1688,7 @@ namespace
         uint8_t wantColour(int x, int y) const
         {
             if (y == cy_) return kDlgTitleAttr;
-            if (y == cy_ + 8 && x >= cx_ + 16 && x < cx_ + 24) return kDlgButtonAttr;
+            if (y == cy_ + 8 && ((x >= cx_ + 8 && x < cx_ + 16) || (x >= cx_ + 24 && x < cx_ + 32))) return kDlgButtonAttr;
             return kDlgAttr;
         }
     };
@@ -1698,15 +1706,24 @@ namespace
         EXPECT_EQ(d.right, 479);
         EXPECT_EQ(d.right - d.left + 1, 320);
         EXPECT_EQ(d.bottom - d.top + 1, 160);
-        ASSERT_EQ(d.cmds.size(), 4u);
+        ASSERT_EQ(d.cmds.size(), 5u);
         EXPECT_EQ(d.cmds[0][0], 0x20);                    // the title, MFC's own number
         EXPECT_EQ(romString(rom, d.cmds[0][1]), "Dialog");
         EXPECT_EQ(d.cmds[1][0], 11);                      // DBTXTSTR (GEOS const.inc)
         EXPECT_FALSE(romString(rom, d.cmds[1][3]).empty());
         EXPECT_EQ(d.cmds[2][0], 1);                       // OK (GEOS const.inc)
-        EXPECT_EQ(d.cmds[2][1], 128);
+        EXPECT_EQ(d.cmds[2][1], 64);
         EXPECT_EQ(d.cmds[2][2], 128);
-        EXPECT_EQ(d.cmds[3][0], 0);                       // the end
+        EXPECT_EQ(d.cmds[3][0], 2);                       // CANCEL (GEOS const.inc), beside OK
+        EXPECT_EQ(d.cmds[3][1], 192);
+        EXPECT_EQ(d.cmds[3][2], 128);
+        EXPECT_EQ(d.cmds[4][0], 0);                       // the end
+        // Both buttons are 8x1 cells on the cell grid, side by side on one row.
+        EXPECT_EQ(d.cmds[2][1] % 8, 0);
+        EXPECT_EQ(d.cmds[3][1] % 8, 0);
+        EXPECT_EQ(d.cmds[2][2] % 16, 0);
+        EXPECT_EQ(d.cmds[2][2], d.cmds[3][2]);
+        EXPECT_GE(d.cmds[3][1], d.cmds[2][1] + 64) << "the buttons overlap";
     }
 
     // Criteria 3, 4 and 5: File > Dialog opens the demo from the spare sets, with the
@@ -1775,7 +1792,7 @@ namespace
         }
 
         // Criterion 3: what shows is the demo -- its colours, and every pixel background
-        // but the title, the text and the OK label, set in the proportional font.
+        // but the title, the text and the OK and Cancel labels, set in the proportional font.
         for (int y = cy_; y < cy_ + ch_; ++y)
             for (int x = cx_; x < cx_ + cw_; ++x)
                 ASSERT_EQ(colour(x, y), wantColour(x, y)) << "cell " << x << "," << y;
@@ -1796,7 +1813,8 @@ namespace
         };
         put(romString(rom, d.cmds[0][1]), 8, 0);
         put(romString(rom, d.cmds[1][3]), d.cmds[1][1], d.cmds[1][2]);
-        put("OK", 128 + 24, 128);
+        put("OK", 64 + 24, 128);
+        put("Cancel", 192 + 16, 128);
         long px = 0, ink = 0;
         for (int y = 0; y < h; ++y)
             for (int x = 0; x < w; ++x)
@@ -2039,6 +2057,406 @@ namespace
         EXPECT_EQ(planes(), closed);
         click(titleX(0), 8);
         EXPECT_NE(peek(MENU_OPEN), 0) << "File did not drop after the dialog closed";
+    }
+
+    // ---- slice 3, second half: Cancel, the result, keys, refusals, the close ----------
+
+    // Everything the dialog may touch: all 16 font sets, every cell's glyph and colour,
+    // BAND_SET and the dialog's state block.
+    // (planes() reads sets 0-8 only; a refusal must leave 9-15 alone as well.)
+    // The state block is $0490-$04D6; DLG_RESULT is part of it, so it is compared too.
+
+    // Criteria 2 and 3: OK returns OK, Cancel returns Cancel, and each close puts every
+    // font byte and colour under the dialog back; repeated open/cancel/reopen leaves the
+    // screen and BAND_SET as they were.
+    TEST_F(DialogTest, OkReturnsOkAndCancelReturnsCancelAndEachCloseRestoresTheScreen)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootDialog());
+        scramble();
+        click(titleX(0), 8);
+        click(titleX(0), 8);
+        ASSERT_EQ(peek(MENU_OPEN), 0);
+        runToIdle();
+        const std::vector<uint8_t> before = planes();
+        const std::vector<uint8_t> under = colours(cx_, cy_, cw_, ch_);
+        ASSERT_EQ(peek(DLG_RESULT), 0);
+
+        auto restored = [&](const char *what)
+        {
+            EXPECT_EQ(peek(DLG_OPEN), 0) << what << " did not close it";
+            EXPECT_EQ(planes(), before) << what << ": font bytes or colours not restored";
+            EXPECT_EQ(colours(cx_, cy_, cw_, ch_), under) << what;
+            for (int b = 0; b < 9; ++b) EXPECT_EQ(peek(uint16_t(BAND_SET + b)), b) << what << " band " << b;
+        };
+
+        ASSERT_NO_FATAL_FAILURE(openFromMenu());
+        ASSERT_NO_FATAL_FAILURE(clickOk());
+        EXPECT_EQ(peek(DLG_RESULT), kROk);
+        restored("OK");
+
+        ASSERT_NO_FATAL_FAILURE(openFromMenu());
+        ASSERT_NO_FATAL_FAILURE(clickCancel());
+        EXPECT_EQ(peek(DLG_RESULT), kRCancel);
+        restored("Cancel");
+
+        // Five rounds of open, cancel, reopen.
+        for (int round = 0; round < 5; ++round)
+        {
+            SCOPED_TRACE("round " + std::to_string(round));
+            poke(DLG_RESULT, 0);
+            ASSERT_NO_FATAL_FAILURE(openFromMenu());
+            ASSERT_NO_FATAL_FAILURE(clickCancel());
+            EXPECT_EQ(peek(DLG_RESULT), kRCancel);
+            restored("Cancel");
+        }
+    }
+
+    // Criterion 4: with no host mouse, held keys steer the pointer onto Cancel and Fire
+    // presses it.
+    TEST_F(DialogTest, WithNoHostMouseHeldKeysAndFireCancelTheDialog)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootDialog(false));
+        ASSERT_FALSE(box_.getMouse()->captured());
+        const std::vector<uint8_t> before = planes();   // every font set and colour
+        auto *pia = box_.getPia();
+        auto ptrXv = [&] { return peek(0x02E9) | (peek(0x02EA) << 8); };
+        auto hold = [&](uint8_t keys, int frames) { pia->setKeyState(keys); runFrames(frames); pia->setKeyState(0); runFrames(2); };
+        pia->setKeyState(Computer::PIA::kKeyLeft | Computer::PIA::kKeyUp);
+        runFrames(120);
+        pia->setKeyState(0);
+        runFrames(2);
+        ASSERT_EQ(ptrXv(), 0);
+        ASSERT_EQ(ptrY(), 0);
+        hold(Computer::PIA::kKeyFire, 3);              // on the File title
+        ASSERT_NE(peek(MENU_OPEN), 0) << "Fire on File did not drop it";
+        int item = -1;
+        for (int k = 0; k < file_.count; ++k)
+            if (file_.items[size_t(k)].text == "Dialog") item = k;
+        ASSERT_GE(item, 0);
+        const int itemTop = file_.top + 16 * item;
+        pia->setKeyState(Computer::PIA::kKeyDown);
+        for (int i = 0; i < 60 && ptrY() < itemTop + 4; ++i) runFrames(1);
+        pia->setKeyState(0);
+        runFrames(3);
+        ASSERT_GE(ptrY(), itemTop);
+        ASSERT_LT(ptrY(), itemTop + 16) << "the pointer overshot the Dialog item";
+        hold(Computer::PIA::kKeyFire, 3);
+        for (int i = 0; i < 80 && peek(DLG_OPEN) == 0; ++i) runFrames(1);
+        ASSERT_NE(peek(DLG_OPEN), 0) << "Fire on Dialog did not open it";
+        // Onto Cancel: its cells, 64 pixels wide, one cell row tall.
+        const int bx = cx_ * 8 + 192, by = cy_ * 16 + 128;
+        pia->setKeyState(Computer::PIA::kKeyRight);
+        for (int i = 0; i < 400 && ptrXv() < bx + 8; ++i) runFrames(1);
+        pia->setKeyState(0);
+        runFrames(3);
+        pia->setKeyState(Computer::PIA::kKeyDown);
+        for (int i = 0; i < 400 && ptrY() < by + 4; ++i) runFrames(1);
+        pia->setKeyState(0);
+        runFrames(3);
+        ASSERT_GE(ptrXv(), bx);
+        ASSERT_LT(ptrXv(), bx + 64) << "the pointer is off Cancel";
+        ASSERT_GE(ptrY(), by);
+        ASSERT_LT(ptrY(), by + 16) << "the pointer is off Cancel";
+        ASSERT_NE(peek(DLG_OPEN), 0);
+        hold(Computer::PIA::kKeyFire, 3);
+        for (int i = 0; i < 40 && peek(DLG_OPEN) != 0; ++i) runFrames(1);
+        runFrames(3);
+        EXPECT_EQ(peek(DLG_OPEN), 0) << "Fire on Cancel did not close it";
+        EXPECT_EQ(peek(DLG_RESULT), kRCancel);
+        for (int b = 0; b < 9; ++b) EXPECT_EQ(peek(uint16_t(BAND_SET + b)), b) << "band " << b;
+        // The pointer is a sprite, and the File menu repaints exactly what it covered, so
+        // every font byte and colour is as it was before the keyboard pointer moved.
+        EXPECT_EQ(colours(cx_, cy_, cw_, ch_), std::vector<uint8_t>(size_t(cw_) * size_t(ch_), uint8_t(kDeskAttr)));
+        EXPECT_EQ(planes(), before) << "font bytes or colours not restored after a keyboard-pointer Cancel";
+    }
+
+    // Criterion 5: Return is the default button. The key is read (the buffer is empty)
+    // before the result is checked.
+    TEST_F(DialogTest, ReturnActsAsOkAndRestoresTheScreen)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootDialog());
+        scramble();
+        click(titleX(0), 8);
+        click(titleX(0), 8);
+        runToIdle();
+        const std::vector<uint8_t> before = planes();
+        ASSERT_NO_FATAL_FAILURE(openFromMenu());
+        box_.getPia()->addKeypress(0x0D);
+        runFrames(5);
+        ASSERT_FALSE(box_.getPia()->hasKeypress()) << "DESK never read Return";
+        ASSERT_NO_FATAL_FAILURE(runToIdle());
+        EXPECT_EQ(peek(DLG_OPEN), 0) << "Return did not close the dialog";
+        EXPECT_EQ(peek(DLG_RESULT), kROk);
+        EXPECT_EQ(planes(), before);
+        for (int b = 0; b < 9; ++b) EXPECT_EQ(peek(uint16_t(BAND_SET + b)), b) << "band " << b;
+    }
+
+    // Criterion 6: a lone ESC neither closes the dialog nor sets a result.
+    TEST_F(DialogTest, ALoneEscDoesNotCloseTheDialogOrSetAResult)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootDialog());
+        ASSERT_NO_FATAL_FAILURE(openFromMenu());
+        const std::vector<int> bands = touched();
+        for (int i = 0; i < 2; ++i)
+        {
+            SCOPED_TRACE("ESC " + std::to_string(i + 1));
+            box_.getPia()->addKeypress(0x1B);
+            runFrames(5);
+            ASSERT_FALSE(box_.getPia()->hasKeypress()) << "DESK never read ESC";
+            EXPECT_NE(peek(DLG_OPEN), 0) << "ESC closed the dialog";
+            EXPECT_EQ(peek(0x049A), 0) << "ESC set a result in the loop";
+            EXPECT_EQ(peek(DLG_RESULT), 0) << "ESC set a result";
+            for (size_t k = 0; k < bands.size(); ++k)
+                EXPECT_EQ(peek(uint16_t(BAND_SET + bands[k])), kSpareFirst + int(k)) << "band " << bands[k];
+        }
+        ASSERT_NO_FATAL_FAILURE(clickOk());
+        EXPECT_EQ(peek(DLG_OPEN), 0);
+    }
+
+    // Criteria 7 and 8: a table whose cells touch 8 bands is refused, with every font set
+    // and BAND_SET as they were; a 7-band table opens; the menu bar still runs after.
+    TEST_F(DialogTest, ADialogTouchingMoreThanSevenBandsIsRefusedAndTheMenusStillRun)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootDialog());
+        auto w = [&](uint16_t a, int v) { poke(a, uint8_t(v & 0xFF)); poke(uint16_t(a + 1), uint8_t(v >> 8)); };
+        auto table = [&](int bottom)
+        {
+            poke(kTable, 0);
+            w(kTable + 1, 0); w(kTable + 3, bottom); w(kTable + 5, 160); w(kTable + 7, 479);
+            poke(kTable + 9, 0);
+        };
+        auto state = [&]
+        {
+            std::vector<uint8_t> s = readFont(16);
+            for (int cy = 0; cy < 25; ++cy)
+                for (int cx = 0; cx < 80; ++cx)
+                {
+                    s.push_back(uint8_t(box_.getVideoChip()->getCharacterAt(uint16_t(cx), uint16_t(cy))));
+                    s.push_back(uint8_t(colour(cx, cy)));
+                }
+            for (int b = 0; b < 16; ++b) s.push_back(peek(uint16_t(BAND_SET + b)));
+            return s;
+        };
+        runToIdle();
+        const std::vector<uint8_t> before = state();
+        auto *cpu = box_.getCpu();
+
+        table(24 * 16 - 1);                               // rows 0-23: bands 0-7, eight of them
+        callAX(labels_.at("GUI_DLG_OPEN"), kTable & 0xFF, kTable >> 8);
+        EXPECT_EQ(cpu->reg.A, kRRefused) << "GUI_DLG_OPEN returned no refusal value";
+        EXPECT_NE(cpu->reg.P & 0x01, 0) << "carry clear on a refusal";
+        EXPECT_EQ(peek(DLG_OPEN), 0);
+        EXPECT_EQ(state(), before) << "a refused dialog changed fonts, planes or BAND_SET";
+
+        callAX(labels_.at("GUI_DIALOG"), kTable & 0xFF, kTable >> 8);   // returns, no loop
+        EXPECT_EQ(cpu->reg.A, kRRefused);
+        EXPECT_EQ(peek(DLG_OPEN), 0);
+        EXPECT_EQ(state(), before);
+
+        click(titleX(0), 8);
+        EXPECT_NE(peek(MENU_OPEN), 0) << "File did not drop after the refusal";
+        click(titleX(0), 8);
+        ASSERT_EQ(peek(MENU_OPEN), 0);
+        runToIdle();
+        const std::vector<uint8_t> menuClosed = state();
+
+        // The control: seven bands (rows 0-20) is the most that opens.
+        table(21 * 16 - 1);
+        callAX(labels_.at("GUI_DLG_OPEN"), kTable & 0xFF, kTable >> 8);
+        EXPECT_EQ(cpu->reg.P & 0x01, 0) << "seven bands were refused";
+        EXPECT_NE(peek(DLG_OPEN), 0);
+        EXPECT_EQ(peek(0x0497), 7);
+        callAX(labels_.at("GUI_DLG_CLOSE"), 0, 0);
+        EXPECT_EQ(peek(DLG_OPEN), 0);
+        // (Sets 9-15 keep the copies once it has opened, so compare what shows: sets 0-8,
+        // the planes and BAND_SET.)
+        const std::vector<uint8_t> after = state();
+        EXPECT_TRUE(std::equal(after.begin(), after.begin() + 9 * 4096, menuClosed.begin()));
+        EXPECT_TRUE(std::equal(after.begin() + 16 * 4096, after.end(), menuClosed.begin() + 16 * 4096));
+    }
+
+    // Criterion 9: a second dialog while one is open is refused with nothing opened or
+    // saved; closing the first still restores every pixel and colour.
+    TEST_F(DialogTest, ASecondDialogWhileOneIsOpenIsRefusedAndTheFirstStillRestores)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootDialog());
+        scramble();
+        click(titleX(0), 8);
+        click(titleX(0), 8);
+        runToIdle();
+        const std::vector<uint8_t> before = planes();
+        ASSERT_NO_FATAL_FAILURE(openFromMenu());
+        auto snapshot = [&]
+        {
+            std::vector<uint8_t> s = readFont(16);
+            for (int cy = 0; cy < 25; ++cy)
+                for (int cx = 0; cx < 80; ++cx) s.push_back(uint8_t(colour(cx, cy)));
+            for (int b = 0; b < 16; ++b) s.push_back(peek(uint16_t(BAND_SET + b)));
+            for (uint16_t a = 0x0490; a <= 0x04D6; ++a) s.push_back(peek(a));
+            for (uint16_t a = 0x0045; a <= 0x005A; ++a) s.push_back(peek(a));   // MENU_PTR and kin
+            return s;
+        };
+        const std::vector<uint8_t> open = snapshot();
+        auto *cpu = box_.getCpu();
+        // A call made from the dialog's own loop.
+        auto callInLoop = [&](uint16_t addr, uint8_t a, uint8_t x)
+        {
+            ASSERT_NO_FATAL_FAILURE(runTo(dlgIdle_));
+            const uint16_t ret = uint16_t(dlgIdle_ - 1);
+            cpu->pushByte(uint8_t(ret >> 8));
+            cpu->pushByte(uint8_t(ret & 0xFF));
+            cpu->reg.PC = addr;
+            cpu->reg.A = a;
+            cpu->reg.X = x;
+            for (long n = 0; cpu->reg.PC != dlgIdle_; ++n)
+            {
+                ASSERT_LT(n, 20'000'000L) << "call never returned";
+                tick();
+            }
+        };
+        // A different table: a small one in RAM.
+        auto w = [&](uint16_t a, int v) { poke(a, uint8_t(v & 0xFF)); poke(uint16_t(a + 1), uint8_t(v >> 8)); };
+        poke(kTable, 0);
+        w(kTable + 1, 32); w(kTable + 3, 95); w(kTable + 5, 8); w(kTable + 7, 135);
+        poke(kTable + 9, 0);
+        ASSERT_NO_FATAL_FAILURE(callInLoop(labels_.at("GUI_DLG_OPEN"), kTable & 0xFF, kTable >> 8));
+        EXPECT_EQ(cpu->reg.A, kRRefused);
+        EXPECT_NE(cpu->reg.P & 0x01, 0);
+        EXPECT_EQ(snapshot(), open) << "the second open changed state, fonts, colours or BAND_SET";
+        ASSERT_NO_FATAL_FAILURE(callInLoop(labels_.at("GUI_DIALOG"), kTable & 0xFF, kTable >> 8));
+        EXPECT_EQ(cpu->reg.A, kRRefused);
+        EXPECT_EQ(snapshot(), open) << "a nested GUI_DIALOG changed state";
+        ASSERT_NO_FATAL_FAILURE(clickOk());
+        EXPECT_EQ(peek(DLG_OPEN), 0);
+        EXPECT_EQ(peek(DLG_RESULT), kROk);
+        EXPECT_EQ(planes(), before) << "closing the first dialog did not restore every pixel and colour";
+        for (int b = 0; b < 9; ++b) EXPECT_EQ(peek(uint16_t(BAND_SET + b)), b) << "band " << b;
+    }
+
+    // Criterion 10: the partial-frame check covers closing. From the dialog open, every
+    // frame across a close shows the copies and the dialog's colours, or the restored
+    // bands and the old colours, never a mixture. Closed through OK and through Cancel,
+    // each by a click and by a press on it from 8 starting points in the frame.
+    TEST_F(DialogTest, NoFrameShowsAPartlyRestoredScreenWhenTheDialogCloses)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootDialog());
+        const std::vector<int> bands = touched();
+        const std::vector<uint8_t> coloursBefore = colours(cx_, cy_, cw_, ch_);
+        std::vector<uint8_t> coloursDialog;
+        for (int y = cy_; y < cy_ + ch_; ++y)
+            for (int x = cx_; x < cx_ + cw_; ++x) coloursDialog.push_back(wantColour(x, y));
+
+        struct Rec { std::vector<int> sets; size_t nbands; std::vector<uint8_t> spare, cols; };
+        std::vector<Rec> recs;
+        auto record = [&]
+        {
+            Rec r;
+            const auto &fb = box_.getVideoChip()->frameBands();
+            r.nbands = fb.size();
+            for (size_t k = 0; k < fb.size(); ++k) r.sets.push_back(fb[k].state.font_set);
+            r.spare = readSetsKeep(kSpareFirst, int(bands.size()));
+            r.cols = colours(cx_, cy_, cw_, ch_);
+            recs.push_back(std::move(r));
+        };
+        // recs[i] (i >= 1): frame i's bands, and at its end the state frame i+1 starts with.
+        auto judge = [&](const std::string &run)
+        {
+            SCOPED_TRACE(run);
+            bool restored = false;
+            for (size_t i = 1; i < recs.size(); ++i)
+            {
+                const Rec &r = recs[i], &start = recs[i - 1];
+                ASSERT_EQ(r.nbands, 9u) << "frame " << i;
+                int onCopy = 0;
+                for (size_t k = 0; k < bands.size(); ++k)
+                    onCopy += r.sets[size_t(bands[k])] == kSpareFirst + int(k);
+                ASSERT_TRUE(onCopy == 0 || onCopy == int(bands.size()))
+                    << "frame " << i << ": " << onCopy << " of " << bands.size() << " bands still on the copies";
+                if (onCopy)
+                {
+                    ASSERT_FALSE(restored) << "frame " << i << " shows the dialog again after it closed";
+                    ASSERT_EQ(start.cols, coloursDialog) << "frame " << i << " shows the copies in restored colours";
+                }
+                else
+                {
+                    restored = true;
+                    ASSERT_EQ(start.cols, coloursBefore) << "frame " << i << " shows restored pixels in the dialog's colours";
+                }
+            }
+            EXPECT_TRUE(restored) << "no frame showed the closed screen";
+            std::printf("[ MEASURE ] close partial-frame check, %s: %zu frames, every one whole\n", run.c_str(), recs.size() - 1);
+        };
+
+        for (int button = 0; button < 2; ++button)
+        {
+            ASSERT_NO_FATAL_FAILURE(openFromMenu());
+            runFrames(2);
+            const int x = button == 0 ? okX() : cancelX();
+            moveTo(x, okY());
+            recs.clear();
+            record();
+            onFrame_ = record;
+            box_.getMouse()->setButtons(Mouse::kButtonLeft);
+            ASSERT_NO_FATAL_FAILURE(runToIdle());
+            box_.getMouse()->setButtons(0);
+            runFrames(3);
+            onFrame_ = nullptr;
+            ASSERT_EQ(peek(DLG_RESULT), button == 0 ? kROk : kRCancel);
+            ASSERT_NO_FATAL_FAILURE(judge(button == 0 ? "close through OK" : "close through Cancel"));
+        }
+
+        // A click's close always starts just after the loop's frame wait, at one point in
+        // the frame. To start it from 8 points, a press on the button is flagged (EVT_X/Y
+        // and EVT_PRESS, as the last band's IRQ records one) `phase` cycles into a frame,
+        // and the dialog loop is entered there from the main line, as GUI_DIALOG enters
+        // it: GUI_DLG_CLICK takes the press, and the loop closes through GUI_DLG_CLOSE
+        // and returns. The dialog's own loop, interrupted, then sees DLG_DONE and returns
+        // the result to GUI_DEMO_DIALOG.
+        auto *cpu = box_.getCpu();
+        const uint16_t evtFlags = 0x0430, evtX = 0x0432, evtY = 0x0434;
+        for (int button = 0; button < 2; ++button)
+            for (int k = 0; k < 8; ++k)
+            {
+                const std::string run = std::string(button == 0 ? "OK" : "Cancel") + " at phase " + std::to_string(k);
+                SCOPED_TRACE(run);
+                poke(DLG_RESULT, 0);
+                ASSERT_NO_FATAL_FAILURE(openFromMenu());
+                runFrames(2);
+                recs.clear();
+                record();
+                onFrame_ = record;
+                uint64_t start = nextJiffy_ - kCyclesPerFrame + phase(k);
+                if (cpu->getCycles() >= start) start += kCyclesPerFrame;
+                for (long n = 0; cpu->getCycles() < start || inIrq_ || (cpu->reg.P & 0x04); ++n)
+                {
+                    ASSERT_LT(n, 2'000'000L) << "no injection point";
+                    tick();
+                }
+                const auto saved = cpu->reg;
+                const int x = button == 0 ? okX() : cancelX();
+                poke(evtX, uint8_t(x & 0xFF)); poke(uint16_t(evtX + 1), uint8_t(x >> 8));
+                poke(evtY, uint8_t(okY() & 0xFF)); poke(uint16_t(evtY + 1), uint8_t(okY() >> 8));
+                poke(evtFlags, uint8_t(peek(evtFlags) | 0x01));
+                const uint16_t ret = uint16_t(saved.PC - 1);
+                cpu->pushByte(uint8_t(ret >> 8));
+                cpu->pushByte(uint8_t(ret & 0xFF));
+                cpu->reg.PC = dlgIdle_;
+                for (long n = 0; !(cpu->reg.PC == saved.PC && cpu->reg.SP == saved.SP); ++n)
+                {
+                    ASSERT_LT(n, 20'000'000L) << "the injected dialog loop never returned";
+                    tick();
+                }
+                EXPECT_EQ(peek(DLG_OPEN), 0) << "the press did not close the dialog";
+                cpu->reg.A = saved.A;
+                cpu->reg.X = saved.X;
+                cpu->reg.Y = saved.Y;
+                cpu->reg.P = saved.P;
+                runFrames(3);
+                onFrame_ = nullptr;
+                ASSERT_NO_FATAL_FAILURE(runToIdle());
+                ASSERT_EQ(peek(DLG_RESULT), button == 0 ? kROk : kRCancel);
+                ASSERT_NO_FATAL_FAILURE(judge("close through " + run));
+            }
     }
 
     // Criterion 11: opening the 320x160 demo within 200 ms and closing it within 100 ms,
