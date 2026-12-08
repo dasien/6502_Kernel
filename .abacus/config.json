@@ -9,9 +9,23 @@
   },
   "escalation_list": [],
   "doctrine_docs": [
-    "CLAUDE.md"
+    "CLAUDE.md",
+    "docs/review-notes.md",
+    "docs/gui_os_design.md",
+    "docs/architecture.md"
   ],
   "context_ceiling_pct": 60,
   "project": "6502 kernel",
-  "landing": "draft-pr"
+  "landing": "draft-pr",
+  "slots": {
+    "review": {
+      "standard": {
+        "skill": "evidence-review:review-change"
+      },
+      "substantial": {
+        "skill": "evidence-review:review-change"
+      },
+      "assess": "evidence-review:assess-findings"
+    }
+  }
 }
