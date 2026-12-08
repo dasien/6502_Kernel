@@ -1567,8 +1567,8 @@ GUI_DEMO_DIALOG:
 ; clicked (or Return, the default button, OK) and close it. Returns A = DLG_R_OK or
 ; DLG_R_CANCEL; a refused dialog returns A = DLG_R_REFUSED at once, no loop. ESC does
 ; nothing (no key but Return acts). Its own loop in GUI_IDLE's shape, with VEC_MOUSE and VEC_MAIN swapped
-; for its life: a press anywhere but OK does nothing, keys are drained, nothing runs per
-; pass. Run from an item's routine, so the menu is already closed.
+; for its life: a press anywhere but OK or Cancel does nothing, other keys are drained,
+; nothing runs per pass. Run from an item's routine, so the menu is already closed.
 ; ----------------------------------------------------------------
 GUI_DIALOG:
         JSR GUI_DLG_OPEN
