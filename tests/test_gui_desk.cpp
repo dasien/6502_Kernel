@@ -1186,11 +1186,14 @@ namespace
             EXPECT_EQ(m->bottom - m->top + 1, 16 * m->count) << "items are 16 pixels tall";
             for (const MenuItem &it : m->items) EXPECT_EQ(it.type, 0x00);
         }
-        // The File menu holds a test item and Quit, whose routine is the quit sequence.
-        ASSERT_EQ(file_.count, 2);
+        // The File menu holds a test item, Dialog (slice 3) and Quit, whose routine is the
+        // quit sequence.
+        ASSERT_EQ(file_.count, 3);
         EXPECT_EQ(file_.items[0].text, "Test");
-        EXPECT_EQ(file_.items[1].text, "Quit");
-        EXPECT_EQ(file_.items[1].target, labels_.at("GUI_QUIT"));
+        EXPECT_EQ(file_.items[1].text, "Dialog");
+        EXPECT_EQ(file_.items[1].target, labels_.at("GUI_DEMO_DIALOG"));
+        EXPECT_EQ(file_.items[2].text, "Quit");
+        EXPECT_EQ(file_.items[2].target, labels_.at("GUI_QUIT"));
         EXPECT_EQ(file_.items[0].target, labels_.at("GUI_TEST_ITEM"));
         // Each title's slot is whole cells.
         for (int i = 0; i <= bar_.count; ++i) EXPECT_EQ(slotStart(i) % 8, 0);
@@ -1391,7 +1394,7 @@ namespace
         pia->setKeyState(0);
         runFrames(3);
         ASSERT_NE(peek(MENU_OPEN), 0) << "Fire on File did not drop it";
-        const int quitTop = file_.top + 16;
+        const int quitTop = file_.top + 32;             // Quit is the third row (slice 3)
         pia->setKeyState(Computer::PIA::kKeyDown);
         for (int i = 0; i < 60 && ptrY() < quitTop + 4; ++i) runFrames(1);
         pia->setKeyState(0);
@@ -1472,5 +1475,620 @@ namespace
         type("DESK\r");
         EXPECT_EQ(bank(), 0) << screen();
         EXPECT_NE(screen().find(']'), std::string::npos) << screen();
+    }
+
+    // ---- dialogs over the spare-font-set overlay (GUI slice 3) -------------------
+
+    class DialogTest : public MenuTest
+    {
+    protected:
+        // The module's dialog state and colours (src/kernel/gui/gui.asm).
+        static constexpr uint16_t DLG_CX = 0x0492, DLG_B0 = 0x0496, DLG_NB = 0x0497,
+                                  DLG_OPEN = 0x0498, DLG_PREV = 0x04C0, RC_X = 0x0463;
+        static constexpr uint8_t kDlgAttr = 0x70, kDlgTitleAttr = 0x1F, kDlgButtonAttr = 0x0F;
+        static constexpr int kTail = 240 * 16;          // glyph 240's first byte in a set
+        static constexpr int kSpareFirst = 9;
+
+        struct Dialog
+        {
+            int form, top, bottom, left, right;
+            std::vector<std::vector<int>> cmds;   // each: the command byte, then its words
+        };
+
+        // A dialog table out of the ROM image: header, then commands to the 0. The operand
+        // counts are this module's (title 1 word, text 3, OK 2).
+        Dialog readDialog(const std::vector<uint8_t> &rom, size_t addr)
+        {
+            auto byte = [&](size_t a) { return int(rom[a - 0xB000]); };
+            auto word = [&](size_t a) { return byte(a) | (byte(a + 1) << 8); };
+            Dialog d{};
+            d.form = byte(addr);
+            d.top = word(addr + 1);
+            d.bottom = word(addr + 3);
+            d.left = word(addr + 5);
+            d.right = word(addr + 7);
+            size_t at = addr + 9;
+            for (int guard = 0; guard < 32; ++guard)
+            {
+                const int c = byte(at++);
+                std::vector<int> cmd{c};
+                if (c == 0) { d.cmds.push_back(cmd); break; }
+                const int words = c == 0x20 ? 1 : c == 11 ? 3 : c == 1 ? 2 : 0;
+                for (int w = 0; w < words; ++w, at += 2) cmd.push_back(word(at));
+                d.cmds.push_back(cmd);
+                if (words == 0) break;
+            }
+            return d;
+        }
+        std::string romString(const std::vector<uint8_t> &rom, int addr)
+        {
+            std::string out;
+            for (size_t t = size_t(addr); rom[t - 0xB000]; ++t) out.push_back(char(rom[t - 0xB000]));
+            return out;
+        }
+
+        // The demo dialog's cells: 320x160 at (160, 112), so cells 20-59 by rows 7-16.
+        int cx_ = 20, cy_ = 7, cw_ = 40, ch_ = 10;
+        std::vector<int> touched() const
+        {
+            std::vector<int> b;
+            for (int band = cy_ / 3; band <= (cy_ + ch_ - 1) / 3; ++band) b.push_back(band);
+            return b;
+        }
+
+        uint16_t dlgIdle_ = 0;
+        void bootDialog(bool withMouse = true)
+        {
+            ASSERT_NO_FATAL_FAILURE(bootMenu(withMouse));
+            dlgIdle_ = labels_.at("GUI_DLG_IDLE");
+        }
+
+        // Font sets [first, first + n) through the port, leaving the port's index where it
+        // was: safe between any two instructions, even in the middle of a copy.
+        std::vector<uint8_t> readSetsKeep(int first, int n)
+        {
+            const uint8_t lo = peek(VIC::kRegFontLo), hi = peek(VIC::kRegFontHi);
+            const uint16_t at = uint16_t(first * 4096);
+            poke(VIC::kRegFontLo, uint8_t(at & 0xFF));
+            poke(VIC::kRegFontHi, uint8_t(at >> 8));
+            std::vector<uint8_t> out(size_t(n) * 4096);
+            for (auto &b : out) b = peek(VIC::kRegFontData);
+            poke(VIC::kRegFontLo, lo);
+            poke(VIC::kRegFontHi, hi);
+            return out;
+        }
+
+        // The colours of a cell rectangle, row by row.
+        std::vector<uint8_t> colours(int cx, int cy, int cw, int ch)
+        {
+            std::vector<uint8_t> out;
+            for (int y = cy; y < cy + ch; ++y)
+                for (int x = cx; x < cx + cw; ++x) out.push_back(uint8_t(colour(x, y)));
+            return out;
+        }
+
+        // A pixel as the screen shows it: from the set BAND_SET gives the pixel's band.
+        int shownPixel(const std::vector<uint8_t> &font16, int x, int y)
+        {
+            const int cx = x / 8, cy = y / 16, band = cy / 3;
+            const int set = peek(uint16_t(BAND_SET + band));
+            const int glyph = (cy % 3) * 80 + cx;
+            return (font16[size_t(set) * 4096 + size_t(glyph) * 16 + size_t(y % 16)] >> (7 - x % 8)) & 1;
+        }
+
+        void runTo(uint16_t pc)
+        {
+            for (long n = 0; box_.getCpu()->reg.PC != pc; ++n)
+            {
+                ASSERT_LT(n, 40'000'000L) << "never reached $" << std::hex << pc;
+                tick();
+            }
+        }
+
+        // File, then its Dialog item: the demo dialog opens and its loop is running.
+        void openFromMenu()
+        {
+            int item = -1;
+            for (int k = 0; k < file_.count; ++k)
+                if (file_.items[size_t(k)].text == "Dialog") item = k;
+            ASSERT_GE(item, 0);
+            click(titleX(0), 8);
+            ASSERT_NE(peek(MENU_OPEN), 0) << "File did not drop";
+            click(file_.left + 16, file_.top + 16 * item + 8);
+            ASSERT_NO_FATAL_FAILURE(runTo(dlgIdle_));
+            ASSERT_NE(peek(DLG_OPEN), 0);
+        }
+
+        // OK is the 8x1-cell button at (128, 128) inside the demo dialog.
+        int okX() const { return cx_ * 8 + 128 + 32; }
+        int okY() const { return cy_ * 16 + 128 + 8; }
+        void clickOk()
+        {
+            click(okX(), okY());
+            ASSERT_NO_FATAL_FAILURE(runToIdle());
+        }
+
+        // Inject JSR addr (A/X set) into the main line `phase` cycles into a frame, at
+        // whatever instruction it has reached there with interrupts enabled; step to the
+        // return and put the registers back. Returns the cycles from the call to the
+        // return, and in *switchAt the cycles from the call to the first BAND_SET change.
+        uint64_t callAtPhase(uint16_t addr, uint8_t a, uint8_t x, uint64_t phase, uint64_t *switchAt = nullptr)
+        {
+            runToIdle();
+            auto *cpu = box_.getCpu();
+            uint64_t start = nextJiffy_ - kCyclesPerFrame + phase;
+            if (cpu->getCycles() >= start) start += kCyclesPerFrame;
+            for (long n = 0; cpu->getCycles() < start || inIrq_ || (cpu->reg.P & 0x04); ++n)
+            {
+                if (n > 2'000'000L) { ADD_FAILURE() << "no injection point"; return 0; }
+                tick();
+            }
+            const auto saved = cpu->reg;
+            uint8_t bandsBefore[9];
+            for (int b = 0; b < 9; ++b) bandsBefore[b] = peek(uint16_t(BAND_SET + b));
+            const uint16_t ret = uint16_t(saved.PC - 1);
+            cpu->pushByte(uint8_t(ret >> 8));
+            cpu->pushByte(uint8_t(ret & 0xFF));
+            cpu->reg.PC = addr;
+            cpu->reg.A = a;
+            cpu->reg.X = x;
+            const uint64_t t0 = cpu->getCycles();
+            bool switched = false;
+            for (long n = 0; !(cpu->reg.PC == saved.PC && cpu->reg.SP == saved.SP); ++n)
+            {
+                if (n > 20'000'000L) { ADD_FAILURE() << "call never returned"; break; }
+                tick();
+                if (switchAt && !switched)
+                    for (int b = 0; b < 9; ++b)
+                        if (peek(uint16_t(BAND_SET + b)) != bandsBefore[b])
+                        {
+                            switched = true;
+                            *switchAt = cpu->getCycles() - t0;
+                            break;
+                        }
+            }
+            const uint64_t elapsed = cpu->getCycles() - t0;
+            cpu->reg.A = saved.A;
+            cpu->reg.X = saved.X;
+            cpu->reg.Y = saved.Y;
+            cpu->reg.P = saved.P;
+            return elapsed;
+        }
+
+        uint64_t phase(int k) const { return uint64_t(k) * kCyclesPerFrame / 8 + 1000; }
+        uint16_t demo() { return labels_.at("DEMO_DLG"); }
+
+        // Make what lies under the dialog non-uniform: every byte of font sets 0-8 and the
+        // colour of every cell set to values that are neither the pattern nor DESK_ATTR.
+        void scramble()
+        {
+            runToIdle();
+            poke(VIC::kRegFontLo, 0);
+            poke(VIC::kRegFontHi, 0);
+            for (int i = 0; i < 9 * 4096; ++i) poke(VIC::kRegFontData, uint8_t((i * 37 + (i >> 7) * 11) ^ 0x5C));
+            poke(VIC::kRegAddrLo, 0);
+            poke(VIC::kRegAddrHi, 0);
+            for (int c = 0; c < 2000; ++c)
+            {
+                uint8_t v = uint8_t(c * 29 + 3);
+                if (v == kDeskAttr || v == kBarAttr) v ^= 0x21;
+                poke(VIC::kRegColor, v);
+            }
+        }
+
+        // The demo dialog's colours: body, title row, OK.
+        uint8_t wantColour(int x, int y) const
+        {
+            if (y == cy_) return kDlgTitleAttr;
+            if (y == cy_ + 8 && x >= cx_ + 16 && x < cx_ + 24) return kDlgButtonAttr;
+            return kDlgAttr;
+        }
+    };
+
+    // Criterion 1: the demo dialog is a table in _DoDlgBox's shape, widened.
+    TEST_F(DialogTest, TheDemoDialogIsADoDlgBoxTableWidenedTo640By400)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootDialog());
+        const std::vector<uint8_t> rom = readFile(GUI_ROM_PATH);
+        const Dialog d = readDialog(rom, demo());
+        EXPECT_EQ(d.form, 0x00) << "SET_DB_POS";
+        EXPECT_EQ(d.top, 112);
+        EXPECT_EQ(d.bottom, 271);
+        EXPECT_EQ(d.left, 160);
+        EXPECT_EQ(d.right, 479);
+        EXPECT_EQ(d.right - d.left + 1, 320);
+        EXPECT_EQ(d.bottom - d.top + 1, 160);
+        ASSERT_EQ(d.cmds.size(), 4u);
+        EXPECT_EQ(d.cmds[0][0], 0x20);                    // the title, MFC's own number
+        EXPECT_EQ(romString(rom, d.cmds[0][1]), "Dialog");
+        EXPECT_EQ(d.cmds[1][0], 11);                      // DBTXTSTR (GEOS const.inc)
+        EXPECT_FALSE(romString(rom, d.cmds[1][3]).empty());
+        EXPECT_EQ(d.cmds[2][0], 1);                       // OK (GEOS const.inc)
+        EXPECT_EQ(d.cmds[2][1], 128);
+        EXPECT_EQ(d.cmds[2][2], 128);
+        EXPECT_EQ(d.cmds[3][0], 0);                       // the end
+    }
+
+    // Criteria 3, 4 and 5: File > Dialog opens the demo from the spare sets, with the
+    // colours under it in the set tails; font sets 0-8 never change.
+    TEST_F(DialogTest, FileDialogOpensTheDemoFromSpareSetsAndSavesColoursInTheirTails)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootDialog());
+        scramble();
+        // Drop File and close it once: a menu repaints its cells from the pattern (slice 2),
+        // so the snapshot is taken with the menu's cells as File > Dialog will leave them.
+        click(titleX(0), 8);
+        click(titleX(0), 8);
+        ASSERT_EQ(peek(MENU_OPEN), 0);
+        runToIdle();
+        const std::vector<uint8_t> font0 = readFont(16);
+        const std::vector<uint8_t> before = planes();
+        const std::vector<uint8_t> under = colours(cx_, cy_, cw_, ch_);
+        ASSERT_NO_FATAL_FAILURE(openFromMenu());
+
+        // Its cells and bands: 4 bands (2-5) on spare sets 9-12, the rest as they were.
+        EXPECT_EQ(peek(DLG_CX), cx_);
+        EXPECT_EQ(peek(DLG_CX + 1), cy_);
+        EXPECT_EQ(peek(DLG_CX + 2), cw_);
+        EXPECT_EQ(peek(DLG_CX + 3), ch_);
+        const std::vector<int> bands = touched();
+        ASSERT_EQ(bands.size(), 4u);
+        for (int b = 0; b < 9; ++b)
+        {
+            const auto it = std::find(bands.begin(), bands.end(), b);
+            const int want = it == bands.end() ? b : kSpareFirst + int(it - bands.begin());
+            EXPECT_EQ(peek(uint16_t(BAND_SET + b)), want) << "band " << b;
+        }
+
+        const std::vector<uint8_t> font = readFont(16);
+        // Sets 0-8 byte for byte, and sets 13-15 (spares it did not need) untouched.
+        EXPECT_TRUE(std::equal(font.begin(), font.begin() + 9 * 4096, font0.begin())) << "sets 0-8 changed";
+        EXPECT_TRUE(std::equal(font.begin() + 13 * 4096, font.end(), font0.begin() + 13 * 4096)) << "sets 13-15 changed";
+        // Each copy holds its band's glyphs wherever the dialog does not cover them.
+        long wrong = 0;
+        for (size_t k = 0; k < bands.size(); ++k)
+        {
+            const int b = bands[k], set = kSpareFirst + int(k);
+            for (int g = 0; g < 240; ++g)
+            {
+                const int cy = 3 * b + g / 80, cx = g % 80;
+                if (cx >= cx_ && cx < cx_ + cw_ && cy >= cy_ && cy < cy_ + ch_) continue;
+                for (int r = 0; r < 16; ++r)
+                    wrong += font[size_t(set) * 4096 + size_t(g) * 16 + size_t(r)] !=
+                             font0[size_t(b) * 4096 + size_t(g) * 16 + size_t(r)];
+            }
+        }
+        EXPECT_EQ(wrong, 0) << "copy bytes outside the dialog differ from their band's";
+
+        // Criterion 5: the pre-open colours of each band's covered cells, in order, in
+        // glyphs 240-255 of that band's spare set.
+        for (size_t k = 0; k < bands.size(); ++k)
+        {
+            const int b = bands[k], set = kSpareFirst + int(k);
+            size_t n = 0;
+            for (int cy = std::max(cy_, 3 * b); cy <= std::min(cy_ + ch_ - 1, 3 * b + 2); ++cy)
+                for (int cx = cx_; cx < cx_ + cw_; ++cx, ++n)
+                    ASSERT_EQ(font[size_t(set) * 4096 + kTail + n], under[size_t(cy - cy_) * size_t(cw_) + size_t(cx - cx_)])
+                        << "band " << b << " tail byte " << n << " (cell " << cx << "," << cy << ")";
+            EXPECT_GT(n, 0u);
+            EXPECT_LE(n, 256u);
+        }
+
+        // Criterion 3: what shows is the demo -- its colours, and every pixel background
+        // but the title, the text and the OK label, set in the proportional font.
+        for (int y = cy_; y < cy_ + ch_; ++y)
+            for (int x = cx_; x < cx_ + cw_; ++x)
+                ASSERT_EQ(colour(x, y), wantColour(x, y)) << "cell " << x << "," << y;
+        const std::vector<uint8_t> rom = readFile(GUI_ROM_PATH);
+        const Dialog d = readDialog(rom, demo());
+        const int w = cw_ * 8, h = ch_ * 16;
+        std::vector<uint8_t> want(size_t(w) * size_t(h), 0);
+        auto put = [&](const std::string &text, int px, int py)
+        {
+            for (char c : text)
+            {
+                const int cols = std::min(font_.width(c), 8);
+                for (int row = 0; row < 16; ++row)
+                    for (int col = 0; col < cols; ++col)
+                        if (px + col < w) want[size_t(py + row) * size_t(w) + size_t(px + col)] = uint8_t(font_.bit(c, col, row));
+                px += font_.width(c);
+            }
+        };
+        put(romString(rom, d.cmds[0][1]), 8, 0);
+        put(romString(rom, d.cmds[1][3]), d.cmds[1][1], d.cmds[1][2]);
+        put("OK", 128 + 24, 128);
+        long px = 0, ink = 0;
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x)
+            {
+                const int got = shownPixel(font, cx_ * 8 + x, cy_ * 16 + y);
+                ink += got;
+                px += got != want[size_t(y) * size_t(w) + size_t(x)];
+            }
+        EXPECT_EQ(px, 0) << "dialog pixels differ from background plus its text";
+        EXPECT_GT(ink, 300) << "no text in the dialog";
+
+        // Closed: sets 0-8 still the same, and the whole plane is back.
+        ASSERT_NO_FATAL_FAILURE(clickOk());
+        EXPECT_EQ(peek(DLG_OPEN), 0);
+        const std::vector<uint8_t> after = readFont(16);
+        EXPECT_TRUE(std::equal(after.begin(), after.begin() + 9 * 4096, font0.begin())) << "sets 0-8 changed";
+        EXPECT_TRUE(std::equal(after.begin() + 13 * 4096, after.end(), font0.begin() + 13 * 4096));
+        EXPECT_EQ(planes(), before);
+        for (int b = 0; b < 9; ++b) EXPECT_EQ(peek(uint16_t(BAND_SET + b)), b);
+    }
+
+    // Criterion 2: a table off the 8x16 grid is drawn rounded outward to whole cells.
+    TEST_F(DialogTest, ADialogTableOffTheCellGridIsRoundedOutwardToWholeCells)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootDialog());
+        const std::vector<uint8_t> before = planes();
+        auto w = [&](uint16_t a, int v) { poke(a, uint8_t(v & 0xFF)); poke(uint16_t(a + 1), uint8_t(v >> 8)); };
+        // top 21 -> row 1, bottom 170 -> row 10, left 13 -> column 1, right 330 -> column 41.
+        poke(kTable, 0);
+        w(kTable + 1, 21); w(kTable + 3, 170); w(kTable + 5, 13); w(kTable + 7, 330);
+        poke(kTable + 9, 0x20); w(kTable + 10, kStrings);                  // a title
+        poke(kTable + 12, 1); w(kTable + 13, 20); w(kTable + 15, 100);     // OK at +20,+100: column +2, row +6
+        poke(kTable + 17, 0);
+        const std::string title = "Off grid";
+        for (size_t i = 0; i < title.size(); ++i) poke(uint16_t(kStrings + i), uint8_t(title[i]));
+        poke(uint16_t(kStrings + title.size()), 0);
+        callAX(labels_.at("GUI_DLG_OPEN"), kTable & 0xFF, kTable >> 8);
+        ASSERT_NE(peek(DLG_OPEN), 0);
+        EXPECT_EQ(peek(DLG_CX), 1);
+        EXPECT_EQ(peek(DLG_CX + 1), 1);
+        EXPECT_EQ(peek(DLG_CX + 2), 41);
+        EXPECT_EQ(peek(DLG_CX + 3), 10);
+        EXPECT_EQ(peek(DLG_B0), 0);
+        EXPECT_EQ(peek(DLG_NB), 4);                       // rows 1-10: bands 0-3
+        for (int cy = 0; cy < 25; ++cy)
+            for (int cx = 0; cx < 80; ++cx)
+            {
+                int want = cy == 0 ? kBarAttr : kDeskAttr;
+                if (cx >= 1 && cx <= 41 && cy >= 1 && cy <= 10)
+                    want = cy == 1 ? kDlgTitleAttr : (cy == 7 && cx >= 3 && cx < 11) ? kDlgButtonAttr : kDlgAttr;
+                ASSERT_EQ(colour(cx, cy), want) << "cell " << cx << "," << cy;
+            }
+        // The rounded-out edge cells are wholly the dialog's: background in column 1,
+        // column 41 and row 10, where the table's own rectangle covers only part of them.
+        const std::vector<uint8_t> font = readFont(16);
+        long ink = 0;
+        for (int y = 16; y < 176; ++y)
+            for (int x : {8, 12, 331, 335}) ink += shownPixel(font, x, y);
+        for (int x = 8; x < 336; ++x)
+            for (int y = 171; y < 176; ++y) ink += shownPixel(font, x, y);
+        EXPECT_EQ(ink, 0) << "the rounded-out edge cells are not the dialog's background";
+        callAX(labels_.at("GUI_DLG_CLOSE"), 0, 0);
+        EXPECT_EQ(peek(DLG_OPEN), 0);
+        EXPECT_EQ(planes(), before);
+    }
+
+    // Criterion 6: nothing of the screen is saved in user RAM.
+    TEST_F(DialogTest, UserRamIsUntouchedWhileTheDialogIsOpenAndAfterItCloses)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootDialog());
+        runToIdle();
+        auto pattern = [](uint32_t a) { return uint8_t(((a * 7) ^ (a >> 8)) | 0x01); };   // never 0
+        for (uint32_t a = 0x0800; a <= 0x87FF; ++a) poke(uint16_t(a), pattern(a));
+        auto check = [&](const char *when)
+        {
+            long changed = 0;
+            for (uint32_t a = 0x0800; a <= 0x87FF; ++a) changed += peek(uint16_t(a)) != pattern(a);
+            EXPECT_EQ(changed, 0) << "user RAM bytes changed " << when;
+        };
+        ASSERT_NO_FATAL_FAILURE(openFromMenu());
+        check("while the dialog is open");
+        ASSERT_NO_FATAL_FAILURE(clickOk());
+        EXPECT_EQ(peek(DLG_OPEN), 0) << "OK did not close it";
+        check("after it closed");
+    }
+
+    // Criteria 7 and 8: no frame shows part of the dialog. Every frame from the click (and,
+    // for 8 starting points in the frame, from the call) to the first frame showing it: the
+    // touched bands are all on their own sets or all on their copies, on the copies only
+    // once those hold their final bytes, and the colours under it agree with the bands.
+    TEST_F(DialogTest, NoFrameShowsAPartlyDrawnDialog)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootDialog());
+        const std::vector<int> bands = touched();
+        const std::vector<uint8_t> coloursBefore = colours(cx_, cy_, cw_, ch_);
+        std::vector<uint8_t> coloursAfter;
+        for (int y = cy_; y < cy_ + ch_; ++y)
+            for (int x = cx_; x < cx_ + cw_; ++x) coloursAfter.push_back(wantColour(x, y));
+
+        struct Rec { std::vector<int> sets; size_t nbands; std::vector<uint8_t> spare, cols; };
+        std::vector<Rec> recs;
+        auto record = [&]
+        {
+            Rec r;
+            const auto &fb = box_.getVideoChip()->frameBands();
+            r.nbands = fb.size();
+            for (size_t k = 0; k < fb.size(); ++k) r.sets.push_back(fb[k].state.font_set);
+            r.spare = readSetsKeep(kSpareFirst, int(bands.size()));
+            r.cols = colours(cx_, cy_, cw_, ch_);
+            recs.push_back(std::move(r));
+        };
+        // recs[i] (i >= 1): frame i's bands, and the state at its end, which is frame i+1's start.
+        auto judge = [&](const std::string &run)
+        {
+            SCOPED_TRACE(run);
+            const std::vector<uint8_t> finalSpare = readSetsKeep(kSpareFirst, int(bands.size()));
+            int whole = -1;
+            for (size_t i = 1; i < recs.size(); ++i)
+            {
+                const Rec &r = recs[i], &start = recs[i - 1];
+                ASSERT_EQ(r.nbands, 9u) << "frame " << i;
+                int onCopy = 0;
+                for (size_t k = 0; k < bands.size(); ++k)
+                    onCopy += r.sets[size_t(bands[k])] == kSpareFirst + int(k);
+                ASSERT_TRUE(onCopy == 0 || onCopy == int(bands.size()))
+                    << "frame " << i << ": " << onCopy << " of " << bands.size() << " bands switched";
+                if (onCopy)
+                {
+                    ASSERT_EQ(start.spare, finalSpare) << "frame " << i << " shows copies not final at its start";
+                    ASSERT_EQ(r.spare, finalSpare) << "frame " << i << ": the copies changed while shown";
+                    ASSERT_EQ(start.cols, coloursAfter) << "frame " << i << " shows the copies in the old colours";
+                    if (whole < 0) whole = int(i);
+                }
+                else
+                    ASSERT_EQ(start.cols, coloursBefore) << "frame " << i << " shows dialog colours over the old pixels";
+            }
+            EXPECT_GE(whole, 1) << "no frame showed the dialog";
+            std::printf("[ MEASURE ] partial-frame check, %s: %zu frames, every one whole or untouched; "
+                        "the first showing the dialog is frame %d\n", run.c_str(), recs.size() - 1, whole);
+        };
+
+        // From the click on File > Dialog.
+        click(titleX(0), 8);
+        ASSERT_NE(peek(MENU_OPEN), 0);
+        moveTo(file_.left + 16, file_.top + 16 + 8);
+        recs.clear();
+        record();
+        onFrame_ = record;
+        box_.getMouse()->setButtons(Mouse::kButtonLeft);
+        ASSERT_NO_FATAL_FAILURE(runTo(dlgIdle_));
+        box_.getMouse()->setButtons(0);
+        runFrames(2);
+        onFrame_ = nullptr;
+        ASSERT_NO_FATAL_FAILURE(judge("from the click"));
+        ASSERT_NO_FATAL_FAILURE(clickOk());
+        ASSERT_EQ(peek(DLG_OPEN), 0);
+
+        // From 8 starting points in the frame.
+        for (int k = 0; k < 8; ++k)
+        {
+            recs.clear();
+            runToIdle();
+            record();
+            onFrame_ = record;
+            callAtPhase(labels_.at("GUI_DLG_OPEN"), demo() & 0xFF, demo() >> 8, phase(k));
+            runFrames(2);
+            onFrame_ = nullptr;
+            ASSERT_NO_FATAL_FAILURE(judge("phase " + std::to_string(k)));
+            callAtPhase(labels_.at("GUI_DLG_CLOSE"), 0, 0, phase(k));
+            ASSERT_EQ(peek(DLG_OPEN), 0);
+        }
+    }
+
+    // Criterion 9: closing puts back every pixel and colour that was under the dialog,
+    // non-uniform ones included; a close that repaints from the pattern does not.
+    TEST_F(DialogTest, CloseRestoresNonUniformPixelsAndColoursAndARepaintDoesNot)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootDialog());
+        scramble();
+        const std::vector<uint8_t> before = planes();
+        callAX(labels_.at("GUI_DLG_OPEN"), demo() & 0xFF, demo() >> 8);
+        ASSERT_NE(peek(DLG_OPEN), 0);
+        ASSERT_NE(planes(), before) << "the dialog changed nothing on screen";
+        callAX(labels_.at("GUI_DLG_CLOSE"), 0, 0);
+        EXPECT_EQ(peek(DLG_OPEN), 0);
+        EXPECT_EQ(planes(), before) << "font bytes or colours under the dialog not restored";
+
+        // The control: open it again, then close by repainting its cells from the desktop
+        // pattern and DESK_ATTR, as a menu closes. The same comparison must fail.
+        callAX(labels_.at("GUI_DLG_OPEN"), demo() & 0xFF, demo() >> 8);
+        ASSERT_NE(peek(DLG_OPEN), 0);
+        runToIdle();
+        for (int b = 0; b < 9; ++b) poke(uint16_t(BAND_SET + b), peek(uint16_t(DLG_PREV + b)));
+        poke(DLG_OPEN, 0);
+        auto rc = [&] { poke(RC_X, uint8_t(cx_)); poke(RC_X + 1, uint8_t(cy_)); poke(RC_X + 2, uint8_t(cw_)); poke(RC_X + 3, uint8_t(ch_)); };
+        rc();
+        callAX(labels_.at("GUI_RECT_PIXELS"), 1, 0);
+        rc();
+        callAX(labels_.at("GUI_RECT_COLOURS"), kDeskAttr, 0);
+        const std::vector<uint8_t> repainted = planes();
+        long differ = 0;
+        for (size_t i = 0; i < repainted.size(); ++i) differ += repainted[i] != before[i];
+        std::printf("[ CONTROL ] repaint-from-pattern close: %ld plane bytes differ from before the open, "
+                    "so the restore check %s\n", differ, repainted == before ? "PASSES (the control is broken)" : "FAILS, as it must");
+        EXPECT_NE(repainted, before) << "the control close passed the restore check";
+    }
+
+    // Criterion 10: the dialog is modal; OK closes it and the menus work again.
+    TEST_F(DialogTest, TheDialogIsModalAndOkReturnsToTheMenuBar)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootDialog());
+        const std::vector<uint8_t> closed = planes();
+        ASSERT_NO_FATAL_FAILURE(openFromMenu());
+        const uint8_t count = peek(TEST_COUNT);
+        auto snapshot = [&]
+        {
+            std::vector<uint8_t> s = readFont(16);
+            for (int cy = 0; cy < 25; ++cy)
+                for (int cx = 0; cx < 80; ++cx) s.push_back(uint8_t(colour(cx, cy)));
+            for (int b = 0; b < 16; ++b) s.push_back(peek(uint16_t(BAND_SET + b)));
+            return s;
+        };
+        const std::vector<uint8_t> open = snapshot();
+        struct P { int x, y; const char *what; };
+        for (const P p : {P{titleX(0), 8, "the File title"}, P{titleX(1), 8, "the Edit title"},
+                          P{500, 350, "the desktop"}, P{cx_ * 8 + 40, cy_ * 16 + 8, "the dialog's title"},
+                          P{okX() - 40, okY(), "left of OK"}, P{okX(), okY() + 16, "below OK"},
+                          P{file_.left + 16, file_.top + 8, "where File's Test item would be"}})
+        {
+            SCOPED_TRACE(p.what);
+            click(p.x, p.y);
+            EXPECT_EQ(peek(MENU_OPEN), 0) << "a menu dropped";
+            EXPECT_NE(peek(DLG_OPEN), 0) << "the dialog closed";
+            EXPECT_EQ(peek(TEST_COUNT), count);
+            EXPECT_EQ(snapshot(), open) << "font RAM, colours or BAND_SET changed";
+            EXPECT_EQ(bank(), 2);
+        }
+        ASSERT_NO_FATAL_FAILURE(clickOk());
+        EXPECT_EQ(peek(DLG_OPEN), 0);
+        EXPECT_EQ(planes(), closed);
+        click(titleX(0), 8);
+        EXPECT_NE(peek(MENU_OPEN), 0) << "File did not drop after the dialog closed";
+    }
+
+    // Criterion 11: opening the 320x160 demo within 200 ms and closing it within 100 ms,
+    // with the nine-band split running, from 8 starting points in the frame.
+    TEST_F(DialogTest, OpeningAndClosingTheDemoDialogFitTheirBudgets)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootDialog());
+        const std::vector<uint8_t> before = planes();
+        const std::vector<int> bands = touched();
+        uint64_t openMin = ~0ull, openMax = 0, swMin = ~0ull, swMax = 0, closeMin = ~0ull, closeMax = 0;
+        const uint64_t irqs0 = bandIrqs_;
+        for (int k = 0; k < 8; ++k)
+        {
+            SCOPED_TRACE("phase " + std::to_string(k));
+            uint64_t sw = 0;
+            const uint64_t open = callAtPhase(labels_.at("GUI_DLG_OPEN"), demo() & 0xFF, demo() >> 8, phase(k), &sw);
+            ASSERT_NE(peek(DLG_OPEN), 0);
+            int changed = 0;
+            for (int b = 0; b < 9; ++b)
+                if (peek(uint16_t(BAND_SET + b)) != b)
+                {
+                    ++changed;
+                    EXPECT_NE(std::find(bands.begin(), bands.end(), b), bands.end()) << "band " << b;
+                }
+            EXPECT_EQ(changed, 4) << "BAND_SET entries switched";
+            const uint64_t close = callAtPhase(labels_.at("GUI_DLG_CLOSE"), 0, 0, phase(k));
+            ASSERT_EQ(peek(DLG_OPEN), 0);
+            EXPECT_EQ(planes(), before);
+            std::printf("[ MEASURE ] dialog, phase %d (%llu cycles into the frame): open %llu cycles "
+                        "(band switch at %llu), close %llu\n", k, static_cast<unsigned long long>(phase(k)),
+                        static_cast<unsigned long long>(open), static_cast<unsigned long long>(sw),
+                        static_cast<unsigned long long>(close));
+            openMin = std::min(openMin, open); openMax = std::max(openMax, open);
+            swMin = std::min(swMin, sw); swMax = std::max(swMax, sw);
+            closeMin = std::min(closeMin, close); closeMax = std::max(closeMax, close);
+            EXPECT_LE(open, 800'000u) << "over the 200 ms open budget";
+            EXPECT_LE(close, 400'000u) << "over the 100 ms close budget";
+        }
+        EXPECT_GE(bandIrqs_ - irqs0, 9u * 8u) << "the nine-band split was not running";
+        std::printf("[ MEASURE ] 320x160 dialog open (4 bands copied), 8 phases: %llu to %llu cycles = "
+                    "%.2f to %.2f ms (%.2f to %.2f frames); the band switch at %llu to %llu cycles = %.2f to %.2f ms\n",
+                    static_cast<unsigned long long>(openMin), static_cast<unsigned long long>(openMax),
+                    openMin / 4000.0, openMax / 4000.0, openMin / double(kCyclesPerFrame), openMax / double(kCyclesPerFrame),
+                    static_cast<unsigned long long>(swMin), static_cast<unsigned long long>(swMax),
+                    swMin / 4000.0, swMax / 4000.0);
+        std::printf("[ MEASURE ] 320x160 dialog close (4 bands), 8 phases: %llu to %llu cycles = "
+                    "%.2f to %.2f ms (%.2f to %.2f frames)\n",
+                    static_cast<unsigned long long>(closeMin), static_cast<unsigned long long>(closeMax),
+                    closeMin / 4000.0, closeMax / 4000.0, closeMin / double(kCyclesPerFrame), closeMax / double(kCyclesPerFrame));
+        RecordProperty("dialog_open_cycles_max", std::to_string(openMax));
+        RecordProperty("dialog_close_cycles_max", std::to_string(closeMax));
     }
 }

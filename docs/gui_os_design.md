@@ -743,7 +743,15 @@ cycles a byte), seek the destination, write it back (`LDA abs,Y` 4 + `STA` 4 + `
 and repeat. A band is 240 glyphs = 3,840 bytes: 3,840 x 27 = 103,680 cycles, plus 30 chunks x 2 seeks
 x 14 = 840, about 104,520 cycles = 26 ms = 1.6 frames (**estimate**). Then switch that band's set (one byte in the raster table). To close it, switch the band back. That
 costs **no user RAM** beyond the 128-byte buffer, about two frames to show and one to hide, and limits open overlays to seven bands (a menu plus
-a dialog needs two or three). Nothing tests this yet; it is what slice 3 measures. *Rewrite.*
+a dialog needs two or three). Slice 3 measures it: see "Slice 0 measurements", where the overlay rows sit
+beside the slice 0 dialog rows. *Rewrite.*
+
+**Colours under a dialog** (ruling 83). Colour is per cell and lives in the colour plane, not the font sets,
+so the copy does not carry it. Each band's covered cells' colour bytes are saved in the unused tail of that
+band's spare set: a band is `BAND_GLYPHS` = 240 glyphs, so glyphs 240-255 (16 x 16 = 256 bytes) of every set
+are free, and one band's covered cells are at most 3 rows x 80 cells = 240 bytes. Closing restores each cell's
+colour from there. This costs no user RAM (`$0800-$87FF` belongs to the application, which opens dialogs in
+Question 6's model), no state-page buffer and no extra set, and keeps the seven-band overlay capacity.
 
 ### Proportional fonts
 
@@ -1248,6 +1256,8 @@ interrupts masked: a nested `DEX`/`BNE` delay measures 5,067 cycles against 5,06
 | Drop a menu (160x112) | 7.8 ms | 100 ms (6 frames) | 100 ms | 33,694 to 33,743 cycles = 8.42 to 8.44 ms (0.51 frame) | met |
 | Open a dialog (320x160), including saving what is under it | 22 ms plus the save, about 2 frames | 200 ms | 200 ms | 193,153 to 193,382 cycles = 48.29 to 48.35 ms (2.90 frames) | met |
 | Close a dialog (restore the screen) | about 1 frame | 100 ms | 100 ms | 94,308 to 94,470 cycles = 23.58 to 23.62 ms (1.42 frames) | met |
+| Open a dialog (320x160) over the spare-font-set overlay, slice 3 (4 bands copied) | about 105 ms of copying plus the drawing (Question 3) | 200 ms | 200 ms | 691,733 to 750,065 cycles = 172.93 to 187.52 ms (10.38 to 11.25 frames); the band switch at 685,830 to 744,162 cycles | met |
+| Close a dialog (320x160) over the overlay, slice 3 (4 bands switched back) | about 1 frame | 100 ms | 100 ms | 9,974 to 68,314 cycles = 2.49 to 17.08 ms (0.15 to 1.02 frames) | met |
 | A 40-character line of proportional text | 16 ms | 50 ms | 50 ms | 104,990 to 105,267 cycles = 26.25 to 26.32 ms (1.58 frames) | met |
 | Full-screen redraw (repaint the desktop) | 112 ms | 500 ms | 1 s | 457,604 to 457,767 cycles = 114.40 to 114.44 ms (6.87 frames) | met |
 | The nine-band split, as CPU per frame | 1.4% | 5% | 10% | 1,025 to 1,027 cycles a frame = 1.54% of 66,667 | met |
@@ -1260,6 +1270,19 @@ same interrupt taken off (none had any: 0 of 43,166 coincided). That is 9 interr
 in 600 frames), each 114 to 115 cycles. The estimate of about 91 assumed a handler of about 20 cycles; this one
 is table-driven, about 49 with its `RTS`, which accounts for the difference. The jiffy IRQ alone measured 66
 cycles with no sound playing.
+
+**The slice 3 rows (the overlay).** Measured in DESK itself by `DialogTest.OpeningAndClosingTheDemoDialogFitTheirBudgets`
+(`tests/test_gui_desk.cpp`, bd_6502kern-2tl), not by the slice 0 program: `GUI_DLG_OPEN` and `GUI_DLG_CLOSE` on the
+File menu's 320x160 demo dialog (cells 20-59 by rows 7-16, so bands 2-5), with the nine-band split and the jiffy IRQ
+running, from the call to the `RTS`, 8 runs each starting a different eighth of the way into a frame. The open
+copies the 4 bands it touches (3,840 bytes each, through the 128-byte buffer), saves the covered cells' colours,
+draws the dialog (its cells cleared, the title, one line of text, the OK label), then waits for the blanking lines
+(line 400) and switches the 4 `BAND_SET` entries and writes the dialog's colours there. The close waits for the
+blanking lines, switches the bands back and restores the colours from the set tails. The wait is up to one frame,
+which is most of the spread in both rows (the close's own work is about 10,000 cycles). The open is about 3.6 times
+the slice 0 save-to-RAM figure and uses 94% of its budget. By Question 3's arithmetic the whole-band copies are about 418,000 cycles of it
+(4 x 104,520; not measured apart), so copying only the cells the dialog does not cover is the tuning left if a
+later dialog needs the room.
 
 **The late-switch rows.** Every frame, `VIC::frameBands()` gives the lines on which the eight font switches
 landed. Band k should begin on its compare line, 48 k, and a switch is late if its band begins on a later
