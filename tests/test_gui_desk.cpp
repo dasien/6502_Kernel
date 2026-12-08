@@ -2061,11 +2061,6 @@ namespace
 
     // ---- slice 3, second half: Cancel, the result, keys, refusals, the close ----------
 
-    // Everything the dialog may touch: all 16 font sets, every cell's glyph and colour,
-    // BAND_SET and the dialog's state block.
-    // (planes() reads sets 0-8 only; a refusal must leave 9-15 alone as well.)
-    // The state block is $0490-$04D6; DLG_RESULT is part of it, so it is compared too.
-
     // Criteria 2 and 3: OK returns OK, Cancel returns Cancel, and each close puts every
     // font byte and colour under the dialog back; repeated open/cancel/reopen leaves the
     // screen and BAND_SET as they were.
