@@ -2117,6 +2117,7 @@ namespace
     {
         ASSERT_NO_FATAL_FAILURE(bootDialog(false));
         ASSERT_FALSE(box_.getMouse()->captured());
+        const std::vector<uint8_t> before = planes();   // every font set and colour
         auto *pia = box_.getPia();
         auto ptrXv = [&] { return peek(0x02E9) | (peek(0x02EA) << 8); };
         auto hold = [&](uint8_t keys, int frames) { pia->setKeyState(keys); runFrames(frames); pia->setKeyState(0); runFrames(2); };
@@ -2163,9 +2164,10 @@ namespace
         EXPECT_EQ(peek(DLG_OPEN), 0) << "Fire on Cancel did not close it";
         EXPECT_EQ(peek(DLG_RESULT), kRCancel);
         for (int b = 0; b < 9; ++b) EXPECT_EQ(peek(uint16_t(BAND_SET + b)), b) << "band " << b;
-        // The pointer sprite and the File menu's repaint aside, the plane is as it was:
-        // compare the dialog's cells, which only the dialog touched.
+        // The pointer is a sprite, and the File menu repaints exactly what it covered, so
+        // every font byte and colour is as it was before the keyboard pointer moved.
         EXPECT_EQ(colours(cx_, cy_, cw_, ch_), std::vector<uint8_t>(size_t(cw_) * size_t(ch_), uint8_t(kDeskAttr)));
+        EXPECT_EQ(planes(), before) << "font bytes or colours not restored after a keyboard-pointer Cancel";
     }
 
     // Criterion 5: Return is the default button. The key is read (the buffer is empty)
