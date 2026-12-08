@@ -1836,6 +1836,105 @@ namespace
         for (int b = 0; b < 9; ++b) EXPECT_EQ(peek(uint16_t(BAND_SET + b)), b);
     }
 
+    // bd_6502kern-417, criteria 1 and 2: DLG_COPY_BAND copies into the spare set exactly the
+    // glyphs of the band that lie outside the dialog's cells -- every one of them byte for
+    // byte, none of those under the dialog, and not the tail (glyphs 240-255, the saved
+    // colours) -- for dialogs at the band edges, the screen edges, the 1-row last band and
+    // for bands the dialog does not touch. The bounce moves a whole band at under 20 cycles
+    // a byte (the indexed loops took 27), and writes no byte of the state page but its
+    // 128-byte DLG_BUF and the copy's own counters.
+    TEST_F(DialogTest, ABandCopyTakesOnlyTheGlyphsOutsideTheDialogThroughAnUnrolledBounce)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootDialog());
+        scramble();
+        const uint16_t copyBand = labels_.at("DLG_COPY_BAND");
+        constexpr uint16_t kDlgSpare = 0x04B0, kDlgBuf = 0x0600, kDlgBufSize = 128;
+        constexpr int kSpare = 9;
+        // The bytes DLG_COPY_BAND may write in $0490-$07FF: its counters and the buffer.
+        auto mayChange = [&](uint16_t a)
+        {
+            return (a >= 0x049F && a <= 0x04A1) || a == 0x04A5 || (a >= 0x04AC && a <= 0x04AF) ||
+                   (a >= kDlgBuf && a < kDlgBuf + kDlgBufSize);
+        };
+        auto writeSet = [&](int set, const std::vector<uint8_t> &bytes)
+        {
+            poke(VIC::kRegFontLo, 0);
+            poke(VIC::kRegFontHi, uint8_t(set * 16));
+            for (uint8_t b : bytes) poke(VIC::kRegFontData, b);
+        };
+        struct Geo { int cx, cy, cw, ch; };
+        const Geo geos[] = {
+            {20, 7, 40, 10},      // the demo: bands 2-5, its rows straddling band edges
+            {0, 0, 80, 1},        // a whole row at the top: an empty first run
+            {0, 2, 1, 1},         // one cell, column 0, a band's last row
+            {79, 3, 1, 3},        // column 79, a whole band's rows
+            {1, 0, 78, 3},        // a band all but its edge columns
+            {10, 4, 64, 2},       // the lower two rows of band 1
+            {33, 5, 13, 1},       // one row, mid-band
+            {0, 1, 7, 9},         // the left edge, down to band 3's top row
+            {5, 24, 10, 1},       // the 1-row last band
+            {0, 22, 80, 3},       // to the bottom right corner, full width
+            {3, 22, 77, 3},       // to the right edge, into the last band
+        };
+        long checked = 0;
+        for (const Geo &g : geos)
+            for (int band = 0; band < 9; ++band)
+            {
+                SCOPED_TRACE("dialog " + std::to_string(g.cw) + "x" + std::to_string(g.ch) + " at " +
+                             std::to_string(g.cx) + "," + std::to_string(g.cy) + ", band " + std::to_string(band));
+                runToIdle();
+                const std::vector<uint8_t> src = readSetsKeep(band, 1);
+                std::vector<uint8_t> poison(src.size());
+                for (size_t i = 0; i < src.size(); ++i) poison[i] = uint8_t(src[i] ^ 0xA5);
+                writeSet(kSpare, poison);
+                poke(0x0492, uint8_t(g.cx));
+                poke(0x0493, uint8_t(g.cy));
+                poke(0x0494, uint8_t(g.cw));
+                poke(0x0495, uint8_t(g.ch));
+                poke(uint16_t(kDlgSpare + band), kSpare);
+                std::vector<uint8_t> ram0;
+                for (uint32_t a = 0x0490; a < 0x0800; ++a) ram0.push_back(peek(uint16_t(a)));
+                const uint64_t cycles = callAX(copyBand, 0, uint8_t(band));
+
+                const std::vector<uint8_t> got = readSetsKeep(kSpare, 1);
+                EXPECT_EQ(readSetsKeep(band, 1), src) << "the source set changed";
+                EXPECT_EQ(peek(uint16_t(BAND_SET + band)), band) << "BAND_SET changed";
+                const int glyphs = band == 8 ? 80 : 240;
+                long missed = 0, overcopied = 0, copied = 0;
+                for (int gl = 0; gl < 256; ++gl)
+                {
+                    const int cy = 3 * band + gl / 80, cx = gl % 80;
+                    const bool outside = gl < glyphs &&
+                        !(cx >= g.cx && cx < g.cx + g.cw && cy >= g.cy && cy < g.cy + g.ch);
+                    copied += outside;
+                    for (int r = 0; r < 16; ++r)
+                    {
+                        const size_t i = size_t(gl) * 16 + size_t(r);
+                        if (outside) missed += got[i] != src[i];
+                        else overcopied += got[i] != poison[i];
+                    }
+                }
+                EXPECT_EQ(missed, 0) << "bytes of glyphs outside the dialog not copied";
+                EXPECT_EQ(overcopied, 0) << "bytes under the dialog, past the band or in the tail written";
+                long stray = 0;
+                for (uint32_t a = 0x0490; a < 0x0800; ++a)
+                    if (!mayChange(uint16_t(a))) stray += peek(uint16_t(a)) != ram0[a - 0x0490];
+                EXPECT_EQ(stray, 0) << "state-page bytes outside DLG_BUF and the copy's counters written";
+                ++checked;
+
+                // A band the dialog does not touch is copied whole: the bounce's rate a byte.
+                if (band == 0 && g.cy >= 3)
+                {
+                    EXPECT_EQ(copied, 240);
+                    const double perByte = double(cycles) / (240.0 * 16.0);
+                    std::printf("[ MEASURE ] whole-band copy (3,840 bytes): %llu cycles = %.2f cycles a byte\n",
+                                static_cast<unsigned long long>(cycles), perByte);
+                    EXPECT_LT(perByte, 20.0) << "the bounce is not unrolled (the indexed loops are 27 a byte)";
+                }
+            }
+        EXPECT_EQ(checked, long(std::size(geos)) * 9);
+    }
+
     // Criterion 2: a table off the 8x16 grid is drawn rounded outward to whole cells.
     TEST_F(DialogTest, ADialogTableOffTheCellGridIsRoundedOutwardToWholeCells)
     {
@@ -2488,6 +2587,10 @@ namespace
             swMin = std::min(swMin, sw); swMax = std::max(swMax, sw);
             closeMin = std::min(closeMin, close); closeMax = std::max(closeMax, close);
             EXPECT_LE(open, 800'000u) << "over the 200 ms open budget";
+            // bd_6502kern-417: copying only the glyphs outside the dialog, through the unrolled
+            // bounce, measures 442,317 to 500,650 cycles; d7c's whole-band copies were 717,308 to
+            // 775,642. 520,000 (130 ms) fails if either saving is lost.
+            EXPECT_LE(open, 520'000u) << "over the 130 ms the outside-only unrolled copy meets";
             EXPECT_LE(close, 400'000u) << "over the 100 ms close budget";
         }
         EXPECT_GE(bandIrqs_ - irqs0, 9u * 8u) << "the nine-band split was not running";
