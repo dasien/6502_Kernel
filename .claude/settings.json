@@ -1,6 +1,11 @@
 {
-  "agents_directory": ".claude/agents",
-  "enhancements_directory": "enhancements",
+  "permissions": {
+    "deny": [
+      "Edit(.claude/**)",
+      "Edit(.abacus/**)",
+      "Edit(.githooks/**)"
+    ]
+  },
   "hooks": {
     "SessionStart": [
       {
@@ -14,11 +19,9 @@
       }
     ]
   },
-  "permissions": {
-    "deny": [
-      "Edit(.claude/**)",
-      "Edit(.abacus/**)",
-      "Edit(.githooks/**)"
-    ]
+  "agents_directory": ".claude/agents",
+  "enhancements_directory": "enhancements",
+  "enabledPlugins": {
+    "evidence-review@dasien-plugins": true
   }
 }
