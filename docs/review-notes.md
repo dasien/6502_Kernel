@@ -30,6 +30,17 @@ something a past review found, or missed.
 - **Filtered test output.** When running a control, read the real `[  FAILED  ]` lines for every fixture
   (`DeskTest`, `PointerTest`, `MenuTest`, `DialogTest`...), not one fixture's.
 
+## Paths that interrupt or tear down code the change leaves running
+
+- **IRQ:** the jiffy timer every frame, and raster compares. A handler installed with `K_RASTER_IRQ` runs at
+  each compare line until it's removed.
+- **NMI from the STOP key:** `NMI_HANDLER_BREAK` resets the stack and maps the monitor (bank 4) over the
+  `$B000-$EFFF` window. It clears the screen and removes the raster handler only while `PTR_SHOWN` is set.
+- **Leaving a module:** `K_RETURN_MODULE` (clears the screen, unmaps the bank, `DOS_WARM`), and `DOS_WARM` itself
+  (which zeroes `MODULE_BANK`).
+- **RESET:** clears zero page and page 2 up to `$02F4`.
+- **A `.PRG` launched from DESK** may overwrite user RAM and the `$0400-$07FF` state page.
+
 ## Bug patterns in this codebase
 
 - **The VIC font port auto-increments** (`VREG_FONT_DATA`, `$FE64`). A read-modify-write must seek again
