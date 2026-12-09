@@ -33,6 +33,12 @@
 #include "computer/VIC.h"
 #include "support/fat16_image.h"
 
+#ifdef MFC_QT_PAINT
+#include <QApplication>
+#include <QImage>
+#include "ui/DisplayWidget.h"
+#endif
+
 namespace
 {
     using Computer::Mouse;
@@ -278,6 +284,7 @@ namespace
                 ++frames_;
                 if (onFrame_) onFrame_();
             }
+            if (onTick_) onTick_();
         }
 
         // Step until the module is back at its idle poll (a clean main-line point).
@@ -428,6 +435,7 @@ namespace
         uint64_t nextJiffy_ = 0;
         long frames_ = 0;
         std::function<void()> onFrame_;
+        std::function<void()> onTick_;       // after every instruction
         bool inIrq_ = false, episodeIsBand_ = false;
         uint64_t episode_ = 0, bandCycles_ = 0, bandIrqs_ = 0;
 
@@ -2426,6 +2434,179 @@ namespace
         EXPECT_EQ(planes(), before) << "closing the first dialog did not restore every pixel and colour";
         for (int b = 0; b < 9; ++b) EXPECT_EQ(peek(uint16_t(BAND_SET + b)), b) << "band " << b;
     }
+
+#ifdef MFC_QT_PAINT
+    // Bead wfc criterion 3: the Qt renderer paints a banded frame's pixels (frameBands)
+    // with that frame's colours (the endFrame snapshot), so opening and closing the
+    // dialog never paints one state's pixels in the other's colours. The host paints at
+    // arbitrary moments, so this paints the widget many times through every frame of an
+    // open and of a close and requires each painted dialog rectangle to be exactly the
+    // whole closed screen or exactly the whole open one.
+    TEST_F(DialogTest, NoPaintedFramePairsPixelsFromOneStateWithColoursFromTheOther)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootDialog());
+        static int argc = 1;
+        static char name[] = "gui_desk_tests";
+        static char *argv[] = {name, nullptr};
+        qputenv("QT_QPA_PLATFORM", "offscreen");
+        static QApplication qapp(argc, argv);
+        DisplayWidget widget(box_.getVideoChip(), box_.getMemory());
+
+        auto shot = [&]
+        {
+            return widget.grab().toImage().copy(cx_ * 8, cy_ * 16, cw_ * 8, ch_ * 16);
+        };
+        ASSERT_NO_FATAL_FAILURE(runToIdle());
+        runFrames(3);
+        ASSERT_TRUE(box_.getVideoChip()->drawInBands());
+        const QImage closed = shot();
+        const int closedCol = colour(cx_ + 1, cy_ + 1);
+        callAtPhase(labels_.at("GUI_DLG_OPEN"), demo() & 0xFF, demo() >> 8, phase(0));
+        runFrames(3);
+        const QImage open = shot();
+        ASSERT_NE(closed, open) << "the dialog changed nothing in its rectangle";
+        callAtPhase(labels_.at("GUI_DLG_CLOSE"), 0, 0, phase(0));
+        runFrames(3);
+        ASSERT_EQ(shot(), closed) << "closing did not restore the closed picture";
+
+        // Paint the widget from each frame's boundary every 3000 cycles across the frame
+        // while `drive` runs, and require each painted rectangle to be exactly `before`
+        // or exactly `after`.
+        struct Tally { int paints = 0, before = 0, after = 0, mixed = 0; };
+        auto paintThrough = [&](const std::string &what, const QImage &before, const QImage &after,
+                                Tally &t, const std::function<void()> &drive)
+        {
+            uint64_t boundary = 0;
+            int step = 0, mixed = 0;
+            std::string firstMixed;
+            onTick_ = [&]
+            {
+                const uint64_t b = nextJiffy_ - kCyclesPerFrame;
+                if (b != boundary) { boundary = b; step = 0; }
+                if (step > 22 || box_.getCpu()->getCycles() < boundary + uint64_t(step) * 3000) return;
+                ++step;
+                const QImage img = shot();
+                ++t.paints;
+                if (img == before) ++t.before;
+                else if (img == after) ++t.after;
+                else
+                {
+                    ++t.mixed;
+                    ++mixed;
+                    if (firstMixed.empty())
+                    {
+                        auto diff = [&](const QImage &o)
+                        {
+                            int n = 0;
+                            for (int y = 0; y < img.height(); ++y)
+                                for (int x = 0; x < img.width(); ++x) n += img.pixel(x, y) != o.pixel(x, y);
+                            return n;
+                        };
+                        auto *vic = box_.getVideoChip();
+                        firstMixed = "frame " + std::to_string(frames_) + " step " + std::to_string(step)
+                                   + ", differs from before in " + std::to_string(diff(before))
+                                   + " px, from after in " + std::to_string(diff(after)) + " px"
+                                   + "; band 2 set " + std::to_string(vic->frameBands()[2].state.font_set)
+                                   + ", snapshot colour " + std::to_string(vic->getFrameColorAt(cx_ + 1, cy_ + 1))
+                                   + ", live colour " + std::to_string(vic->getColorAt(cx_ + 1, cy_ + 1))
+                                   + ", closed colour " + std::to_string(closedCol);
+                    }
+                }
+            };
+            drive();
+            onTick_ = nullptr;
+            EXPECT_EQ(mixed, 0) << what << ": a painted frame mixed the two states (" << firstMixed << ")";
+        };
+
+        // File > Dialog, then OK, with the host mouse. A first pass finds the pictures:
+        // the pointer is on the Dialog item (outside the rectangle) while the dialog
+        // opens, and on OK (inside it) while it closes.
+        int item = -1;
+        for (int k = 0; k < file_.count; ++k)
+            if (file_.items[size_t(k)].text == "Dialog") item = k;
+        ASSERT_GE(item, 0);
+        const int itemX = file_.left + 16, itemY = file_.top + 16 * item + 8;
+        auto dropFile = [&]
+        {
+            click(titleX(0), 8);
+            ASSERT_NE(peek(MENU_OPEN), 0) << "File did not drop";
+            moveTo(itemX, itemY);
+        };
+        auto chooseDialog = [&]
+        {
+            box_.getMouse()->setButtons(Mouse::kButtonLeft);
+            runFrames(3);
+            box_.getMouse()->setButtons(0);
+            ASSERT_NO_FATAL_FAILURE(runTo(dlgIdle_));
+            runFrames(3);
+            ASSERT_NE(peek(DLG_OPEN), 0);
+        };
+        auto pressOk = [&]
+        {
+            box_.getMouse()->setButtons(Mouse::kButtonLeft);
+            runFrames(3);
+            box_.getMouse()->setButtons(0);
+            ASSERT_NO_FATAL_FAILURE(runToIdle());
+            runFrames(3);
+            ASSERT_EQ(peek(DLG_OPEN), 0);
+        };
+        ASSERT_NO_FATAL_FAILURE(dropFile());
+        const QImage menuClosed = shot();
+        ASSERT_NO_FATAL_FAILURE(chooseDialog());
+        const QImage menuOpen = shot();
+        moveTo(okX(), okY());
+        const QImage okOpen = shot();
+        ASSERT_NO_FATAL_FAILURE(pressOk());
+        const QImage okClosed = shot();
+        ASSERT_NE(menuClosed, menuOpen);
+        ASSERT_NE(okOpen, okClosed);
+
+        Tally menuOpens, okCloses;
+        ASSERT_NO_FATAL_FAILURE(dropFile());
+        paintThrough("File > Dialog", menuClosed, menuOpen, menuOpens, [&] { chooseDialog(); });
+        moveTo(okX(), okY());
+        paintThrough("OK", okOpen, okClosed, okCloses, [&] { pressOk(); });
+        EXPECT_GT(menuOpens.before, 0);
+        EXPECT_GT(menuOpens.after, 0);
+        EXPECT_GT(okCloses.before, 0);
+        EXPECT_GT(okCloses.after, 0);
+        std::printf("[ MEASURE ] File > Dialog then OK: %d paints, %d whole before, %d whole after, %d mixed\n",
+                    menuOpens.paints + okCloses.paints, menuOpens.before + okCloses.before,
+                    menuOpens.after + okCloses.after, menuOpens.mixed + okCloses.mixed);
+
+        // The same open and close injected from 8 starting points in the frame, with the
+        // pointer left on OK: the pictures again, taken where it now is.
+        const QImage closedHere = shot();
+        callAtPhase(labels_.at("GUI_DLG_OPEN"), demo() & 0xFF, demo() >> 8, phase(0));
+        runFrames(3);
+        const QImage openHere = shot();
+        callAtPhase(labels_.at("GUI_DLG_CLOSE"), 0, 0, phase(0));
+        runFrames(3);
+        ASSERT_EQ(shot(), closedHere);
+        Tally opens, closes;
+        for (int k = 0; k < 8; ++k)
+        {
+            paintThrough("open, phase " + std::to_string(k), closedHere, openHere, opens, [&]
+            {
+                callAtPhase(labels_.at("GUI_DLG_OPEN"), demo() & 0xFF, demo() >> 8, phase(k));
+                runFrames(3);
+            });
+            paintThrough("close, phase " + std::to_string(k), openHere, closedHere, closes, [&]
+            {
+                callAtPhase(labels_.at("GUI_DLG_CLOSE"), 0, 0, phase(k));
+                runFrames(3);
+            });
+        }
+        EXPECT_GT(opens.before, 0);
+        EXPECT_GT(opens.after, 0);
+        EXPECT_GT(closes.before, 0);
+        EXPECT_GT(closes.after, 0);
+        std::printf("[ MEASURE ] painted frames over 8 open and 8 close phases: %d paints, "
+                    "%d whole before, %d whole after, %d mixed\n",
+                    opens.paints + closes.paints, opens.before + closes.before,
+                    opens.after + closes.after, opens.mixed + closes.mixed);
+    }
+#endif
 
     // Criterion 10: the partial-frame check covers closing. From the dialog open, every
     // frame across a close shows the copies and the dialog's colours, or the restored

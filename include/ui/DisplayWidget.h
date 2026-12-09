@@ -145,11 +145,13 @@ private:
     void drawSprites(QPainter& painter);
     // One band of a frame, widget rows top..bot: background, cells, sprites and cursor,
     // drawn with whatever settings the VIC is currently answering for (selectBand).
-    void paintBand(QPainter& painter, int top, int bot);
+    // use_snapshot: take colours from the endFrame snapshot (a frame drawn in bands)
+    // rather than the live plane.
+    void paintBand(QPainter& painter, int top, int bot, bool use_snapshot);
     // A bitmap sprite's picture comes from the VIC's pattern RAM, not the font:
     // 4 bits a pixel through the palette, index 0 transparent.
     void drawBitmapSprite(QPainter& painter, const Computer::VIC::Sprite& sp);
-    void drawCursor(QPainter& painter);
+    void drawCursor(QPainter& painter, bool use_snapshot);
     uint8_t qtKeyToAscii(QKeyEvent* event) const;
     // Selection helpers.
     int  cellIndexAt(const QPoint& pos) const;   // pixel -> clamped cell index

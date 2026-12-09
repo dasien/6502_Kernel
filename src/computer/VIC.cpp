@@ -201,6 +201,8 @@ namespace Computer
         // Hand the finished frame's bands to the renderer and start the next frame
         // from the settings as they stand -- which is what line 0 will show.
         completed_.swap(bands_);
+        color_snapshot_ = snapshot_taken_ ? color_pending_ : color_buffer_;
+        snapshot_taken_ = false;
         bands_.assign(1, Band{0, splitState()});
         frame_start_ = at;
 
@@ -339,6 +341,11 @@ namespace Computer
 
     void VIC::write(const uint16_t address, const uint8_t value)
     {
+        if (!snapshot_taken_ && clock_ && rasterLine() >= kVisibleLines)
+        {
+            color_pending_ = color_buffer_;
+            snapshot_taken_ = true;
+        }
         switch (address)
         {
         case kRegAddrLo:
@@ -674,6 +681,15 @@ namespace Computer
             return kDefaultAttr;
         }
         return color_buffer_[coordinatesToOffset(x, y)];
+    }
+
+    uint8_t VIC::getFrameColorAt(const uint16_t x, const uint16_t y) const
+    {
+        if (x >= kScreenWidth || y >= kScreenHeight)
+        {
+            return kDefaultAttr;
+        }
+        return color_snapshot_[coordinatesToOffset(x, y)];
     }
 
     void VIC::setCharacterAt(const uint16_t x, const uint16_t y, const uint8_t character)

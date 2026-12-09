@@ -1088,6 +1088,20 @@ add_executable(gui_desk_tests
 
 target_link_libraries(gui_desk_tests gtest_main gtest)
 
+# The paint check of the dialog's open and close drives the real Qt renderer, offscreen.
+if(QT_FOUND)
+    target_sources(gui_desk_tests PRIVATE
+        ${CMAKE_SOURCE_DIR}/src/ui/DisplayWidget.cpp
+        ${CMAKE_SOURCE_DIR}/include/ui/DisplayWidget.h)
+    if(QT_VERSION EQUAL 6)
+        target_link_libraries(gui_desk_tests Qt6::Core Qt6::Widgets)
+    else()
+        target_link_libraries(gui_desk_tests Qt5::Core Qt5::Widgets)
+    endif()
+    target_include_directories(gui_desk_tests PRIVATE ${CMAKE_SOURCE_DIR}/include/ui)
+    target_compile_definitions(gui_desk_tests PRIVATE MFC_QT_PAINT=1)
+endif()
+
 target_include_directories(gui_desk_tests PRIVATE
     ${CMAKE_SOURCE_DIR}/src
     ${CMAKE_SOURCE_DIR}/include
@@ -1111,6 +1125,46 @@ endforeach()
 
 add_test(NAME gui_desk
     COMMAND gui_desk_tests)
+
+# The Qt renderer paints a banded frame's colours from the endFrame snapshot. Needs Qt
+# (offscreen platform); skipped when the build is console-only.
+set(DISPLAY_QT_SOURCES
+    ${CMAKE_SOURCE_DIR}/src/ui/DisplayWidget.cpp
+    ${CMAKE_SOURCE_DIR}/include/ui/DisplayWidget.h
+    ${CMAKE_SOURCE_DIR}/src/computer/Computer6502.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/PIA.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/CPU6502.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/Memory.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/VIC.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/SID.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/RTC.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/PowerSwitch.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/BlockDevice.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/ACIA.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/ResetCircuit.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/TimingCircuit.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/Mouse.cpp
+    ${CMAKE_SOURCE_DIR}/src/computer/MapFileParser.cpp
+)
+if(QT_FOUND)
+    add_executable(display_band_colour_tests
+        test_display_band_colour.cpp
+        ${DISPLAY_QT_SOURCES}
+    )
+    if(QT_VERSION EQUAL 6)
+        target_link_libraries(display_band_colour_tests gtest_main gtest Qt6::Core Qt6::Widgets)
+    else()
+        target_link_libraries(display_band_colour_tests gtest_main gtest Qt5::Core Qt5::Widgets)
+    endif()
+    target_include_directories(display_band_colour_tests PRIVATE
+        ${CMAKE_SOURCE_DIR}/src
+        ${CMAKE_SOURCE_DIR}/include
+        ${CMAKE_SOURCE_DIR}/include/computer
+        ${CMAKE_SOURCE_DIR}/include/ui
+    )
+    target_compile_features(display_band_colour_tests PRIVATE cxx_std_20)
+    add_test(NAME display_band_colour COMMAND display_band_colour_tests)
+endif()
 
 # Add custom test for ROM validation
 add_test(NAME validate_kernel_rom
