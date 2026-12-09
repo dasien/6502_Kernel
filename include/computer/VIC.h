@@ -527,6 +527,10 @@ namespace Computer
         [[nodiscard]] const std::array<uint8_t, kScreenSize> &getColorBuffer() const;
         [[nodiscard]] uint8_t getCharacterAt(uint16_t x, uint16_t y) const;
         [[nodiscard]] uint8_t getColorAt(uint16_t x, uint16_t y) const;
+        /// The colour plane as it stood when the last frame ended (endFrame). A frame
+        /// drawn in bands paints its colours from this, so the pixels of frameBands()
+        /// and the colours belong to the same frame.
+        [[nodiscard]] uint8_t getFrameColorAt(uint16_t x, uint16_t y) const;
         void setCharacterAt(uint16_t x, uint16_t y, uint8_t character);
         // Hardware cursor cell index (0..kScreenSize-1) and whether it is hidden.
         void getCursorCell(uint16_t &index, bool &hidden) const;
@@ -544,6 +548,9 @@ namespace Computer
     private:
         std::array<uint8_t, kScreenSize> screen_buffer_{};
         std::array<uint8_t, kScreenSize> color_buffer_{};
+        bool snapshot_taken_ = false;
+        std::array<uint8_t, kScreenSize> color_pending_{};
+        std::array<uint8_t, kScreenSize> color_snapshot_{};   // color_buffer_ at endFrame
 
         // Register-port state.
         mutable uint16_t cell_index_ = 0; ///< shared char/color data-port index

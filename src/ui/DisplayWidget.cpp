@@ -143,7 +143,8 @@ void DisplayWidget::stopRefresh() const
  * fall wholly outside the band are skipped; the clip would discard them anyway, but a
  * split screen draws the plane once per band and this keeps that near one frame's work.
  */
-void DisplayWidget::paintBand(QPainter& painter, const int top, const int bot)
+void DisplayWidget::paintBand(QPainter& painter, const int top, const int bot,
+                              const bool use_snapshot)
 {
     // The letterbox around the grid follows slot 0, so it matches whatever
     // the machine currently calls background.
@@ -196,7 +197,8 @@ void DisplayWidget::paintBand(QPainter& painter, const int top, const int bot)
         for (int x = 0; x < cols; ++x)
         {
             const uint8_t character = video_chip_->getCharacterAt(x, y);
-            const uint8_t attr = video_chip_->getColorAt(x, y);
+            const uint8_t attr = use_snapshot ? video_chip_->getFrameColorAt(x, y)
+                                              : video_chip_->getColorAt(x, y);
             drawCharacterAt(painter, x, y, character, attr, dbl ? 2 : 1,
                             shifted ? fine_y : 0);
         }
@@ -209,7 +211,7 @@ void DisplayWidget::paintBand(QPainter& painter, const int top, const int bot)
     // Draw cursor if widget has focus
     if (has_focus_ && show_cursor_)
     {
-        drawCursor(painter);
+        drawCursor(painter, use_snapshot);
     }
 }
 
@@ -241,7 +243,7 @@ void DisplayWidget::paintEvent(QPaintEvent* event)
     const auto &bands = video_chip_->frameBands();
     if (!video_chip_->drawInBands())
     {
-        paintBand(painter, 0, height());
+        paintBand(painter, 0, height(), false);
     }
     else
     {
@@ -254,7 +256,7 @@ void DisplayWidget::paintEvent(QPaintEvent* event)
             video_chip_->selectBand(static_cast<int>(i));
             painter.save();
             painter.setClipRect(0, top, width(), bot - top);
-            paintBand(painter, top, bot);
+            paintBand(painter, top, bot, true);
             painter.restore();
         }
         video_chip_->selectBand(-1);
@@ -519,7 +521,7 @@ void DisplayWidget::drawSprites(QPainter& painter)
     }
 }
 
-void DisplayWidget::drawCursor(QPainter& painter)
+void DisplayWidget::drawCursor(QPainter& painter, const bool use_snapshot)
 {
     // The VIC owns the hardware cursor: the kernel pushes its cell to VREG_CURSOR
     // on every PRINT_CHAR, and full-screen programs (the editor) can hide it. The
@@ -539,7 +541,8 @@ void DisplayWidget::drawCursor(QPainter& painter)
     // (inverse video). Blink toggles it, so the character under it stays
     // readable. Colors come from the cell's own attribute.
     const uint8_t glyph = video_chip_->getCharacterAt(cursor_x, cursor_y);
-    const uint8_t attr = video_chip_->getColorAt(cursor_x, cursor_y);
+    const uint8_t attr = use_snapshot ? video_chip_->getFrameColorAt(cursor_x, cursor_y)
+                                      : video_chip_->getColorAt(cursor_x, cursor_y);
     QColor fg, bg;
     resolveCellColors(glyph, attr, fg, bg);
     blitGlyph(painter, cursor_x, cursor_y, glyph, bg, fg); // swapped = inverse
