@@ -744,7 +744,8 @@ and repeat. A band is 240 glyphs = 3,840 bytes: 3,840 x 27 = 103,680 cycles, plu
 x 14 = 840, about 104,520 cycles = 26 ms = 1.6 frames (**estimate**). Then switch that band's set (one byte in the raster table). To close it, switch the band back. That
 costs **no user RAM** beyond the 128-byte buffer, about two frames to show and one to hide, and limits open overlays to seven bands (a menu plus
 a dialog needs two or three). Slice 3 measures it: see "Slice 0 measurements", where the overlay rows sit
-beside the slice 0 dialog rows. *Rewrite.*
+beside the slice 0 dialog rows. bd_6502kern-417 then copies only the glyphs outside the dialog (those under
+it are drawn over) and unrolls the bounce to 8 cycles a byte each way, the buffer still 128 bytes. *Rewrite.*
 
 **Colours under a dialog** (ruling 83). Colour is per cell and lives in the colour plane, not the font sets,
 so the copy does not carry it. Each band's covered cells' colour bytes are saved in the unused tail of that
@@ -1258,6 +1259,8 @@ interrupts masked: a nested `DEX`/`BNE` delay measures 5,067 cycles against 5,06
 | Close a dialog (restore the screen) | about 1 frame | 100 ms | 100 ms | 94,308 to 94,470 cycles = 23.58 to 23.62 ms (1.42 frames) | met |
 | Open a dialog (320x160) over the spare-font-set overlay, slice 3 (4 bands copied) | about 105 ms of copying plus the drawing (Question 3) | 200 ms | 200 ms | 691,733 to 750,065 cycles = 172.93 to 187.52 ms (10.38 to 11.25 frames); the band switch at 685,830 to 744,162 cycles | met |
 | Close a dialog (320x160) over the overlay, slice 3 (4 bands switched back) | about 1 frame | 100 ms | 100 ms | 9,974 to 68,314 cycles = 2.49 to 17.08 ms (0.15 to 1.02 frames) | met |
+| Open a dialog (320x160) over the overlay, after bd_6502kern-417 (only the 560 glyphs outside the dialog copied, through an unrolled bounce) | slice 3's figure less about 43 ms (the uncovered glyphs only) and 25-42 ms (the unrolled bounce), the PR #25 review's estimate | 200 ms | 200 ms | 442,317 to 500,650 cycles = 110.58 to 125.16 ms (6.63 to 7.51 frames); the band switch at 435,829 to 494,162 cycles | met |
+| Close a dialog (320x160) over the overlay, after bd_6502kern-417 (unchanged code) | about 1 frame | 100 ms | 100 ms | 9,981 to 68,315 cycles = 2.50 to 17.08 ms (0.15 to 1.02 frames) | met |
 | A 40-character line of proportional text | 16 ms | 50 ms | 50 ms | 104,990 to 105,267 cycles = 26.25 to 26.32 ms (1.58 frames) | met |
 | Full-screen redraw (repaint the desktop) | 112 ms | 500 ms | 1 s | 457,604 to 457,767 cycles = 114.40 to 114.44 ms (6.87 frames) | met |
 | The nine-band split, as CPU per frame | 1.4% | 5% | 10% | 1,025 to 1,027 cycles a frame = 1.54% of 66,667 | met |
@@ -1283,6 +1286,26 @@ which is most of the spread in both rows (the close's own work is about 10,000 c
 the slice 0 save-to-RAM figure and uses 94% of its budget. By Question 3's arithmetic the whole-band copies are about 418,000 cycles of it
 (4 x 104,520; not measured apart), so copying only the cells the dialog does not cover is the tuning left if a
 later dialog needs the room.
+
+**After bd_6502kern-417.** That tuning is done, before slice 4 adds windows under menus and dialogs. The open now
+copies only the glyphs of each touched band that lie outside the dialog's cells: the cells under it are cleared and
+drawn over before the bands switch, so copying them was wasted. For the demo that is 560 of the 4 bands' 960 glyphs
+(8,960 bytes, not 15,360). The bounce through the state-page buffer is unrolled: byte k of a chunk is `LDA port /
+STA DLG_BUF+k`, then `LDA DLG_BUF+k / STA port`, 8 cycles a byte each way against 14 and 13 for the indexed loops,
+entered part-way in for a run that is not a whole 128-byte chunk; the buffer is still 128 bytes. The 2tl tests of the
+restore on close pass unchanged. On d7c's head the open measured 717,308 to 775,642 cycles = 179.33 to 193.91 ms (97%
+of the budget); now 442,317 to 500,650 cycles = 110.58 to 125.16 ms (63%), by the same test. The close is unchanged.
+
+**The largest dialog whose colour writes fit the blanking lines.** The open writes the dialog's colours just after
+it switches the bands, and the close restores them just after it switches back; both start at line 400 and must end
+before line 500, or the next frame shows the new glyphs in part of the old colours. That is 13,333 cycles (100 of 500
+lines in 66,666), less 300 for band 0's interrupt, the wait's poll and the switch itself: 13,033. A cycle model of
+each, fitted to the emulator on 17 shapes from 16x1 to 80x10 at the top and the bottom of the screen and at or above
+every measured figure, is in `src/kernel/gui/gui.asm` ("The colour writes in the blanking lines"); the close is the
+larger from two rows up, and both grow toward the bottom of the screen. **The largest is 80 columns by 9 rows** (full
+width), anywhere on the screen; a narrower dialog may be taller, at most 12 rows at 60 columns and 17 at 40. 80 by 10
+does not fit at the bottom (its close measured 13,119 cycles, ending on line 499). The demo is 40 by 10. Assembly
+fails if the model stops agreeing with those figures, or if the demo grows past them.
 
 **The late-switch rows.** Every frame, `VIC::frameBands()` gives the lines on which the eight font switches
 landed. Band k should begin on its compare line, 48 k, and a switch is late if its band begins on a later

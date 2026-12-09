@@ -233,17 +233,19 @@ DLG_OPEN         = $0498        ; non-zero: a dialog is showing
 DLG_DRAW         = $0499        ; bit 7: GUI_MAP maps through DLG_SPARE (drawing into the copies)
 DLG_DONE         = $049A        ; non-zero: a button was chosen (its DLG_R_*), the modal loop ends
 DLG_VEC          = $049B        ; 4  VEC_MOUSE and VEC_MAIN as they were before the dialog
-                                ; $049F-$04A1: free
+DLG_BAND         = $049F        ; DLG_COPY_BAND: the band being copied
+DLG_SPAN         = $04A0        ;   the glyph its next run outside the dialog starts at
+DLG_LEFT         = $04A1        ;   DLG_COPY_TO: glyphs of the run still to copy
 DLG_HASTTL       = $04A2        ; non-zero: the table had a title
 DLG_CMD          = $04A3        ; offset of the next command byte in the table
 DLG_MODE         = $04A4        ; DLG_COLOURS: 0 save, bit 7 restore
-DLG_ROW          = $04A5        ; loop counters
+DLG_ROW          = $04A5        ; loop counters (DLG_COPY_BAND: the row in the band)
 DLG_N            = $04A6
 DLG_LASTB        = $04A7        ; DLG_COLOURS: the band of the previous row
 DLG_TAIL         = $04A8        ;   and the next byte's offset in that band's set tail
 DLG_ATTRV        = $04A9        ; DLG_FILL_COLOURS: the attribute
 DLG_CELL         = $04AA        ; 2  a cell index, row * 80 + column, for VREG_ADDR
-DLG_SRC          = $04AC        ; 2  DLG_COPY_BAND: font byte index of the source
+DLG_SRC          = $04AC        ; 2  DLG_COPY_TO: font byte index of the source
 DLG_DST          = $04AE        ; 2    and of the destination
 DLG_SPARE        = $04B0        ; 16 B: the set GUI_MAP gives each band while DLG_DRAW is set
 DLG_PREV         = $04C0        ; 16 B: BAND_SET as it was before the open
@@ -1544,7 +1546,8 @@ GUI_QUIT:
 ; follows _DoDlgBox (dlgbox1a.s) as a convention, the code is new.
 ;
 ; Opening: each band the dialog's cells touch is copied into a spare font set (the k-th
-; touched band into set 9 + k) through DLG_BUF; the colours of the cells it covers are
+; touched band into set 9 + k) through DLG_BUF, all but the glyphs under the dialog,
+; which its drawing writes anyway (DLG_COPY_BAND); the colours of the cells it covers are
 ; saved in those sets' tails (glyphs 240-255, ruling 83); the dialog is drawn into the
 ; copies (GUI_MAP gives them while DLG_DRAW is set); then, in the blanking lines, the
 ; touched bands' BAND_SET entries switch to the copies and the dialog's colours are
@@ -1722,7 +1725,8 @@ GUI_DLG_OPEN:
         INX
         DEY
         BNE @spare
-        LDX DLG_B0              ; copy each touched band into its spare set
+        LDX DLG_B0              ; copy each touched band into its spare set (but the
+                                ;   glyphs under the dialog: they are drawn below)
         LDA DLG_NB
         STA DLG_N
 @copy:  PHX
@@ -1890,61 +1894,166 @@ DLG_SEEK_CELL:
         RTS
 
 ; ----------------------------------------------------------------
-; DLG_COPY_BAND - copy band X's glyphs from the set it shows (BAND_SET) into its spare
-; (DLG_SPARE): 240 glyphs = 3,840 bytes, or 80 = 1,280 for the last band, through the
-; 128-byte DLG_BUF, as the font port has one auto-incrementing index for reads and
-; writes: seek the source, read a chunk, seek the destination, write it. The tail
-; (glyphs 240-255) is not copied: it holds the saved colours.
+; DLG_COPY_BAND - copy band X's glyphs that lie OUTSIDE the dialog from the set it shows
+; (BAND_SET) into its spare (DLG_SPARE). The glyphs under the dialog are not copied: the
+; open clears those cells (GUI_RECT_PIXELS) and draws over them, so every byte of them
+; is written before the band is shown. A band's glyphs are contiguous in its set, row
+; by row ((cell row mod 3) * 80 + column), so what is left is a few runs: from the
+; start of the band, or the end of the dialog's cells in one row, to the dialog's first
+; cell in the next row it covers, or the band's end (240 glyphs; 80 for the last band).
+; The tail (glyphs 240-255) is not copied either: it holds the saved colours.
+; The demo dialog's 4 bands are 960 glyphs, of which it covers 400: 560 are copied.
 ; ----------------------------------------------------------------
 DLG_COPY_BAND:
-        LDA BAND_SET,X
+        STX DLG_BAND
+        STZ DLG_SPAN            ; the first run starts at glyph 0
+        STZ DLG_ROW             ; the band's rows, 0-2 (only 0 in the last band)
+@row:   LDA DLG_BAND
+        ASL
+        ADC DLG_BAND            ; band * 3 (carry clear: band < 9)
+        ADC DLG_ROW             ; the cell row
+        SEC
+        SBC DLG_CY
+        CMP DLG_CH              ; a row of the dialog? (one above it wraps to >= 232)
+        BCS @next
+        LDX DLG_ROW
+        LDA ROW_OFFSET,X
+        CLC
+        ADC DLG_CX              ; the dialog's first glyph in this row: the run ends there
+        PHA
+        JSR DLG_COPY_TO
+        PLA
+        CLC
+        ADC DLG_CW              ; the next run starts after its last
+        STA DLG_SPAN
+@next:  INC DLG_ROW
+        LDA DLG_ROW
+        CMP #3
+        BEQ @tail
+        LDA DLG_BAND
+        CMP #LAST_BAND
+        BCC @row                ; (the last band has one row)
+@tail:  LDA #BAND_GLYPHS
+        LDX DLG_BAND
+        CPX #LAST_BAND
+        BCC DLG_COPY_TO         ; the last run, to the band's end
+        LDA #80
+        ; falls through
+
+; DLG_COPY_TO - copy glyphs DLG_SPAN to A - 1 of band DLG_BAND from its shown set into
+; its spare, through the 128-byte DLG_BUF, as the font port has one auto-incrementing
+; index for reads and writes: seek the source, read a chunk of up to 8 glyphs, seek the
+; destination, write it. A = DLG_SPAN: nothing. Each chunk's bytes go through the
+; unrolled DLG_RD_ALL / DLG_WR_ALL, entered so that they move exactly that chunk.
+DLG_COPY_TO:
+        SEC
+        SBC DLG_SPAN
+        BNE @run
+        RTS                     ; an empty run (the dialog at a band's edge)
+@run:   STA DLG_LEFT
+        LDA DLG_SPAN            ; glyph g of a set: font byte index set * 4096 + g * 16
         ASL
         ASL
         ASL
         ASL
-        STA DLG_SRC+1           ; set * 4096: the set in the index's high nibble
-        STZ DLG_SRC
+        STA DLG_SRC             ; g * 16, low byte: the same in both sets
+        STA DLG_DST
+        LDA DLG_SPAN
+        LSR
+        LSR
+        LSR
+        LSR
+        STA DLG_SRC+1           ; g / 16, the high byte's low nibble
+        LDX DLG_BAND
         LDA DLG_SPARE,X
         ASL
         ASL
         ASL
         ASL
+        ORA DLG_SRC+1
         STA DLG_DST+1
-        STZ DLG_DST
-        LDY #BAND_GLYPHS * 16 / DLG_BUF_SIZE        ; 30 chunks
-        CPX #LAST_BAND
+        LDA BAND_SET,X
+        ASL
+        ASL
+        ASL
+        ASL
+        ORA DLG_SRC+1
+        STA DLG_SRC+1
+@chunk: LDY DLG_LEFT            ; Y = this chunk's glyphs: all that are left, at most 8
+        CPY #DLG_BUF_GLYPHS + 1
         BCC @n
-        LDY #80 * 16 / DLG_BUF_SIZE                 ; 10
-@n:     STY DLG_ROW
-@chunk: LDA DLG_SRC
+        LDY #DLG_BUF_GLYPHS
+@n:     TYA                     ; X = 2 * (8 - Y): the unrolled copies' entry for Y glyphs
+        EOR #$FF
+        SEC
+        ADC #DLG_BUF_GLYPHS
+        ASL
+        TAX
+        LDA DLG_SRC
         STA VREG_FONT_LO
         LDA DLG_SRC+1
         STA VREG_FONT_HI
-        LDY #0
-@rd:    LDA VREG_FONT_DATA      ; 14 cycles a byte
-        STA DLG_BUF,Y
-        INY
-        BPL @rd                 ; 128 bytes
+        JSR DLG_RD              ; 8 cycles a byte (keeps X and Y)
         LDA DLG_DST
         STA VREG_FONT_LO
         LDA DLG_DST+1
         STA VREG_FONT_HI
-        LDY #0
-@wr:    LDA DLG_BUF,Y           ; 13 cycles a byte
-        STA VREG_FONT_DATA
-        INY
-        BPL @wr
-        LDA DLG_SRC             ; both on by 128
-        EOR #$80
+        JSR DLG_WR              ; 8 cycles a byte
+        TYA                     ; both on by Y * 16 bytes (at most 128)
+        ASL
+        ASL
+        ASL
+        ASL
+        CLC
+        ADC DLG_SRC
         STA DLG_SRC
         STA DLG_DST
-        BNE @same
+        BCC @same
         INC DLG_SRC+1
         INC DLG_DST+1
-@same:  DEC DLG_ROW
+@same:  TYA                     ; DLG_LEFT - Y
+        EOR #$FF
+        SEC
+        ADC DLG_LEFT
+        STA DLG_LEFT
         BNE @chunk
         RTS
-.assert BAND_GLYPHS * 16 .mod DLG_BUF_SIZE = 0 && 80 * 16 .mod DLG_BUF_SIZE = 0, error, "a band is not whole chunks"
+
+DLG_RD: JMP (DLG_RD_TAB,X)
+DLG_WR: JMP (DLG_WR_TAB,X)
+
+; The bounce, unrolled: byte k of a chunk is `LDA port / STA DLG_BUF + k` (4 + 4 cycles,
+; 6 bytes of code), then `LDA DLG_BUF + k / STA port`, against 14 and 13 cycles a byte
+; for the indexed loops they replace. A chunk of n glyphs (16 n bytes) enters both at
+; byte 128 - 16 n, so it uses the top of the buffer; entry k of a table is for 8 - k
+; glyphs. The buffer stays DLG_BUF_SIZE (128) bytes.
+DLG_BUF_GLYPHS   = DLG_BUF_SIZE / 16
+DLG_UNROLL_STEP  = 6            ; bytes of code per byte copied
+DLG_RD_TAB:
+.repeat DLG_BUF_GLYPHS, i
+        .word   DLG_RD_ALL + i * 16 * DLG_UNROLL_STEP
+.endrepeat
+DLG_WR_TAB:
+.repeat DLG_BUF_GLYPHS, i
+        .word   DLG_WR_ALL + i * 16 * DLG_UNROLL_STEP
+.endrepeat
+DLG_RD_ALL:
+.repeat DLG_BUF_SIZE, k
+        LDA VREG_FONT_DATA
+        STA DLG_BUF + k
+.endrepeat
+        RTS
+DLG_RD_END:
+DLG_WR_ALL:
+.repeat DLG_BUF_SIZE, k
+        LDA DLG_BUF + k
+        STA VREG_FONT_DATA
+.endrepeat
+        RTS
+DLG_WR_END:
+.assert DLG_RD_END - DLG_RD_ALL = DLG_BUF_SIZE * DLG_UNROLL_STEP + 1, error, "the unrolled read is not 6 bytes a byte"
+.assert DLG_WR_END - DLG_WR_ALL = DLG_BUF_SIZE * DLG_UNROLL_STEP + 1, error, "the unrolled write is not 6 bytes a byte"
+.assert DLG_BUF_SIZE .mod 16 = 0, error, "the copy buffer is not whole glyphs"
 
 ; ----------------------------------------------------------------
 ; DLG_COLOURS - save (DLG_MODE 0) or restore (DLG_MODE bit 7) the colour of each cell
@@ -2004,6 +2113,68 @@ DLG_COLOURS:
         CMP DLG_ROW
         BNE @row
         RTS
+
+; ----------------------------------------------------------------
+; The colour writes in the blanking lines: the largest dialog they fit.
+; The open writes the dialog's colours just after it switches the bands to the copies,
+; and the close restores the saved colours just after it switches them back. Both
+; start at line 400, out of DLG_WAIT_BLANK, and must end before line 500, where the
+; next frame starts (500 lines in 66,666 cycles): otherwise that frame shows the new
+; glyphs in part of the old colours. That leaves DLG_BLANK_CYCLES, less DLG_BLANK_SPARE
+; for band 0's interrupt (about 120 cycles, at line 400), the wait's 11-cycle poll and
+; the switch up to its first BAND_SET store, rounded up.
+;
+; The cycles from the first BAND_SET store to the RTS, for a dialog of W x H cells
+; whose top row is Y, with a title and both buttons (the most it writes):
+;   open   805 + 9 W (H + 1) + 79 H + 44 (H - 1) + 88 Y
+;          (the body and title rows at 9 cycles a cell and 79 a row; the button row's
+;          16 cells; DLG_CELL_AT's 22 cycles a row down the screen, in its 4 calls)
+;   close  109 + 22 Y + H (13 W + 166) + 11 * (the sum of each row's band)
+;          (13 cycles a cell, 166 a row, and GUI_DIV3's 11 cycles a band in each row)
+; Both are fitted to the emulator (bd_6502kern-417: 17 shapes from 16x1 to 80x10 at the
+; top and the bottom of the screen, 8 frame phases each) and are at or above every
+; measured figure, by at most 60 cycles. The close is the larger from 2 rows up.
+;
+; THE LARGEST DIALOG: 80 columns by 9 rows (full width) fits anywhere on the screen
+; (at the bottom, its worst place: close 11,942 cycles by the model, 11,891 measured).
+; 80 by 10 does not: at the bottom its close is 13,166 cycles by the model, over the
+; 13,033; measured, 13,119, ending on line 499, with nothing left for band 0's
+; interrupt should it land after the switch. A narrower dialog may be taller: at most
+; 12 rows at 60 columns, 17 at 40. The asserts below hold the model to those figures,
+; each at the bottom of the screen (both costs grow with the top row, so a size that
+; fits there fits anywhere), and the demo (40 x 10) is held to them after its table.
+; ----------------------------------------------------------------
+DLG_BLANK_CYCLES = 100 * 66666 / 500    ; 13,333: lines 400-499
+DLG_BLANK_SPARE  = 300
+DLG_BLANK_BUDGET = DLG_BLANK_CYCLES - DLG_BLANK_SPARE   ; 13,033
+DLG_MAX_FULL_ROWS = 9           ; the largest dialog: 80 columns by this many rows
+
+; DLG_COLOUR_CYCLES cw, ch, cy - set DLG_OPEN_CYC and DLG_CLOSE_CYC to the model's cycles
+; for a dialog of cw x ch cells whose top row is cy.
+.macro DLG_COLOUR_CYCLES cw, ch, cy
+        DLG_BANDSUM .set 0
+.repeat ch, i
+        DLG_BANDSUM .set DLG_BANDSUM + ((cy) + i) / 3
+.endrepeat
+        DLG_OPEN_CYC .set 805 + 9 * (cw) * ((ch) + 1) + 79 * (ch) + 44 * ((ch) - 1) + 88 * (cy)
+        DLG_CLOSE_CYC .set 109 + 22 * (cy) + (ch) * (13 * (cw) + 166) + 11 * DLG_BANDSUM
+.endmacro
+; DLG_FITS cw, ch, cy, text - assert that such a dialog fits the blanking lines.
+.macro DLG_FITS cw, ch, cy, text
+        DLG_COLOUR_CYCLES cw, ch, cy
+.assert DLG_OPEN_CYC <= DLG_BLANK_BUDGET && DLG_CLOSE_CYC <= DLG_BLANK_BUDGET, error, text
+.endmacro
+; DLG_NOFIT cw, ch, cy, text - assert that it does not.
+.macro DLG_NOFIT cw, ch, cy, text
+        DLG_COLOUR_CYCLES cw, ch, cy
+.assert DLG_OPEN_CYC > DLG_BLANK_BUDGET || DLG_CLOSE_CYC > DLG_BLANK_BUDGET, error, text
+.endmacro
+        DLG_FITS  80, DLG_MAX_FULL_ROWS, 25 - DLG_MAX_FULL_ROWS, "80 x DLG_MAX_FULL_ROWS does not fit the blanking lines"
+        DLG_NOFIT 80, DLG_MAX_FULL_ROWS + 1, 24 - DLG_MAX_FULL_ROWS, "80 x DLG_MAX_FULL_ROWS + 1 fits: the stated limit is stale"
+        DLG_FITS  60, 12, 13, "60 x 12 does not fit the blanking lines"
+        DLG_NOFIT 60, 13, 12, "60 x 13 fits: the stated limit is stale"
+        DLG_FITS  40, 17, 8, "40 x 17 does not fit the blanking lines"
+        DLG_NOFIT 40, 18, 7, "40 x 18 fits: the stated limit is stale"
 
 ; DLG_FILL_COLOURS - the cell rectangle RC_X..RC_H to attribute A, through VREG_COLOR
 ; (the glyphs are left alone).
@@ -2222,9 +2393,13 @@ EDIT_MENU:
 
 ; The File menu's demo dialog: 320x160 on the cell grid (cells 20-59 by rows 7-16, so
 ; bands 2-5), a title, one line of text, and OK and Cancel side by side near the bottom.
+DEMO_TOP         = 112          ; the demo's rectangle, pixels inclusive: 320x160,
+DEMO_BOTTOM      = 271          ;   cells 20-59 by rows 7-16
+DEMO_LEFT        = 160
+DEMO_RIGHT       = 479
 DEMO_DLG:
         .byte   SET_DB_POS
-        .word   112, 271, 160, 479      ; top, bottom, left, right
+        .word   DEMO_TOP, DEMO_BOTTOM, DEMO_LEFT, DEMO_RIGHT
         .byte   DB_TITLE
         .word   STR_DLG_TITLE
         .byte   DBTXTSTR
@@ -2234,6 +2409,13 @@ DEMO_DLG:
         .byte   DB_CANCEL
         .word   192, 128                ; 192 across: 64 pixels between the buttons
         .byte   0
+
+; The demo is within the largest dialog (see "The colour writes in the blanking lines"
+; above): its cells, rounded outward as GUI_DLG_OPEN rounds them, fit the blanking lines
+; at the worst place for their size, the bottom of the screen, by the same model.
+DEMO_CW          = DEMO_RIGHT / 8 - DEMO_LEFT / 8 + 1        ; 40
+DEMO_CH          = DEMO_BOTTOM / 16 - DEMO_TOP / 16 + 1      ; 10
+        DLG_FITS DEMO_CW, DEMO_CH, 25 - DEMO_CH, "the demo dialog is larger than the largest whose colour writes fit the blanking lines"
 
 STR_DLG_TITLE:  .byte   "Dialog", 0
 STR_DLG_TEXT:   .byte   "This box was drawn from a data table.", 0
@@ -2271,3 +2453,4 @@ BAND_LINE_HI:
 .export GUI_OPEN_MENU, GUI_CLOSE_MENU, GUI_INREGION, GUI_PEN_OK, GUI_QUIT, GUI_TEST_ITEM
 .export GUI_DIALOG, GUI_DLG_IDLE, GUI_DLG_OPEN, GUI_DLG_CLOSE, GUI_DEMO_DIALOG, DEMO_DLG
 .export GUI_RECT_PIXELS, GUI_RECT_COLOURS
+.export DLG_COPY_BAND           ; for the tests: the band copy, called alone (bd_6502kern-417)
