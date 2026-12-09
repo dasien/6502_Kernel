@@ -52,9 +52,12 @@ something a past review found, or missed.
   bands; u0w missed this).
 - **Colour is per 8x16 cell.** Every colour boundary, highlight and window edge lies on the cell grid (x a
   multiple of 8, y of 16). Text is only drawn at y a multiple of 16 and x < 640 (hm7).
-- **Font-set switches only take effect at band boundaries, and colours are live.** Switch bands in the blanking
-  lines, under `SEI`, and write colours in the same blanking window. The Qt renderer paints colours live
-  (`getColorAt`) but pixels per frame (`frameBands`) (2tl; bead `wfc`).
+- **Font-set switches only take effect at band boundaries.** Switch bands in the blanking lines, under `SEI`, and
+  write colours in the same blanking window. For a **banded** frame, the Qt renderer pairs that frame's pixels
+  (`frameBands`) with a **colour snapshot** the VIC takes as the visible lines end: before the first VIC write after
+  line 400, or at `endFrame` (`getFrameColorAt`). **Unsplit and presented** frames paint glyphs and colours
+  **live** (`getColorAt`). A change that moves colour writes into the visible lines, or reads colours for a banded
+  frame from the live plane, brings back the one-frame flash (wfc).
 - **The kernel ABI preserves the registers its table in `docs/architecture.md` says.** Check a new entry's
   In/Out against that table and the design's question 4.
 - **The memory map is authoritative in `docs/architecture.md`.** A new variable must land in a free range, and
