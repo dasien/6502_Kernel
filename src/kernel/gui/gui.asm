@@ -109,8 +109,9 @@ DLG_TITLE_ATTR   = $1F          ; its title row: foreground 15 (white) on backgr
 DLG_BUTTON_ATTR  = $0F          ; a button: foreground 15 on background 0
 DLG_BUTTON_W     = 8            ; a button's width in cells (64 pixels; one cell row tall)
 ; What the dialog entry (GUI_DIALOG / GUI_DLG_OPEN) returns in A: which button closed the
-; dialog, or that it was refused (a dialog already open, or cells in more than
-; DLG_MAX_BANDS bands: there are seven spare sets). A refusal returns with the carry set
+; dialog, or that it was refused (a dialog already open, cells in more than
+; DLG_MAX_BANDS bands: there are seven spare sets, or a table whose right edge passes
+; pixel 639 or bottom edge passes pixel 399). A refusal returns with the carry set
 ; from GUI_DLG_OPEN and draws, copies and switches nothing.
 DLG_R_OK         = 1
 DLG_R_CANCEL     = 2
@@ -1657,8 +1658,10 @@ GUI_DLG_CLICK:
 ; ----------------------------------------------------------------
 ; GUI_DLG_OPEN - show the dialog at table A/X over the plane (see above). Returns once
 ; it shows, carry clear. Refused (carry set, A = DLG_R_REFUSED) when a dialog is already
-; open or its cells touch more than DLG_MAX_BANDS bands: the refusals come before
-; anything is written that the open dialog owns, and before any copy or BAND_SET write.
+; open, its right/bottom edge is past pixel 639/399 (column 79 / row 24), or its cells
+; touch more than DLG_MAX_BANDS bands: the refusals come before anything is written that
+; the open dialog owns, and before any copy or BAND_SET write. The range check borrows
+; MENU_PTR and puts it back, so a range refusal changes no byte at all.
 ; ----------------------------------------------------------------
 GUI_DLG_OPEN:
         BIT DLG_OPEN
@@ -1666,7 +1669,54 @@ GUI_DLG_OPEN:
         LDA #DLG_R_REFUSED      ; one dialog at a time: its state and saved colours
         SEC                     ;   belong to the open one
         RTS
-@free:  STA MENU_PTR            ; the table is read through MENU_PTR: no menu is open
+@free:  PHA                     ; the table address, and MENU_PTR, are kept for the range check
+        PHX
+        LDA MENU_PTR
+        PHA
+        LDA MENU_PTR+1
+        PHA
+        TSX
+        LDA $0104,X
+        STA MENU_PTR
+        LDA $0103,X
+        STA MENU_PTR+1
+        LDY #8                  ; right edge (word at +7) must be <= 639 = $027F
+        LDA (MENU_PTR),Y
+        CMP #3
+        BCS @bad
+        CMP #2
+        BCC @rok
+        DEY
+        LDA (MENU_PTR),Y
+        CMP #$80
+        BCS @bad
+@rok:   LDY #4                  ; bottom edge (word at +3) must be <= 399 = $018F
+        LDA (MENU_PTR),Y
+        CMP #2
+        BCS @bad
+        CMP #1
+        BCC @inr
+        DEY
+        LDA (MENU_PTR),Y
+        CMP #$90
+        BCS @bad
+@inr:   PLA
+        STA MENU_PTR+1
+        PLA
+        STA MENU_PTR
+        PLX
+        PLA
+        BRA @go
+@bad:   PLA
+        STA MENU_PTR+1
+        PLA
+        STA MENU_PTR
+        PLX
+        PLA
+        LDA #DLG_R_REFUSED
+        SEC
+        RTS
+@go:    STA MENU_PTR            ; the table is read through MENU_PTR: no menu is open
         STX MENU_PTR+1
         STA DLG_TBL
         STX DLG_TBL+1
