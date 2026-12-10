@@ -2448,9 +2448,13 @@ namespace
         {
             std::vector<uint8_t> s = readFont(16);
             for (int cy = 0; cy < 25; ++cy)
-                for (int cx = 0; cx < 80; ++cx) s.push_back(uint8_t(colour(cx, cy)));
+                for (int cx = 0; cx < 80; ++cx)
+                {
+                    s.push_back(uint8_t(box_.getVideoChip()->getCharacterAt(uint16_t(cx), uint16_t(cy))));
+                    s.push_back(uint8_t(colour(cx, cy)));
+                }
             for (int b = 0; b < 16; ++b) s.push_back(peek(uint16_t(BAND_SET + b)));
-            for (uint16_t a = 0x0490; a <= 0x04D6; ++a) s.push_back(peek(a));
+            for (uint16_t a = 0x0400; a <= 0x04FF; ++a) s.push_back(peek(a));
             for (uint16_t a = 0x0045; a <= 0x005A; ++a) s.push_back(peek(a));
             return s;
         };
