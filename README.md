@@ -2,7 +2,7 @@
 
 <img src="assets/mfc6502-128.png" align="right" width="128" alt="MFC 6502 icon">
 
-**MFC** stands for **My First Computer**: a software-defined WDC 65C02 machine with an interactive monitor, a resident FAT16 filesystem, BASIC, FORTH, and a built-in assembler along with a handful of applications and games.
+**MFC 6502** is a software-defined WDC 65C02 based computer with an interactive monitor, a resident FAT16 filesystem, BASIC, FORTH, and a built-in assembler along with a handful of applications and games.
 
 This project started as a continuation of a CPU/assembler/disassembler I wrote in Python.  I wanted to create an actual running environment to enter code directly or load from a file and run.
 
