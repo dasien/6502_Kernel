@@ -2435,6 +2435,60 @@ namespace
         for (int b = 0; b < 9; ++b) EXPECT_EQ(peek(uint16_t(BAND_SET + b)), b) << "band " << b;
     }
 
+    // Bead jrs: a table whose cell rectangle passes column 79 or row 24 is refused before
+    // anything is drawn or copied (no byte of any font set, plane, BAND_SET, the state
+    // page or MENU_PTR changes); one that touches column 79 and row 24 exactly opens and
+    // closes with every pixel and colour restored.
+    TEST_F(DialogTest, ATableRunningPastTheScreenIsRefusedUntouchedAndOneAtTheEdgeOpens)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootDialog());
+        scramble();
+        runToIdle();
+        auto snapshot = [&]
+        {
+            std::vector<uint8_t> s = readFont(16);
+            for (int cy = 0; cy < 25; ++cy)
+                for (int cx = 0; cx < 80; ++cx)
+                {
+                    s.push_back(uint8_t(box_.getVideoChip()->getCharacterAt(uint16_t(cx), uint16_t(cy))));
+                    s.push_back(uint8_t(colour(cx, cy)));
+                }
+            for (int b = 0; b < 16; ++b) s.push_back(peek(uint16_t(BAND_SET + b)));
+            for (uint16_t a = 0x0400; a <= 0x04FF; ++a) s.push_back(peek(a));
+            for (uint16_t a = 0x0045; a <= 0x005A; ++a) s.push_back(peek(a));
+            return s;
+        };
+        auto w = [&](uint16_t a, int v) { poke(a, uint8_t(v & 0xFF)); poke(uint16_t(a + 1), uint8_t(v >> 8)); };
+        auto table = [&](int top, int bottom, int left, int right)
+        {
+            poke(kTable, 0);
+            w(kTable + 1, top); w(kTable + 3, bottom); w(kTable + 5, left); w(kTable + 7, right);
+            poke(kTable + 9, 0);
+        };
+        auto *cpu = box_.getCpu();
+        const std::vector<uint8_t> before = snapshot();
+        const int cases[][4] = {{300, 380, 500, 640}, {300, 380, 500, 700}, {300, 380, 500, 1100},
+                                {300, 380, 500, 2800}, {300, 400, 500, 600}, {300, 500, 500, 600},
+                                {300, 1000, 500, 600}, {300, 400 + 512, 500, 600}};
+        for (const auto &c : cases)
+        {
+            table(c[0], c[1], c[2], c[3]);
+            callAX(labels_.at("GUI_DLG_OPEN"), kTable & 0xFF, kTable >> 8);
+            EXPECT_EQ(cpu->reg.A, kRRefused) << c[1] << "," << c[3];
+            EXPECT_NE(cpu->reg.P & 0x01, 0) << c[1] << "," << c[3];
+            EXPECT_EQ(snapshot(), before) << "a refused open changed state: " << c[1] << "," << c[3];
+        }
+        // Exactly the last column and row: cells 60..79, rows 18..24 (bands 6-8).
+        const std::vector<uint8_t> closed = planes();
+        table(288, 399, 480, 639);
+        callAX(labels_.at("GUI_DLG_OPEN"), kTable & 0xFF, kTable >> 8);
+        EXPECT_EQ(cpu->reg.P & 0x01, 0);
+        EXPECT_NE(peek(DLG_OPEN), 0);
+        callAX(labels_.at("GUI_DLG_CLOSE"), 0, 0);
+        EXPECT_EQ(peek(DLG_OPEN), 0);
+        EXPECT_EQ(planes(), closed) << "closing the edge dialog did not restore every pixel and colour";
+    }
+
 #ifdef MFC_QT_PAINT
     // Bead wfc criterion 3: the Qt renderer paints a banded frame's pixels (frameBands)
     // with that frame's colours (the endFrame snapshot), so opening and closing the
