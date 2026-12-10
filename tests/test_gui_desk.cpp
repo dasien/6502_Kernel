@@ -1451,6 +1451,82 @@ namespace
         EXPECT_EQ(strayOutside, 0) << "pixels outside the table's rectangle changed";
     }
 
+    // A bar not at row 0 (cells 10-49 by rows 10-11) whose first title drops a menu over
+    // the bar's second row (rows 11-14): closing that drop-down leaves every bar cell --
+    // glyph, colour and its sixteen font bytes -- as it was before the drop, and every
+    // other cell back as it was too (bd_6502kern-dny).
+    TEST_F(MenuTest, ClosingADropDownThatOverlapsALowerBarLeavesTheBarAsItWas)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootMenu());
+        constexpr int kTop = 160, kBottom = 191, kLeft = 80, kRight = 399;
+        constexpr int bx = kLeft / 8, by = kTop / 16, bw = (kRight + 1) / 8 - bx, bh = (kBottom + 1) / 16 - by;
+        constexpr uint16_t kDrop = 0x7C00, kDropStrings = 0x7C80;
+        auto w = [&](uint16_t a, int v) { poke(a, uint8_t(v & 0xFF)); poke(uint16_t(a + 1), uint8_t(v >> 8)); };
+
+        // The bar's table: two titles, the first a SUB_MENU dropping the table at kDrop.
+        pokeMenu(kTop, kBottom, kLeft, kRight, {"File", "Edit"}, 0x00);
+        poke(uint16_t(kTable + 9 + 2), 0x80);
+        w(uint16_t(kTable + 9 + 3), kDrop);
+        callAX(labels_.at("GUI_MENUBAR"), kTable & 0xFF, kTable >> 8);
+        callAX(labels_.at("GUI_BAR_CELLS"), 0, 0);
+
+        // The drop-down: rows 11-14 (y 176-239), from the first slot's left cell over 20 cells.
+        constexpr int kDTop = 176, kDBottom = 239, kDLeft = kLeft, kDRight = kLeft + 159;
+        const std::vector<std::string> items = {"One", "Two", "Three", "Four"};
+        w(kDrop, kDTop); w(kDrop + 2, kDBottom); w(kDrop + 4, kDLeft); w(kDrop + 6, kDRight);
+        poke(kDrop + 8, uint8_t(0x80 | int(items.size())));
+        uint16_t s = kDropStrings;
+        for (size_t k = 0; k < items.size(); ++k)
+        {
+            const uint16_t it = uint16_t(kDrop + 9 + 5 * k);
+            w(it, s); poke(uint16_t(it + 2), 0); w(uint16_t(it + 3), 0);
+            for (char c : items[k]) poke(s++, uint8_t(c));
+            poke(s++, 0);
+        }
+        constexpr int dx = kDLeft / 8, dy = kDTop / 16, dw = (kDRight + 1) / 8 - dx;
+        static_assert(dy >= by && dy < by + bh, "the drop-down must overlap the bar's rows");
+
+        const std::vector<uint8_t> before = planes();
+        click(titleX(0), kTop + 8);
+        ASSERT_NE(peek(MENU_OPEN), 0) << "the bar's first title did not drop its menu";
+        // The drop-down really covers bar cells while it is open: on the bar's second row,
+        // past the lit first title's slot, its cells are the menu's colour, not the bar's.
+        const int lit = slotStart(1) / 8;
+        ASSERT_LT(lit, dx + dw);
+        EXPECT_TRUE(rectIs(lit, dy, dx + dw - lit, 1, kMenuAttr)) << "the drop-down did not cover the bar's second row";
+
+        click(600, 380);                                       // away: closes it
+        ASSERT_EQ(peek(MENU_OPEN), 0);
+        const std::vector<uint8_t> after = planes();
+        ASSERT_EQ(after.size(), before.size());
+
+        // Cell (cx, cy) is glyph (cy mod 3) * 80 + cx of font set cy / 3 (BAND_SET is the
+        // identity on the desktop), and its glyph and colour follow the nine font sets.
+        auto cellDiffers = [&](int cx, int cy) {
+            const size_t font = size_t(cy / 3) * 4096 + size_t((cy % 3) * 80 + cx) * 16;
+            for (size_t i = 0; i < 16; ++i)
+                if (after[font + i] != before[font + i]) return true;
+            const size_t at = size_t(9) * 4096 + (size_t(cy) * 80 + size_t(cx)) * 2;
+            return after[at] != before[at] || after[at + 1] != before[at + 1];
+        };
+        int barWrong = 0, otherWrong = 0;
+        for (int cy = 0; cy < 25; ++cy)
+            for (int cx = 0; cx < 80; ++cx)
+            {
+                const bool inBar = cx >= bx && cx < bx + bw && cy >= by && cy < by + bh;
+                if (!cellDiffers(cx, cy)) continue;
+                if (inBar)
+                {
+                    if (barWrong++ < 4) ADD_FAILURE() << "bar cell " << cx << "," << cy << " changed by the drop and close";
+                }
+                else if (otherWrong++ < 4)
+                    ADD_FAILURE() << "cell " << cx << "," << cy << " not restored by the close";
+            }
+        EXPECT_EQ(barWrong, 0) << "bar cells changed (glyph, colour or pixels)";
+        EXPECT_EQ(otherWrong, 0) << "cells outside the bar not restored";
+        EXPECT_EQ(after, before) << "the planes differ after the close";
+    }
+
     // Every drop-down in MENU_TAB, dropped by a click on its title, covers exactly its
     // table's rectangle: left edge at its title's slot, right and bottom edges (and top)
     // the table's, all four on the 8x16 cell grid.

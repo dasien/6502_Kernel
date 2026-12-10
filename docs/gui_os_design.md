@@ -183,6 +183,23 @@ there. It holds the pointer, the event queue, menu and window records and the di
 `$3A-$5A` that `architecture.md` lists. **Part 2 corrects this**: the DOS uses `$3A-$3F`, so
 the free gap is `$45-$5A`, 22 bytes (see "Part 2 conventions and sources").
 
+The menu bar's state sits in this page at the end of the menu block, after the title slots
+`BAR_X` (`$0472-$0481`, 16 bytes) and before the dialog block at `$0490`. An `.assert` in
+`src/kernel/gui/gui.asm` fails the build if the two overlap. `GUI_MENUBAR` records these
+bytes and `GUI_BAR_CELLS` and `GUI_CLOSE_MENU` read them:
+
+| Address | Name | Size | Contents |
+|---|---|---|---|
+| `$0482-$0483` | `BAR_TBL` | 2 | the bar's horizontal menu table (DESK's is `MENU_TAB`) |
+| `$0484` | `BAR_CX` | 1 | the bar's left cell column |
+| `$0485` | `BAR_CY` | 1 | its top cell row |
+| `$0486` | `BAR_CW` | 1 | its width in cells |
+| `$0487` | `BAR_CH` | 1 | its height in cells |
+
+`BAR_CX..BAR_CH` are the table's rectangle rounded outward to the cell grid, in the same
+order as a drop-down's `MENU_CX..MENU_CH`. Closing a drop-down that overlaps them draws the
+bar again from `BAR_TBL`.
+
 Two consequences. A **STOP** key press maps the monitor over the window, and `Q` returns to
 the DOS prompt, not the desktop: the GUI is dropped, and that is acceptable for a debugger
 break. The monitor's break entry does not clear the screen, so without a change it would print
