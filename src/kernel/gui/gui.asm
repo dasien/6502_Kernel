@@ -703,7 +703,8 @@ GUI_TEXT:
 ; to a cell. Each slot's start cell goes in BAR_X, and the end of the last as a sentinel;
 ; the table goes in BAR_TBL and its cells in BAR_CX..BAR_CH, for GUI_BAR_CELLS and the
 ; clicks. Out: C clear = drawn; C set = the table is not HORIZONTAL, nothing drawn or
-; recorded. Run while the fonts are being built, before the cell plane is set.
+; recorded. GUI_INIT runs it while the fonts are being built, before the cell plane is
+; set; GUI_CLOSE_MENU runs it again to redraw a bar a drop-down overlapped.
 ; ----------------------------------------------------------------
 GUI_MENUBAR:
         STA MENU_PTR
@@ -1264,8 +1265,8 @@ GUI_TABLE_RC:
 ; cell grid (GUI_TABLE_RC), cleared, coloured MENU_ATTR, and its items set one to a row
 ; of cells from the top, at the left plus 8: the VERTICAL orientation. A table that is
 ; not VERTICAL is refused (carry set, nothing drawn and no state changed); one drawn
-; returns carry clear. The caller closes any open menu first. A menu lies below the bar
-; (top 16 or more): closing repaints its cells from the desktop pattern.
+; returns carry clear. The caller closes any open menu first. Closing repaints its cells
+; from the desktop pattern, and redraws the bar if the menu overlapped it.
 ; ----------------------------------------------------------------
 GUI_OPEN_MENU:
         STA MENU_PTR
@@ -1334,7 +1335,10 @@ GUI_OPEN_MENU:
         RTS
 
 ; GUI_CLOSE_MENU - hide the open drop-down (and unlight its title): its cells go back to
-; the desktop's pattern and colours. No menu open: nothing.
+; the desktop's pattern and colours. A drop-down that overlapped the bar (one not at row
+; 0 can be) took some of the bar's cells with it, so the bar is drawn again from its own
+; table (BAR_TBL): its pixels, titles and colours as GUI_INIT left them. No menu open:
+; nothing. Uses MENU_PTR and the bar's scratch (BAR_I, ITEM_Y, SLOT_X, WTMP) on that path.
 GUI_CLOSE_MENU:
         LDA MENU_OPEN
         BEQ @out
@@ -1350,10 +1354,39 @@ GUI_CLOSE_MENU:
         LDA #BAR_ATTR
         JSR GUI_RECT_COLOURS
 @bar:   STZ BAR_SEL
-        STZ MENU_OPEN
+        JSR GUI_MENU_HITS_BAR
+        BCC @shut               ; clear of the bar: the desktop was all it covered
+        LDA BAR_TBL
+        LDX BAR_TBL+1
+        JSR GUI_MENUBAR         ; the bar's pixels and titles, unlit
+        JSR GUI_BAR_CELLS       ;   and its colours
+@shut:  STZ MENU_OPEN
         LDA #$FF
         STA MENU_HI
 @out:   RTS
+
+; GUI_MENU_HITS_BAR - C set if the open drop-down's cells (MENU_CX..MENU_CH) share a cell
+; with the bar's (BAR_CX..BAR_CH): on each axis, each starts before the other ends.
+GUI_MENU_HITS_BAR:
+        LDX #1                  ; rows (X 1), then columns (X 0)
+@axis:  LDA BAR_CX,X
+        CLC
+        ADC BAR_CW,X
+        STA WTMP                ; the bar's end on this axis, exclusive
+        LDA MENU_CX,X
+        CMP WTMP
+        BCS @no                 ; the menu starts at or past the bar's end
+        ADC MENU_CW,X           ; (C clear) the menu's end, exclusive
+        STA WTMP
+        LDA BAR_CX,X
+        CMP WTMP
+        BCS @no                 ; the bar starts at or past the menu's end
+        DEX
+        BPL @axis
+        SEC
+        RTS
+@no:    CLC
+        RTS
 
 ; GUI_BAR_SLOT_RC - RC_* = the cells of the bar's title slot A: its columns, and the
 ; bar's rows (BAR_CY, BAR_CH).
