@@ -3098,4 +3098,289 @@ namespace
         RecordProperty("dialog_open_cycles_max", std::to_string(openMax));
         RecordProperty("dialog_close_cycles_max", std::to_string(closeMax));
     }
+
+    // ---- a drop-down saves what it covers and puts it back (bd_6502kern-7cg) ----------
+    // Ruling 112, option c: on open, the covered cells' glyphs go into a spare font set (the
+    // k-th band the menu touches into set 9 + k, at the glyph code they have in their own
+    // band) and their colours into that set's tail; no band is switched; on close, both are
+    // copied back, so a menu can drop over anything (a window, in slice 4).
+
+    class MenuSaveTest : public DialogTest
+    {
+    protected:
+        struct Cells { int cx, cy, cw, ch; };
+        static Cells cellsOf(const Menu &m)
+        {
+            return {m.left / 8, m.top / 16, m.right / 8 - m.left / 8 + 1, m.bottom / 16 - m.top / 16 + 1};
+        }
+        static bool inside(const Cells &c, int x, int y)
+        {
+            return x >= c.cx && x < c.cx + c.cw && y >= c.cy && y < c.cy + c.ch;
+        }
+
+        // A pattern that is neither the desktop's grey nor anything a menu draws, and a
+        // colour that is none of DESK_ATTR, the bar's, the menu's or its highlight.
+        static uint8_t glyphByte(int cx, int cy, int r) { return uint8_t((cx * 53 + cy * 97 + r * 29) ^ 0xA5); }
+        static uint8_t cellColour(int cx, int cy)
+        {
+            uint8_t v = uint8_t(cx * 13 + cy * 41 + 5);
+            if (v == kDeskAttr || v == kBarAttr) v ^= 0x21;    // (kMenuAttr = kBarAttr, kMenuHiAttr = kDeskAttr)
+            return v;
+        }
+
+        // Paint the pattern into cells c (but those `skip` says), through the live sets.
+        void paint(const Cells &c, const std::function<bool(int, int)> &skip = nullptr)
+        {
+            runToIdle();
+            for (int y = c.cy; y < c.cy + c.ch; ++y)
+                for (int x = c.cx; x < c.cx + c.cw; ++x)
+                {
+                    if (skip && skip(x, y)) continue;
+                    const int set = peek(uint16_t(BAND_SET + y / 3));
+                    const uint16_t at = uint16_t(set * 4096 + ((y % 3) * 80 + x) * 16);
+                    poke(VIC::kRegFontLo, uint8_t(at & 0xFF));
+                    poke(VIC::kRegFontHi, uint8_t(at >> 8));
+                    for (int r = 0; r < 16; ++r) poke(VIC::kRegFontData, glyphByte(x, y, r));
+                    const uint16_t cell = uint16_t(y * 80 + x);
+                    poke(VIC::kRegAddrLo, uint8_t(cell & 0xFF));
+                    poke(VIC::kRegAddrHi, uint8_t(cell >> 8));
+                    poke(VIC::kRegColor, cellColour(x, y));
+                }
+        }
+
+        // Every painted cell's 16 glyph bytes (in font sets 0-8, readFont(9)) and colour.
+        long paintedWrong(const std::vector<uint8_t> &font9, const Cells &c,
+                          const std::function<bool(int, int)> &skip = nullptr)
+        {
+            long wrong = 0;
+            for (int y = c.cy; y < c.cy + c.ch; ++y)
+                for (int x = c.cx; x < c.cx + c.cw; ++x)
+                {
+                    if (skip && skip(x, y)) continue;
+                    const size_t at = size_t(y / 3) * 4096 + size_t((y % 3) * 80 + x) * 16;
+                    bool bad = colour(x, y) != cellColour(x, y);
+                    for (int r = 0; r < 16; ++r) bad |= font9[at + size_t(r)] != glyphByte(x, y, r);
+                    if (bad && wrong++ < 4) ADD_FAILURE() << "cell " << x << "," << y << " not as painted";
+                }
+            return wrong;
+        }
+
+        // Criterion 2, with the menu open: each band's covered glyphs in its spare set at the
+        // same glyph codes, their colours in the set's tail in row order, BAND_SET untouched.
+        void expectSaved(const Cells &c, const std::function<bool(int, int)> &skip = nullptr)
+        {
+            runToIdle();
+            for (int b = 0; b < 9; ++b) EXPECT_EQ(peek(uint16_t(BAND_SET + b)), b) << "band " << b << " was switched";
+            const std::vector<uint8_t> font = readFont(16);
+            const int b0 = c.cy / 3;
+            long glyphs = 0, colours = 0;
+            for (int b = b0; b <= (c.cy + c.ch - 1) / 3; ++b)
+            {
+                const size_t set = size_t(kSpareFirst + b - b0);
+                ASSERT_LE(set, 15u);
+                size_t n = 0;
+                for (int y = std::max(c.cy, 3 * b); y <= std::min(c.cy + c.ch - 1, 3 * b + 2); ++y)
+                    for (int x = c.cx; x < c.cx + c.cw; ++x, ++n)
+                    {
+                        if (skip && skip(x, y)) continue;
+                        const size_t g = size_t((y % 3) * 80 + x);
+                        for (int r = 0; r < 16; ++r) glyphs += font[set * 4096 + g * 16 + size_t(r)] != glyphByte(x, y, r);
+                        colours += font[set * 4096 + size_t(kTail) + n] != cellColour(x, y);
+                    }
+            }
+            EXPECT_EQ(glyphs, 0) << "covered glyph bytes not in the spare sets";
+            EXPECT_EQ(colours, 0) << "covered colours not in the spare sets' tails";
+        }
+    };
+
+    // Criteria 1, 2 and 3: under every drop-down in MENU_TAB, a non-desktop pattern of pixels
+    // and colours is saved in the spare sets while the menu is open (no band switched) and
+    // is back byte for byte once a click outside closes it; nothing else of the plane moved.
+    TEST_F(MenuSaveTest, EveryDropDownPutsBackThePixelsAndColoursItCovered)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootDialog());
+        const std::vector<uint8_t> rom = readFile(GUI_ROM_PATH);
+        ASSERT_GE(bar_.count, 2);
+        for (int i = 0; i < bar_.count; ++i)
+        {
+            SCOPED_TRACE("title " + bar_.items[size_t(i)].text);
+            const Menu m = readMenu(rom, size_t(bar_.items[size_t(i)].target));
+            const Cells c = cellsOf(m);
+            paint(c);
+            const std::vector<uint8_t> before = planes();
+            ASSERT_EQ(paintedWrong(readFont(9), c), 0) << "the pattern did not go down";
+            click(titleX(i), bar_.top + 8);
+            ASSERT_NE(peek(MENU_OPEN), 0) << "the title did not drop its menu";
+            EXPECT_TRUE(rectIs(c.cx, c.cy, c.cw, c.ch, kMenuAttr)) << "the menu was not drawn over the pattern";
+            ASSERT_NO_FATAL_FAILURE(expectSaved(c));
+            click(600, 380);                                   // outside: closes it
+            ASSERT_EQ(peek(MENU_OPEN), 0);
+            runToIdle();
+            EXPECT_EQ(paintedWrong(readFont(9), c), 0) << "covered cells not restored";
+            EXPECT_EQ(planes(), before) << "the plane differs after the close";
+        }
+    }
+
+    // Criterion 3: a drop-down over a bar not at row 0 (bd_6502kern-dny's layout). Its cells
+    // off the bar get the pattern back; the bar's cells are the bar again (the redraw path).
+    TEST_F(MenuSaveTest, ADropDownOverALowerBarPutsBackItsCellsAndTheBar)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootDialog());
+        constexpr int kTop = 160, kBottom = 191, kLeft = 80, kRight = 399;
+        constexpr uint16_t kDrop = 0x7C00, kDropStrings = 0x7C80;
+        auto w = [&](uint16_t a, int v) { poke(a, uint8_t(v & 0xFF)); poke(uint16_t(a + 1), uint8_t(v >> 8)); };
+        pokeMenu(kTop, kBottom, kLeft, kRight, {"File", "Edit"}, 0x00);
+        poke(uint16_t(kTable + 9 + 2), 0x80);
+        w(uint16_t(kTable + 9 + 3), kDrop);
+        callAX(labels_.at("GUI_MENUBAR"), kTable & 0xFF, kTable >> 8);
+        callAX(labels_.at("GUI_BAR_CELLS"), 0, 0);
+        Menu d{};
+        d.top = 176; d.bottom = 239; d.left = kLeft; d.right = kLeft + 159;
+        const std::vector<std::string> items = {"One", "Two", "Three", "Four"};
+        w(kDrop, d.top); w(kDrop + 2, d.bottom); w(kDrop + 4, d.left); w(kDrop + 6, d.right);
+        poke(kDrop + 8, uint8_t(0x80 | int(items.size())));
+        uint16_t s = kDropStrings;
+        for (size_t k = 0; k < items.size(); ++k)
+        {
+            const uint16_t it = uint16_t(kDrop + 9 + 5 * k);
+            w(it, s); poke(uint16_t(it + 2), 0); w(uint16_t(it + 3), 0);
+            for (char ch : items[k]) poke(s++, uint8_t(ch));
+            poke(s++, 0);
+        }
+        const Cells c = cellsOf(d);
+        const Cells bar{kLeft / 8, kTop / 16, (kRight + 1) / 8 - kLeft / 8, (kBottom + 1) / 16 - kTop / 16};
+        auto onBar = [&](int x, int y) { return inside(bar, x, y); };
+        ASSERT_TRUE(onBar(c.cx, c.cy)) << "the drop-down must overlap the bar";
+        paint(c, onBar);
+        const std::vector<uint8_t> before = planes();
+        click(titleX(0), kTop + 8);
+        ASSERT_NE(peek(MENU_OPEN), 0);
+        ASSERT_NO_FATAL_FAILURE(expectSaved(c, onBar));
+        click(600, 380);
+        ASSERT_EQ(peek(MENU_OPEN), 0);
+        runToIdle();
+        EXPECT_EQ(paintedWrong(readFont(9), c, onBar), 0) << "covered cells off the bar not restored";
+        EXPECT_EQ(planes(), before) << "the plane (bar included) differs after the close";
+    }
+
+    // Criterion 4: the 160x112 drop and its close, each under 100 ms (400,000 cycles at 4 MHz),
+    // with the nine-band split and the jiffy IRQ running, from 8 points in the frame.
+    TEST_F(MenuSaveTest, A160By112DropAndCloseFitTheirBudgetsFromEightFramePhases)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootDialog());
+        pokeMenu(16, 127, 0, 159, {"Item one", "Item two", "Item three", "Item four", "Item five", "Item six", "Item seven"});
+        const Cells c{0, 1, 20, 7};
+        paint(c);
+        const std::vector<uint8_t> before = planes();
+        uint64_t openMin = ~0ull, openMax = 0, closeMin = ~0ull, closeMax = 0;
+        const uint64_t irqs0 = bandIrqs_, frames0 = uint64_t(frames_);
+        for (int k = 0; k < 8; ++k)
+        {
+            SCOPED_TRACE("phase " + std::to_string(k));
+            const uint64_t open = callAtPhase(labels_.at("GUI_OPEN_MENU"), kTable & 0xFF, kTable >> 8, phase(k));
+            ASSERT_NE(peek(MENU_OPEN), 0);
+            EXPECT_TRUE(rectIs(0, 1, 20, 7, kMenuAttr));
+            const uint64_t close = callAtPhase(labels_.at("GUI_CLOSE_MENU"), 0, 0, phase(k));
+            ASSERT_EQ(peek(MENU_OPEN), 0);
+            EXPECT_EQ(planes(), before) << "the close did not restore the pattern";
+            std::printf("[ MEASURE ] 160x112 menu, phase %d (%llu cycles into the frame): drop %llu cycles, close %llu\n",
+                        k, static_cast<unsigned long long>(phase(k)), static_cast<unsigned long long>(open),
+                        static_cast<unsigned long long>(close));
+            openMin = std::min(openMin, open); openMax = std::max(openMax, open);
+            closeMin = std::min(closeMin, close); closeMax = std::max(closeMax, close);
+            EXPECT_LE(open, 400'000u) << "drop over the 100 ms budget";
+            EXPECT_LE(close, 400'000u) << "close over the 100 ms budget";
+        }
+        EXPECT_GE(bandIrqs_ - irqs0, 9u * 8u) << "the nine-band split was not running";
+        EXPECT_GT(uint64_t(frames_) - frames0, 8u) << "the jiffy/frame events were not running";
+        std::printf("[ MEASURE ] 160x112 menu drop (save included), 8 phases: %llu to %llu cycles = %.2f to %.2f ms\n",
+                    static_cast<unsigned long long>(openMin), static_cast<unsigned long long>(openMax),
+                    openMin / 4000.0, openMax / 4000.0);
+        std::printf("[ MEASURE ] 160x112 menu close (restore), 8 phases: %llu to %llu cycles = %.2f to %.2f ms\n",
+                    static_cast<unsigned long long>(closeMin), static_cast<unsigned long long>(closeMax),
+                    closeMin / 4000.0, closeMax / 4000.0);
+        RecordProperty("menu_drop_save_cycles_max", std::to_string(openMax));
+        RecordProperty("menu_close_restore_cycles_max", std::to_string(closeMax));
+    }
+
+    // Criterion 5: opening and closing a menu writes no byte of user RAM.
+    TEST_F(MenuSaveTest, UserRamIsUntouchedByAMenuOpenAndClose)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootDialog());
+        runToIdle();
+        auto pattern = [](uint32_t a) { return uint8_t(((a * 11) ^ (a >> 8)) | 0x01); };
+        for (uint32_t a = 0x0800; a <= 0x87FF; ++a) poke(uint16_t(a), pattern(a));
+        auto check = [&](const char *when)
+        {
+            long changed = 0;
+            for (uint32_t a = 0x0800; a <= 0x87FF; ++a) changed += peek(uint16_t(a)) != pattern(a);
+            EXPECT_EQ(changed, 0) << "user RAM bytes changed " << when;
+        };
+        for (int i = 0; i < bar_.count; ++i)
+        {
+            click(titleX(i), bar_.top + 8);
+            ASSERT_NE(peek(MENU_OPEN), 0);
+            check("with a menu open");
+            click(600, 380);
+            ASSERT_EQ(peek(MENU_OPEN), 0);
+            check("after the menu closed");
+        }
+    }
+
+    // Criterion 6: after menus have dropped and closed, File > Dialog still opens and closes
+    // the demo exactly as the dialog tests expect: its bands on spare sets 9-12, each copy
+    // its band's glyphs outside the dialog, the colours under it in the tails, and the close
+    // leaves every plane byte and colour as before -- nothing the menus kept leaks in.
+    TEST_F(MenuSaveTest, ADialogAfterAMenuOpensAndClosesAsTheDialogTestsExpect)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootDialog());
+        scramble();
+        for (int i = 0; i < bar_.count; ++i)
+        {
+            click(titleX(i), bar_.top + 8);
+            ASSERT_NE(peek(MENU_OPEN), 0);
+            click(600, 380);
+            ASSERT_EQ(peek(MENU_OPEN), 0);
+        }
+        runToIdle();
+        const std::vector<uint8_t> font0 = readFont(16);
+        const std::vector<uint8_t> before = planes();
+        const std::vector<uint8_t> under = colours(cx_, cy_, cw_, ch_);
+        ASSERT_NO_FATAL_FAILURE(openFromMenu());
+        const std::vector<int> bands = touched();
+        for (int b = 0; b < 9; ++b)
+        {
+            const auto it = std::find(bands.begin(), bands.end(), b);
+            EXPECT_EQ(peek(uint16_t(BAND_SET + b)), it == bands.end() ? b : kSpareFirst + int(it - bands.begin())) << "band " << b;
+        }
+        const std::vector<uint8_t> font = readFont(16);
+        EXPECT_TRUE(std::equal(font.begin(), font.begin() + 9 * 4096, font0.begin())) << "sets 0-8 changed";
+        long wrong = 0, tail = 0;
+        for (size_t k = 0; k < bands.size(); ++k)
+        {
+            const int b = bands[k], set = kSpareFirst + int(k);
+            for (int g = 0; g < 240; ++g)
+            {
+                const int cy = 3 * b + g / 80, cx = g % 80;
+                if (cx >= cx_ && cx < cx_ + cw_ && cy >= cy_ && cy < cy_ + ch_) continue;
+                for (int r = 0; r < 16; ++r)
+                    wrong += font[size_t(set) * 4096 + size_t(g) * 16 + size_t(r)] != font0[size_t(b) * 4096 + size_t(g) * 16 + size_t(r)];
+            }
+            size_t n = 0;
+            for (int cy = std::max(cy_, 3 * b); cy <= std::min(cy_ + ch_ - 1, 3 * b + 2); ++cy)
+                for (int cx = cx_; cx < cx_ + cw_; ++cx, ++n)
+                    tail += font[size_t(set) * 4096 + kTail + n] != under[size_t(cy - cy_) * size_t(cw_) + size_t(cx - cx_)];
+        }
+        EXPECT_EQ(wrong, 0) << "a copy's glyphs outside the dialog differ from its band's";
+        EXPECT_EQ(tail, 0) << "the tails do not hold the colours under the dialog";
+        for (int y = cy_; y < cy_ + ch_; ++y)
+            for (int x = cx_; x < cx_ + cw_; ++x)
+                ASSERT_EQ(colour(x, y), wantColour(x, y)) << "cell " << x << "," << y;
+        ASSERT_NO_FATAL_FAILURE(clickOk());
+        EXPECT_EQ(peek(DLG_OPEN), 0);
+        const std::vector<uint8_t> after = readFont(16);
+        EXPECT_TRUE(std::equal(after.begin(), after.begin() + 9 * 4096, font0.begin())) << "sets 0-8 changed";
+        EXPECT_EQ(planes(), before);
+        for (int b = 0; b < 9; ++b) EXPECT_EQ(peek(uint16_t(BAND_SET + b)), b);
+    }
 }

@@ -268,7 +268,9 @@ DLG_BUF_SIZE     = 128
 ; block, GLYPH_RAMP, and the copy buffer; zero page
 ; is unchanged ($45-$5A: the dialog reads its table through MENU_PTR and draws through
 ; MAP_* and TXT_PTR, and never runs with a menu table in hand -- the menu closes before
-; an item's routine runs).
+; an item's routine runs). An open drop-down keeps what it covers through the dialog
+; block too (MNU_SAVE: DLG_CX..DLG_NB, DLG_SPARE, DLG_MODE and the copy counters), for
+; the same reason, so it adds no state of its own.
 .assert BAR_X + 16 = BAR_TBL && BAR_CH < DLG_FIRST, error, "dialog state overlaps the menu state"
 .assert DLG_PREV + 16 = DLG_BTNX && DLG_RESULT = DLG_LAST, error, "dialog state block mis-sized"
 .assert DLG_LAST < GLYPH_RAMP, error, "dialog state overlaps GLYPH_RAMP"
@@ -1263,10 +1265,14 @@ GUI_TABLE_RC:
 ; GUI_OPEN_MENU - draw the vertical menu at table A/X (low/high) and make it the open one.
 ; The rectangle is the table's top, bottom, left and right words, rounded outward to the
 ; cell grid (GUI_TABLE_RC), cleared, coloured MENU_ATTR, and its items set one to a row
-; of cells from the top, at the left plus 8: the VERTICAL orientation. A table that is
-; not VERTICAL is refused (carry set, nothing drawn and no state changed); one drawn
-; returns carry clear. The caller closes any open menu first. Closing repaints its cells
-; from the desktop pattern, and redraws the bar if the menu overlapped it.
+; of cells from the top, at the left plus 8: the VERTICAL orientation. Before anything is
+; drawn, what the cells show is saved (MNU_SAVE: their glyphs into spare font sets, their
+; colours into those sets' tails), so the close puts back exactly what was under the
+; menu -- the desktop, a window, anything (ruling 112, option c). A table that is not
+; VERTICAL, or whose cells touch more than DLG_MAX_BANDS bands (one spare set each), is
+; refused (carry set, nothing drawn and no menu state changed); one drawn returns carry
+; clear. The caller closes any open menu first. Closing restores the saved cells, and
+; redraws the bar if the menu overlapped it.
 ; ----------------------------------------------------------------
 GUI_OPEN_MENU:
         STA MENU_PTR
@@ -1276,10 +1282,29 @@ GUI_OPEN_MENU:
         BMI @vert               ; the orientation: a drop-down is VERTICAL
         SEC
         RTS
-@vert:  LDA MENU_PTR
+@vert:  JSR GUI_TABLE_RC
+        LDA RC_Y                ; the bands its cells touch: one spare set each
+        CLC
+        ADC RC_H
+        DEC A
+        JSR GUI_DIV3
+        STX WTMP                ; the last
+        LDA RC_Y
+        JSR GUI_DIV3            ; X = the first
+        TXA
+        EOR #$FF
+        SEC
+        ADC WTMP                ; last - first
+        INC A
+        CMP #DLG_MAX_BANDS + 1
+        BCC @fits
+        RTS                     ; (carry set) more bands than spare sets: refused
+@fits:  STX DLG_B0
+        STA DLG_NB
+        LDA MENU_PTR
         STA MENU_TBL
-        STX MENU_TBL+1
-        JSR GUI_TABLE_RC
+        LDA MENU_PTR+1
+        STA MENU_TBL+1
         LDX #3
 @rc:    LDA RC_X,X
         STA MENU_CX,X
@@ -1295,6 +1320,7 @@ GUI_OPEN_MENU:
         LDA #$FF
         STA MENU_HI
         STA MENU_OPEN
+        JSR MNU_SAVE            ; what the menu will cover, before it is drawn
         JSR GUI_RC_FROM_MENU
         LDA #0
         JSR GUI_RECT_PIXELS
@@ -1334,19 +1360,16 @@ GUI_OPEN_MENU:
 @done:  CLC
         RTS
 
-; GUI_CLOSE_MENU - hide the open drop-down (and unlight its title): its cells go back to
-; the desktop's pattern and colours. A drop-down that overlapped the bar (one not at row
-; 0 can be) took some of the bar's cells with it, so the bar is drawn again from its own
-; table (BAR_TBL): its pixels, titles and colours as GUI_INIT left them. No menu open:
-; nothing. Uses MENU_PTR and the bar's scratch (BAR_I, ITEM_Y, SLOT_X, WTMP) on that path.
+; GUI_CLOSE_MENU - hide the open drop-down (and unlight its title): its cells get back
+; the glyphs and colours MNU_SAVE kept when it opened (MNU_RESTORE), whatever they were.
+; A drop-down that overlapped the bar (one not at row 0 can be) took some of the bar's
+; cells with it, so the bar is drawn again from its own table (BAR_TBL): its pixels,
+; titles and colours as GUI_INIT left them. No menu open: nothing. Uses MENU_PTR and the
+; bar's scratch (BAR_I, ITEM_Y, SLOT_X, WTMP) on that path.
 GUI_CLOSE_MENU:
         LDA MENU_OPEN
         BEQ @out
-        JSR GUI_RC_FROM_MENU
-        LDA #1
-        JSR GUI_RECT_PIXELS
-        LDA #DESK_ATTR
-        JSR GUI_RECT_COLOURS
+        JSR MNU_RESTORE
         LDA BAR_SEL
         BEQ @bar
         DEC A
@@ -1364,6 +1387,70 @@ GUI_CLOSE_MENU:
         LDA #$FF
         STA MENU_HI
 @out:   RTS
+
+; ----------------------------------------------------------------
+; MNU_SAVE / MNU_RESTORE - what an open drop-down covers, kept in the spare font sets
+; (ruling 112, option c). The k-th band the menu's cells touch (DLG_B0, DLG_NB, set by
+; GUI_OPEN_MENU) saves into spare set 9 + k: the covered cells' glyphs at the same glyph
+; codes they have in the band's own set, and their colours in that set's tail (glyphs
+; 240-255), as a dialog does (ruling 83). No band is switched: BAND_SET is never written,
+; and the menu is drawn in place over the live sets. MNU_RESTORE copies both back.
+; They borrow the dialog's machinery and state (DLG_CX..DLG_CH, DLG_B0, DLG_NB,
+; DLG_SPARE, DLG_MODE, the DLG_COLOURS and DLG_COPY_RUN counters, DLG_BUF): a menu and a
+; dialog are never open together (the menu closes before an item's routine runs, and a
+; dialog's open sets all of that state afresh), and nothing else writes it while a menu
+; is open. Font sets 0-8 are written only by the restore, and no user RAM is used.
+; ----------------------------------------------------------------
+MNU_SAVE:
+        LDX #3                  ; the menu's cells, for DLG_COLOURS
+@rc:    LDA MENU_CX,X
+        STA DLG_CX,X
+        DEX
+        BPL @rc
+        LDX DLG_B0              ; each touched band's spare set
+        LDY DLG_NB
+        LDA #SPARE_FIRST
+@sp:    STA DLG_SPARE,X
+        INC A
+        INX
+        DEY
+        BNE @sp
+        STZ DLG_MODE            ; 0: save, live -> spare
+        JSR DLG_COLOURS
+        BRA MNU_GLYPHS
+
+MNU_RESTORE:
+        LDA #$80                ; bit 7: restore, spare -> live
+        STA DLG_MODE
+        JSR DLG_COLOURS
+        ; falls through
+
+; MNU_GLYPHS - copy the menu's cells' glyphs, a cell row at a time, between band X's
+; live set (BAND_SET) and its spare (DLG_SPARE): from the live set when DLG_MODE is 0,
+; back into it when bit 7 is set. A row's cells are one run of glyphs in its band.
+MNU_GLYPHS:
+        LDA MENU_CY
+        STA DLG_ROW
+@row:   LDA DLG_ROW
+        JSR GUI_DIV3            ; X = the band, A = the row in it
+        STX DLG_BAND
+        TAX
+        LDA ROW_OFFSET,X
+        CLC
+        ADC MENU_CX
+        STA DLG_SPAN            ; the run: the row's first covered glyph
+        LDA MENU_CW
+        STA DLG_LEFT            ;   and its width
+        LDA DLG_MODE
+        ASL                     ; C = bit 7: the direction
+        JSR DLG_COPY_RUN
+        INC DLG_ROW
+        LDA MENU_CY
+        CLC
+        ADC MENU_CH
+        CMP DLG_ROW
+        BNE @row
+        RTS
 
 ; GUI_MENU_HITS_BAR - C set if the open drop-down's cells (MENU_CX..MENU_CH) share a cell
 ; with the bar's (BAR_CX..BAR_CH): on each axis, each starts before the other ends.
@@ -2076,6 +2163,14 @@ DLG_COPY_TO:
         BNE @run
         RTS                     ; an empty run (the dialog at a band's edge)
 @run:   STA DLG_LEFT
+        CLC                     ; shown set -> spare
+        ; falls through
+
+; DLG_COPY_RUN - copy DLG_LEFT (not 0) glyphs from DLG_SPAN of band DLG_BAND: carry
+; clear, from its shown set (BAND_SET) into its spare (DLG_SPARE); carry set, from the
+; spare back into the shown set (MNU_RESTORE).
+DLG_COPY_RUN:
+        PHP
         LDA DLG_SPAN            ; glyph g of a set: font byte index set * 4096 + g * 16
         ASL
         ASL
@@ -2104,7 +2199,14 @@ DLG_COPY_TO:
         ASL
         ORA DLG_SRC+1
         STA DLG_SRC+1
-@chunk: LDY DLG_LEFT            ; Y = this chunk's glyphs: all that are left, at most 8
+        PLP
+        BCC DLG_COPY_CHUNK
+        LDA DLG_SRC+1           ; the other way: the spare is the source
+        LDX DLG_DST+1
+        STA DLG_DST+1
+        STX DLG_SRC+1
+DLG_COPY_CHUNK:
+        LDY DLG_LEFT            ; Y = this chunk's glyphs: all that are left, at most 8
         CPY #DLG_BUF_GLYPHS + 1
         BCC @n
         LDY #DLG_BUF_GLYPHS
@@ -2141,7 +2243,7 @@ DLG_COPY_TO:
         SEC
         ADC DLG_LEFT
         STA DLG_LEFT
-        BNE @chunk
+        BNE DLG_COPY_CHUNK
         RTS
 
 DLG_RD: JMP (DLG_RD_TAB,X)
