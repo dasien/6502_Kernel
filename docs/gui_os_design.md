@@ -1293,6 +1293,7 @@ interrupts masked: a nested `DEX`/`BNE` delay measures 5,067 cycles against 5,06
 | Close a dialog (320x160) over the overlay, after bd_6502kern-417 (unchanged code) | about 1 frame | 100 ms | 100 ms | 9,981 to 68,315 cycles = 2.50 to 17.08 ms (0.15 to 1.02 frames) | met |
 | A 40-character line of proportional text | 16 ms | 50 ms | 50 ms | 104,990 to 105,267 cycles = 26.25 to 26.32 ms (1.58 frames) | met |
 | Full-screen redraw (repaint the desktop) | 112 ms | 500 ms | 1 s | 457,604 to 457,767 cycles = 114.40 to 114.44 ms (6.87 frames) | met |
+| DESK's entry to the directory window fully drawn, 24-entry root, slice 4, bd_6502kern-ij5 (font load, desktop, bar, pointer, bands, then the enumerate pass, the window and 24 icons with labels and the count) | none (ruling 112 set the budget at the full-redraw row's) | 500 ms | 1 s | 1,970,580 to 1,971,682 cycles = 492.64 to 492.92 ms (29.6 frames) | met |
 | The nine-band split, as CPU per frame | 1.4% | 5% | 10% | 1,025 to 1,027 cycles a frame = 1.54% of 66,667 | met |
 | Late band switches, idle, with no sound playing | none expected | 0 in 10 s | any repeatable visible glitch | 0 late of 24,000 switches in 3,000 frames (5 runs of 600 frames, 50 s) | met |
 | Late band switches, with a beep or chime playing | an occasional single line | rare, one line | a glitch visible on every sound | 0 of 50 sounds had a late switch (25 beeps, 25 chimes); most lines any switch was late: 0 | met |
@@ -1325,6 +1326,23 @@ STA DLG_BUF+k`, then `LDA DLG_BUF+k / STA port`, 8 cycles a byte each way agains
 entered part-way in for a run that is not a whole 128-byte chunk; the buffer is still 128 bytes. The 2tl tests of the
 restore on close pass unchanged. On d7c's head the open measured 717,308 to 775,642 cycles = 179.33 to 193.91 ms (97%
 of the budget); now 442,317 to 500,650 cycles = 110.58 to 125.16 ms (63%), by the same test. The close is unchanged.
+
+**The slice 4 row (the directory window).** Measured in DESK by
+`WindowTest.DeskEntryToTheWindowDrawnFitsTheFullRedrawBudget` (`tests/test_gui_desk.cpp`, bd_6502kern-ij5): from the
+module's entry (`$B000`) to `GUI_IDLE`, for a root of 24 entries (DESK.PRG, 22 files named like `NAME00.DAT` and
+the SYSTEM drawer), 8 runs each started a different eighth of the way into a frame, with the jiffy IRQ running
+throughout and the nine-band split from `GUI_INIT`'s install on (the window is drawn over the running bands). The
+parts, measured once each from the idle loop: the font load about 411,000 cycles, the enumerate pass about 173,000 (the
+DOS rereads the directory sector for every entry), the window's frame about 179,000 and the 24 icons, labels and count
+about 1,013,000 (the labels' proportional text is most of it). The first build measured 669 ms, over the budget, so
+three shared routines were made faster without changing what they draw: `GUI_PAINT_DESKTOP` and the pattern and clear
+paths of `GUI_RECT_PIXELS` write a cell's 16 bytes unrolled (the pattern from `PAT_BUF`); `GUI_GLYPH` reads the one or
+two cells under a glyph into a buffer, merges the 16 rows there and writes them back, one seek a cell each way instead
+of two a row; and `GUI_INIT` paints the desktop only around the window (`GUI_PAINT_AROUND`), whose cells the window
+clears anyway. By the existing tests, a full desktop repaint is now 275,620 cycles = 68.91 ms (was 114 ms here, and
+567,000 cycles in DESK with the bands running) and the 40-character line 150,522 cycles = 37.63 ms (167,711 = 41.93 ms
+on this branch's base, with the bands running). The margin is small (7 ms): labels longer than the test's 10
+characters, or a slower enumerate, would pass the 500 ms budget before the 1 s failure line.
 
 **The largest dialog whose colour writes fit the blanking lines.** The open writes the dialog's colours just after
 it switches the bands, and the close restores them just after it switches back; both start at line 400 and must end
