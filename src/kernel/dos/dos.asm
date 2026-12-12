@@ -344,8 +344,11 @@ DOS_SIGNATURE:
 ;   1.26 DOS_WARM unmaps the module window (MODULE_BANK = 0), so a program
 ;        that exits through it while a bank (the desktop's) is mapped does
 ;        not leave GUI ROM in $B000-$EFFF for the next program
+;   1.27 FS_CHDIR ($AF24): a program enters a root drawer by name, or returns
+;        to root with an empty name, without the shell's argument parsing
+;        or its newline
 DOS_VERSION:
-    .BYTE $01, $1A                      ; version 1.26 (major, minor)
+    .BYTE $01, $1B                      ; version 1.27 (major, minor)
 
 ; ================================================================
 ; DOS SHELL (CCP) - the MFC/OS front door
@@ -3897,6 +3900,42 @@ _DOS_DIR_FIND_EXISTING:
     SEC
     RTS
 
+; _FS_CHDIR - change the current drawer. In: A/X = NUL-terminated name. An empty
+; name returns to root. Drawers are one level deep and resolve in root.
+; Out: carry clear changed; carry set = not mounted, not found or not a drawer,
+; with DOS_CWD_CLUS and DOS_CWD_NAME untouched. Prints nothing.
+_FS_CHDIR:
+    STA DOS_PTR
+    STX DOS_PTR+1
+    LDA (DOS_PTR)
+    BNE @named
+    STZ DOS_CWD_CLUS                    ; empty name: back to root
+    STZ DOS_CWD_CLUS+1
+    STZ DOS_CWD_NAME
+    CLC
+    RTS
+@named:
+    JSR _FS_ENSURE_MOUNT
+    BCS @err
+    JSR _DOS_PARSE_NAME83
+    STZ DOS_TGT_CLUS                    ; find the drawer in root
+    STZ DOS_TGT_CLUS+1
+    JSR _DOS_DIR_FIND_EXISTING
+    BCS @err
+    LDA DOS_ENTRY+DIR_ATTR
+    AND #ATTR_DIRECTORY
+    BEQ @err                            ; exists but is a file
+    LDA DOS_ENTRY+DIR_CLUSTER_LO
+    STA DOS_CWD_CLUS
+    LDA DOS_ENTRY+DIR_CLUSTER_LO+1
+    STA DOS_CWD_CLUS+1
+    JSR _DOS_SET_CWD_NAME
+    CLC
+    RTS
+@err:
+    SEC
+    RTS
+
 ; _FS_RENAME - rename a file. In: A/X = old name ptr, DOS_PTR2 = new name ptr.
 ; Out: carry clear renamed; carry set if old not found / not mounted.
 _FS_RENAME:
@@ -4700,3 +4739,4 @@ BLK_WRITE_SECTOR: JMP _BLK_WRITE_SECTOR  ; $AF18
 FS_DELETE:        JMP _FS_DELETE         ; $AF1B
 DOS_WARM:         JMP _DOS_WARM          ; $AF1E - re-enter the shell (no banner)
 FS_RENAME:        JMP _FS_RENAME         ; $AF21 - A/X = old, DOS_PTR2 = new
+FS_CHDIR:         JMP _FS_CHDIR          ; $AF24 - A/X = drawer name; "" = root

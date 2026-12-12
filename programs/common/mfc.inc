@@ -70,7 +70,7 @@ CELL_H             = $02F3      ;   height in rows
 GUI_RETURN         = $02F4      ; non-zero: quitting relaunches the desktop
 PTR_SHOWN          = $01        ; PTR_FLAGS: the pointer is shown
 
-; ---- DOS ABI, $AF00-$AF23 --------------------------------------------------
+; ---- DOS ABI, $AF00-$AF26 --------------------------------------------------
 ; The FS_ entries report failure in carry and leave X undefined.
 DOS_COLD           = $AF00      ; shell cold entry
 FS_OPEN            = $AF03      ; A/X = name ptr, Y = mode (0 read, 1 write)
@@ -84,8 +84,16 @@ BLK_WRITE_SECTOR   = $AF18
 FS_DELETE          = $AF1B
 DOS_WARM           = $AF1E      ; re-enter the shell, no banner: how a .PRG exits
 FS_RENAME          = $AF21      ; A/X = old name, DOS_PTR2 = new
+FS_CHDIR           = $AF24      ; A/X = drawer name (in root); empty name = root. C set = failed
 
 DOS_ENTRY          = $0320      ; 32-byte current directory entry (name = first 11)
+DOS_CWD_NAME       = $036A      ; 9 bytes: current drawer's name, NUL-terminated; first byte 0 = root
+
+; DOS_ENTRY field offsets
+DIR_NAME           = $00        ; 11 bytes: 8.3 name, space padded
+DIR_ATTR           = $0B        ; attribute byte
+DIR_SIZE           = $1C        ; 4 bytes: file size, little-endian
+ATTR_DIRECTORY     = $10        ; DIR_ATTR bit: a drawer
 
 ; ---- PIA -------------------------------------------------------------------
 ; Which control keys are held RIGHT NOW. Distinct from the keystroke buffer at
