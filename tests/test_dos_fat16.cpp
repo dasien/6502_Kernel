@@ -23,6 +23,7 @@
 #include "computer/Computer6502.h"
 #include "computer/CPU6502.h"
 #include "computer/Memory.h"
+#include "computer/VIC.h"
 #include "support/fat16_image.h"
 
 using Computer::BlockDevice;
@@ -43,6 +44,9 @@ constexpr uint16_t kFsDirFirst = 0xAF0F;
 constexpr uint16_t kFsDirNext = 0xAF12;
 constexpr uint16_t kFsDelete = 0xAF1B;
 constexpr uint16_t kFsRename = 0xAF21;
+constexpr uint16_t kFsChdir = 0xAF24;
+constexpr uint16_t kDosCwdClus = 0x0368;
+constexpr uint16_t kDosCwdName = 0x036A; // 9 bytes, NUL-terminated
 
 // DOS second name pointer (FS_RENAME new name).
 constexpr uint16_t kDosPtr2 = 0x003E;
@@ -1047,6 +1051,128 @@ TEST_F(DosFat16Test, CloseAfterFailedOpenLeavesPreviousFileAlone) {
     std::vector<uint8_t> out;
     ASSERT_TRUE(openReadClose("LAST.TXT", out));
     EXPECT_EQ(out, std::vector<uint8_t>(30, 'L'));
+}
+
+// ---- FS_CHDIR ($AF24) -------------------------------------------------------
+
+class DosChdirTest : public DosFat16Test {
+protected:
+    void SetUp() override {
+        DosFat16Test::SetUp();
+        writeImage({
+            {"ROOT.TXT", std::vector<uint8_t>(10, 'R')},
+            {"ONE.TXT", std::vector<uint8_t>(20, '1'), "GAMES"},
+            {"TWO.TXT", std::vector<uint8_t>(30, '2'), "GAMES"},
+        });
+    }
+
+    // Call FS_CHDIR with a NUL-terminated name; returns carry.
+    bool chdir(const std::string &name) {
+        for (size_t i = 0; i < name.size(); ++i)
+            mem_->write(kNameAddr + i, static_cast<uint8_t>(name[i]));
+        mem_->write(kNameAddr + name.size(), 0);
+        bool carry = true;
+        EXPECT_TRUE(callRoutine(kFsChdir, carry, kNameAddr & 0xFF, kNameAddr >> 8));
+        return carry;
+    }
+
+    uint16_t cwdClus() { return mem_->read(kDosCwdClus) | (mem_->read(kDosCwdClus + 1) << 8); }
+    std::string cwdName() {
+        std::string n;
+        for (int i = 0; i < 9; ++i) {
+            const uint8_t c = mem_->read(kDosCwdName + i);
+            if (!c) return n;
+            n.push_back(static_cast<char>(c));
+        }
+        return n + "<unterminated>";
+    }
+    std::array<uint8_t, 9> cwdBytes() {
+        std::array<uint8_t, 9> b{};
+        for (int i = 0; i < 9; ++i) b[i] = mem_->read(kDosCwdName + i);
+        return b;
+    }
+    std::vector<uint8_t> screen() {
+        std::vector<uint8_t> v;
+        auto *vic = computer.getVideoChip();
+        for (uint16_t y = 0; y < 25; ++y)
+            for (uint16_t x = 0; x < 80; ++x) {
+                v.push_back(vic->getCharacterAt(x, y));
+                v.push_back(vic->getColorAt(x, y));
+            }
+        return v;
+    }
+    uint16_t imageDrawerCluster() {
+        const mfcdos_test::Fat16ImageReader reader(readImageFile());
+        mfcdos_test::Fat16ImageReader::Entry e{};
+        EXPECT_TRUE(reader.find("GAMES", e));
+        EXPECT_TRUE(e.attr & 0x10);
+        return e.firstCluster;
+    }
+};
+
+TEST_F(DosChdirTest, EntersARootDrawerByName) {
+    EXPECT_FALSE(chdir("GAMES"));
+    EXPECT_EQ(cwdClus(), imageDrawerCluster());
+    EXPECT_NE(cwdClus(), 0);
+    EXPECT_EQ(cwdName(), "GAMES");
+}
+
+TEST_F(DosChdirTest, EmptyNameReturnsToRoot) {
+    ASSERT_FALSE(chdir("GAMES"));
+    ASSERT_NE(cwdClus(), 0);
+    EXPECT_FALSE(chdir(""));
+    EXPECT_EQ(cwdClus(), 0);
+    EXPECT_EQ(mem_->read(kDosCwdName), 0);
+}
+
+TEST_F(DosChdirTest, MissingNameFailsAndLeavesTheDrawerAlone) {
+    ASSERT_FALSE(chdir("GAMES"));
+    const uint16_t clus = cwdClus();
+    const auto name = cwdBytes();
+    EXPECT_TRUE(chdir("NOPE"));
+    EXPECT_EQ(cwdClus(), clus);
+    EXPECT_EQ(cwdBytes(), name);
+}
+
+TEST_F(DosChdirTest, PlainFileFailsAndLeavesTheDrawerAlone) {
+    ASSERT_FALSE(chdir("GAMES"));
+    const uint16_t clus = cwdClus();
+    const auto name = cwdBytes();
+    EXPECT_TRUE(chdir("ROOT.TXT"));
+    EXPECT_EQ(cwdClus(), clus);
+    EXPECT_EQ(cwdBytes(), name);
+}
+
+TEST_F(DosChdirTest, FailureFromRootLeavesRootAlone) {
+    EXPECT_TRUE(chdir("NOPE"));
+    EXPECT_TRUE(chdir("ROOT.TXT"));
+    EXPECT_EQ(cwdClus(), 0);
+    EXPECT_EQ(mem_->read(kDosCwdName), 0);
+}
+
+TEST_F(DosChdirTest, EnumerationFollowsTheCurrentDrawer) {
+    auto names = [](const std::vector<DirEntry> &v) {
+        std::vector<std::string> n;
+        for (const auto &e : v)
+            if (e.name != "." && e.name != "..") n.push_back(e.name);
+        std::sort(n.begin(), n.end());
+        return n;
+    };
+    EXPECT_EQ(names(enumerate()), (std::vector<std::string>{"GAMES", "ROOT.TXT"}));
+    ASSERT_FALSE(chdir("GAMES"));
+    EXPECT_EQ(names(enumerate()), (std::vector<std::string>{"ONE.TXT", "TWO.TXT"}));
+    ASSERT_FALSE(chdir(""));
+    EXPECT_EQ(names(enumerate()), (std::vector<std::string>{"GAMES", "ROOT.TXT"}));
+}
+
+TEST_F(DosChdirTest, PrintsNothing) {
+    const auto before = screen();
+    EXPECT_FALSE(chdir("GAMES"));
+    EXPECT_EQ(screen(), before);
+    EXPECT_FALSE(chdir(""));
+    EXPECT_EQ(screen(), before);
+    EXPECT_TRUE(chdir("NOPE"));
+    EXPECT_EQ(screen(), before);
 }
 
 } // namespace

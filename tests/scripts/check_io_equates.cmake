@@ -101,4 +101,40 @@ if(_compared LESS 20)
         "few to be the real overlap -- this check has stopped checking anything.")
 endif()
 
+# The DOS jump-table slots are labels, not equates, so the comparison above never
+# sees them. Each slot is one three-byte JMP from $AF00, in order, so a slot's
+# address is its position in the DOSJUMP segment; every such name mfc.inc also
+# states must match.
+# file(READ) not file(STRINGS): the DOS's long comments carry [ ] and ; that
+# STRINGS folds into a few giant list elements.
+file(READ "${DOS_ASM}" _dtext)
+string(FIND "${_dtext}" ".segment \"DOSJUMP\"" _js)
+set(_slot 0)
+set(_slots_checked 0)
+set(_jbad "")
+if(_js GREATER -1)
+    string(SUBSTRING "${_dtext}" ${_js} -1 _jtext)
+    string(REGEX MATCHALL "\n[A-Z_0-9]+:[ \t]*JMP " _jslots "${_jtext}")
+    foreach(_m IN LISTS _jslots)
+        string(REGEX REPLACE "^\n([A-Z_0-9]+):.*$" "\\1" _n "${_m}")
+        math(EXPR _hex "0xAF00 + 3 * ${_slot}" OUTPUT_FORMAT HEXADECIMAL)
+        string(SUBSTRING "${_hex}" 2 -1 _hex)
+        string(TOUPPER "${_hex}" _hex)
+        math(EXPR _slot "${_slot} + 1")
+        if(_n IN_LIST MI_NAMES)
+            math(EXPR _slots_checked "${_slots_checked} + 1")
+            if(NOT MI_${_n} STREQUAL _hex)
+                list(APPEND _jbad "${_n}: dos.asm slot is $${_hex}, mfc.inc says $${MI_${_n}}")
+            endif()
+        endif()
+    endforeach()
+endif()
+if(_jbad)
+    string(REPLACE ";" "\n  " _jr "${_jbad}")
+    message(FATAL_ERROR "the DOS jump-table addresses disagree:\n  ${_jr}")
+endif()
+if(_slots_checked LESS 5)
+    message(FATAL_ERROR "only ${_slots_checked} DOS jump slots matched mfc.inc -- this check has stopped checking them.")
+endif()
+
 message(STATUS "I/O equates agree across all ${_compared} shared names")

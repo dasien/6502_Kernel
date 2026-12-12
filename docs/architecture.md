@@ -645,6 +645,7 @@ undefined (`mfc.inc`, the comment above the table). Only one file is open at a t
 | `$AF1B` | `FS_DELETE` | A/X = name pointer | C set = not mounted or not found |
 | `$AF1E` | `DOS_WARM` | none | re-enter the shell without the banner; does not return |
 | `$AF21` | `FS_RENAME` | A/X = old name, `DOS_PTR2` (`$3E-$3F`) = new name | C set = old name not found or not mounted |
+| `$AF24` | `FS_CHDIR` | A/X = drawer name (resolved in root); empty name = root | C clear = changed `DOS_CWD_CLUS`/`DOS_CWD_NAME`; C set = not mounted, not found or not a drawer (state unchanged); prints nothing |
 
 `DOS_ENTRY` (the 32-byte current directory entry, name in the first 11 bytes) and
 `DOS_CWD_NAME` (9 bytes, the current drawer's name) are DOS variables in `dos.asm`, not
