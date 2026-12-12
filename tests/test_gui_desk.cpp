@@ -119,9 +119,25 @@ namespace
         return (font[size_t(band) * 4096 + size_t(glyph) * 16 + size_t(y % 16)] >> (7 - x % 8)) & 1;
     }
 
+    // DESK's directory window (slice 4, src/kernel/gui/gui.asm "The directory window"):
+    // cells 2-77 by rows 2-21, its title row and body in colours of their own.
+    constexpr int kWinCx = 2, kWinCy = 2, kWinCw = 76, kWinCh = 20;
+    constexpr uint8_t kWinAttr = 0xF0, kWinTitleAttr = 0x1F;
+    constexpr bool inWindow(int cx, int cy)
+    {
+        return cx >= kWinCx && cx < kWinCx + kWinCw && cy >= kWinCy && cy < kWinCy + kWinCh;
+    }
+
     constexpr uint16_t TXT_PTR = 0x54;
     constexpr uint16_t kStringAt = 0x7F00;    // user RAM, clear of the font at $7000
     constexpr uint8_t kBarAttr = 0x70;
+
+    // A cell's colour with DESK at rest: the bar's on row 0, the window's in its cells
+    // (since slice 4 DESK starts with the directory window open), the desktop's elsewhere.
+    constexpr int restColour(int cx, int cy)
+    {
+        return inWindow(cx, cy) ? (cy == kWinCy ? kWinTitleAttr : kWinAttr) : cy == 0 ? kBarAttr : kDeskAttr;
+    }
 
     class DeskTest : public ::testing::Test
     {
@@ -138,11 +154,16 @@ namespace
         }
 
         // Boot to the ] prompt from a disk that holds DESK.PRG.
-        void boot(bool withFont = true)
+        void boot(bool withFont = true) { bootFiles({}, withFont); }
+
+        // As boot(), with `more` after DESK.PRG (root files first, in this order, then
+        // the drawers, SYSTEM first: the image builder's directory order).
+        void bootFiles(const std::vector<Fat16File> &more, bool withFont = true)
         {
             image_ = (std::filesystem::temp_directory_path() / "mfc_desk_test.img").string();
             std::vector<Fat16File> files = {{"DESK.PRG", deskPrg_, ""}};
             if (withFont) files.push_back({"DESK.FNT", readFile(DESK_FNT_PATH), "SYSTEM"});
+            files.insert(files.end(), more.begin(), more.end());
             const std::vector<uint8_t> img = Fat16ImageBuilder::build(files);
             std::ofstream f(image_, std::ios::binary | std::ios::trunc);
             f.write(reinterpret_cast<const char *>(img.data()),
@@ -576,17 +597,19 @@ namespace
                 ASSERT_EQ(box_.getVideoChip()->getCharacterAt(uint16_t(cx), uint16_t(cy)),
                           (cy % 3) * 80 + cx) << "glyph at " << cx << "," << cy;
                 ASSERT_EQ(box_.getVideoChip()->getColorAt(uint16_t(cx), uint16_t(cy)),
-                          cy == 0 ? kBarAttr : kDeskAttr)
+                          restColour(cx, cy))
                     << "colour at " << cx << "," << cy;
             }
 
-        // The font sets: every pixel of the 640x400 plane is the pattern.
+        // The font sets: every pixel of the 640x400 plane is the pattern, but the directory
+        // window's (slice 4; WindowTest checks those).
         const std::vector<uint8_t> font = readFont(9);
         long wrong = 0;
         for (int y = 16; y < 400; ++y)          // below the menu bar (cell row 0)
             for (int x = 0; x < 640; ++x)
             {
                 const int cx = x / 8, cy = y / 16, band = cy / 3;
+                if (inWindow(cx, cy)) continue;
                 const int glyph = (cy % 3) * 80 + cx;
                 const uint8_t byte = font[size_t(band) * 4096 + size_t(glyph) * 16 + size_t(y % 16)];
                 const int bit = 7 - (x % 8);
@@ -1229,7 +1252,7 @@ namespace
         for (int cy = 1; cy < 25; ++cy)
             for (int cx = 0; cx < 80; ++cx)
                 if (!(cx >= cx0 && cx < cx0 + cw && cy >= cy0 && cy < cy0 + ch))
-                    ASSERT_EQ(colour(cx, cy), kDeskAttr) << cx << "," << cy;
+                    ASSERT_EQ(colour(cx, cy), restColour(cx, cy)) << cx << "," << cy;
         // Glyph codes never change.
         const std::vector<uint8_t> after = planes();
         for (size_t i = 9 * 4096; i < after.size(); i += 2)
@@ -1249,7 +1272,7 @@ namespace
                     << "item " << k << " with item " << lit << " lit";
             // And nothing outside the menu's rows and the open title changed.
             for (int cy = file_.count + cy0; cy < 25; ++cy)
-                for (int cx = 0; cx < 80; ++cx) ASSERT_EQ(colour(cx, cy), kDeskAttr);
+                for (int cx = 0; cx < 80; ++cx) ASSERT_EQ(colour(cx, cy), restColour(cx, cy));
         };
         check(-1);
         moveTo(file_.left + 20, file_.top + 5);
@@ -1329,7 +1352,7 @@ namespace
         for (int cy = 0; cy < 25; ++cy)
             for (int cx = 0; cx < 80; ++cx)
                 if (!(cx >= 1 && cx <= 16 && cy >= 1 && cy <= 4))
-                    ASSERT_EQ(colour(cx, cy), cy == 0 ? kBarAttr : kDeskAttr) << cx << "," << cy;
+                    ASSERT_EQ(colour(cx, cy), restColour(cx, cy)) << cx << "," << cy;
         Menu m{};
         m.items = {{"One", 0, 0}, {"Two", 0, 0}, {"Three", 0, 0}, {"Four", 0, 0}};
         expectMenuPixels(m, 1, 1, 16, 4);
@@ -2225,7 +2248,7 @@ namespace
         for (int cy = 0; cy < 25; ++cy)
             for (int cx = 0; cx < 80; ++cx)
             {
-                int want = cy == 0 ? kBarAttr : kDeskAttr;
+                int want = restColour(cx, cy);
                 if (cx >= 1 && cx <= 41 && cy >= 1 && cy <= 10)
                     want = cy == 1 ? kDlgTitleAttr : (cy == 7 && cx >= 3 && cx < 11) ? kDlgButtonAttr : kDlgAttr;
                 ASSERT_EQ(colour(cx, cy), want) << "cell " << cx << "," << cy;
@@ -2524,7 +2547,10 @@ namespace
         for (int b = 0; b < 9; ++b) EXPECT_EQ(peek(uint16_t(BAND_SET + b)), b) << "band " << b;
         // The pointer is a sprite, and the File menu repaints exactly what it covered, so
         // every font byte and colour is as it was before the keyboard pointer moved.
-        EXPECT_EQ(colours(cx_, cy_, cw_, ch_), std::vector<uint8_t>(size_t(cw_) * size_t(ch_), uint8_t(kDeskAttr)));
+        std::vector<uint8_t> rest;
+        for (int y = cy_; y < cy_ + ch_; ++y)
+            for (int x = cx_; x < cx_ + cw_; ++x) rest.push_back(uint8_t(restColour(x, y)));
+        EXPECT_EQ(colours(cx_, cy_, cw_, ch_), rest);
         EXPECT_EQ(planes(), before) << "font bytes or colours not restored after a keyboard-pointer Cancel";
     }
 
@@ -3382,5 +3408,398 @@ namespace
         EXPECT_TRUE(std::equal(after.begin(), after.begin() + 9 * 4096, font0.begin())) << "sets 0-8 changed";
         EXPECT_EQ(planes(), before);
         for (int b = 0; b < 9; ++b) EXPECT_EQ(peek(uint16_t(BAND_SET + b)), b);
+    }
+
+    // ---- the directory window (GUI slice 4, bd_6502kern-ij5) ---------------------
+
+    class WindowTest : public DialogTest
+    {
+    protected:
+        // The slots' layout (src/kernel/gui/gui.asm, "The directory window").
+        static constexpr int kSlotCols = 6, kSlotW = 12, kSlotH = 4, kSlotDx = 2, kSlotDy = 3, kIconDx = 5;
+        static constexpr uint16_t WIN_N = 0x04DE, WIN_REC = 0x0680;
+
+        enum Kind { kProgram, kText, kBasic, kFile, kFolder };
+        struct Entry { std::string name; bool drawer; };
+
+        static std::vector<uint8_t> blob(size_t n) { return std::vector<uint8_t>(n, 0x42); }
+
+        // Boot from DESK.PRG + SYSTEM/DESK.FNT + `more`, type `before` at the prompt (each
+        // command ends in \r), then `run` to start DESK, and run it to its idle loop.
+        void bootWindow(const std::vector<Fat16File> &more, const std::vector<std::string> &before = {},
+                        const std::string &run = "DESK\r")
+        {
+            ASSERT_NO_FATAL_FAILURE(bootFiles(more));
+            box_.getMouse()->setSourceAttached(true);
+            for (const std::string &cmd : before) type(cmd);
+            type(run);
+            ASSERT_EQ(bank(), 2) << screen();
+            ASSERT_NO_FATAL_FAILURE(startClock());
+            ASSERT_NO_FATAL_FAILURE(runToIdle());
+            runFrames(3);
+            const std::vector<uint8_t> rom = readFile(GUI_ROM_PATH);
+            bar_ = readMenu(rom, labels_.at("MENU_TAB"));
+            file_ = readMenu(rom, labels_.at("FILE_MENU"));
+            edit_ = readMenu(rom, labels_.at("EDIT_MENU"));
+            ASSERT_TRUE(font_.load());
+            dlgIdle_ = labels_.at("GUI_DLG_IDLE");
+        }
+
+        static Kind kindOf(const Entry &e)
+        {
+            if (e.drawer) return kFolder;
+            const size_t dot = e.name.find('.');
+            const std::string ext = dot == std::string::npos ? "" : e.name.substr(dot + 1);
+            return ext == "PRG" ? kProgram : ext == "TXT" ? kText : ext == "BAS" ? kBasic : kFile;
+        }
+        std::vector<uint8_t> romIcon(Kind k)
+        {
+            static const char *names[] = {"ICON_PRG", "ICON_TXT", "ICON_BAS", "ICON_FILE", "ICON_FOLDER"};
+            const std::vector<uint8_t> rom = readFile(GUI_ROM_PATH);
+            const size_t at = labels_.at(names[k]) - 0xB000u;
+            return std::vector<uint8_t>(rom.begin() + long(at), rom.begin() + long(at) + 64);
+        }
+        // A cell's 16 glyph bytes out of font sets 0-8.
+        static const uint8_t *cellBytes(const std::vector<uint8_t> &font9, int cx, int cy)
+        {
+            return &font9[size_t(cy / 3) * 4096 + size_t((cy % 3) * 80 + cx) * 16];
+        }
+        std::vector<uint8_t> iconAt(const std::vector<uint8_t> &font9, int cx, int cy)
+        {
+            std::vector<uint8_t> out;
+            for (const auto &c : {std::pair{cx, cy}, std::pair{cx + 1, cy}, std::pair{cx, cy + 1}, std::pair{cx + 1, cy + 1}})
+                out.insert(out.end(), cellBytes(font9, c.first, c.second), cellBytes(font9, c.first, c.second) + 16);
+            return out;
+        }
+        int textWidth(const std::string &s)
+        {
+            int w = 0;
+            for (char c : s) w += font_.width(c);
+            return w;
+        }
+        static int slotX(int k) { return kWinCx + kSlotDx + (k % kSlotCols) * kSlotW; }
+        static int slotY(int k) { return kWinCy + kSlotDy + (k / kSlotCols) * kSlotH; }
+        int labelPen(int k, const std::string &s) { return slotX(k) * 8 + std::max(0, kSlotW * 8 - textWidth(s)) / 2; }
+        static std::string countText(int n) { return std::to_string(n) + (n == 1 ? " item" : " items"); }
+
+        // GUI_TEXT's rendering of s at pen (x, cell row y) into a 640x400 bitmap: each
+        // glyph's first min(width, 8) columns replace what was there.
+        void render(std::vector<uint8_t> &bmp, const std::string &s, int x, int cy)
+        {
+            for (char c : s)
+            {
+                const int cols = std::min(font_.width(c), 8);
+                for (int row = 0; row < 16; ++row)
+                    for (int col = 0; col < cols; ++col)
+                        if (x + col < 640) bmp[size_t(cy * 16 + row) * 640 + size_t(x + col)] = uint8_t(font_.bit(c, col, row));
+                x += font_.width(c);
+            }
+        }
+
+        // The whole screen against the window DESK should show for `entries` (in directory
+        // order, at most 24 shown) under `title`: every cell's colour, every pixel inside the
+        // window (background, the title, the count, the icons from the ROM and the labels),
+        // and the desktop pattern and bar outside it, untouched.
+        void expectWindow(const std::vector<Entry> &entries, const std::string &title, int count)
+        {
+            ASSERT_NO_FATAL_FAILURE(runToIdle());
+            EXPECT_EQ(peek(WIN_N), count) << "records held";
+            for (int cy = 0; cy < 25; ++cy)
+                for (int cx = 0; cx < 80; ++cx)
+                {
+                    const bool in = cx >= kWinCx && cx < kWinCx + kWinCw && cy >= kWinCy && cy < kWinCy + kWinCh;
+                    const int want = !in ? (cy == 0 ? kBarAttr : kDeskAttr) : cy == kWinCy ? kWinTitleAttr : kWinAttr;
+                    ASSERT_EQ(colour(cx, cy), want) << "colour of cell " << cx << "," << cy;
+                    ASSERT_EQ(want, restColour(cx, cy));
+                    ASSERT_EQ(box_.getVideoChip()->getCharacterAt(uint16_t(cx), uint16_t(cy)), (cy % 3) * 80 + cx);
+                }
+            const std::vector<uint8_t> font = readFont(9);
+            // The icons: each entry's 64 glyph bytes are its kind's default.
+            const int shown = std::min<int>(int(entries.size()), 24);
+            for (int k = 0; k < shown; ++k)
+                EXPECT_EQ(iconAt(font, slotX(k) + kIconDx, slotY(k)), romIcon(kindOf(entries[size_t(k)])))
+                    << "icon of entry " << k << " (" << entries[size_t(k)].name << ")";
+            // Every pixel of the window, and the ones outside it.
+            std::vector<uint8_t> want(size_t(640) * 400, 0);
+            render(want, title, (kWinCx + 3) * 8, kWinCy);
+            render(want, countText(count), (kWinCx + 1) * 8, kWinCy + 1);
+            for (int k = 0; k < shown; ++k)
+            {
+                const std::vector<uint8_t> icon = romIcon(kindOf(entries[size_t(k)]));
+                for (int q = 0; q < 4; ++q)
+                    for (int r = 0; r < 16; ++r)
+                        for (int b = 0; b < 8; ++b)
+                        {
+                            const int x = (slotX(k) + kIconDx + q % 2) * 8 + b, y = (slotY(k) + q / 2) * 16 + r;
+                            want[size_t(y) * 640 + size_t(x)] = uint8_t((icon[size_t(q * 16 + r)] >> (7 - b)) & 1);
+                        }
+                render(want, entries[size_t(k)].name, labelPen(k, entries[size_t(k)].name), slotY(k) + 2);
+            }
+            long wrongIn = 0, wrongOut = 0;
+            for (int y = 0; y < 400; ++y)
+                for (int x = 0; x < 640; ++x)
+                {
+                    const int got = planePixel(font, x, y);
+                    const bool in = x >= kWinCx * 8 && x < (kWinCx + kWinCw) * 8 && y >= kWinCy * 16 && y < (kWinCy + kWinCh) * 16;
+                    if (in)
+                    {
+                        if (got != want[size_t(y) * 640 + size_t(x)] && wrongIn++ < 4)
+                            ADD_FAILURE() << "window pixel " << x << "," << y;
+                    }
+                    else if (y >= 16 && got != ((kDeskPattern[y & 7] >> (7 - x % 8)) & 1) && wrongOut++ < 4)
+                        ADD_FAILURE() << "desktop pixel " << x << "," << y << " outside the window changed";
+                }
+            EXPECT_EQ(wrongIn, 0) << "window pixels differ from the title, count, icons and labels on background";
+            EXPECT_EQ(wrongOut, 0) << "pixels outside the window are not the desktop";
+        }
+
+        // Root files NAME00.DAT ... (a type with no icon of its own) to make n entries in
+        // root with DESK.PRG and SYSTEM.
+        static std::vector<Fat16File> fillers(int n)
+        {
+            std::vector<Fat16File> out;
+            for (int i = 0; i < n; ++i)
+            {
+                char name[16];
+                std::snprintf(name, sizeof name, "NAME%02d.DAT", i);
+                out.push_back({name, blob(10), ""});
+            }
+            return out;
+        }
+        static std::vector<Entry> rootOf(const std::vector<Fat16File> &more)
+        {
+            std::vector<Entry> out = {{"DESK.PRG", false}};
+            for (const Fat16File &f : more) if (f.drawer.empty()) out.push_back({f.name, false});
+            out.push_back({"SYSTEM", true});
+            for (const Fat16File &f : more)
+                if (!f.drawer.empty() && f.drawer != "SYSTEM" &&
+                    std::find_if(out.begin(), out.end(), [&](const Entry &e) { return e.name == f.drawer; }) == out.end())
+                    out.push_back({f.drawer, true});
+            return out;
+        }
+    };
+
+    // Criteria 1, 2 and 6: a root with a .PRG, .TXT, .BAS, another type and drawers shows the
+    // window below the bar on the cell grid, every entry once in directory order with its
+    // kind's icon and its name, and the records are the 16-byte layout of Question 5.
+    TEST_F(WindowTest, ARootOfEveryKindShowsEachEntryOnceInOrderWithItsIcon)
+    {
+        const std::vector<Fat16File> more = {
+            {"HELLO.TXT", blob(300), ""}, {"GAME.BAS", blob(70000), ""}, {"DATA.BIN", blob(5), ""},
+            {"NOTES.TXT", blob(1), "TOOLS"}};
+        ASSERT_NO_FATAL_FAILURE(bootWindow(more));
+        const std::vector<Entry> want = rootOf(more);
+        ASSERT_EQ(want.size(), 6u);
+        ASSERT_NO_FATAL_FAILURE(expectWindow(want, "Disk", 6));
+        // The window: below the bar, inside the screen, on whole cells (its colours above).
+        EXPECT_GE(kWinCy, 1);
+        // The generic file icon is not the text icon (ruling 112), and all five differ.
+        for (int a = 0; a < 5; ++a)
+            for (int b = a + 1; b < 5; ++b) EXPECT_NE(romIcon(Kind(a)), romIcon(Kind(b))) << a << " vs " << b;
+        // The records: 11 name, attribute, the size's low 3 bytes, a spare, in order.
+        const uint32_t sizes[] = {uint32_t(deskPrg_.size()), 300, 70000, 5, 0, 0};
+        const uint8_t attrs[] = {0x20, 0x20, 0x20, 0x20, 0x10, 0x10};
+        const char *names[] = {"DESK    PRG", "HELLO   TXT", "GAME    BAS", "DATA    BIN", "SYSTEM     ", "TOOLS      "};
+        for (int k = 0; k < 6; ++k)
+        {
+            SCOPED_TRACE("record " + std::to_string(k));
+            const uint16_t r = uint16_t(WIN_REC + 16 * k);
+            std::string name;
+            for (int i = 0; i < 11; ++i) name.push_back(char(peek(uint16_t(r + i))));
+            EXPECT_EQ(name, names[k]);
+            EXPECT_EQ(peek(uint16_t(r + 11)) & 0x10, attrs[k] & 0x10);
+            EXPECT_EQ(peek(uint16_t(r + 12)) | (peek(uint16_t(r + 13)) << 8) | (peek(uint16_t(r + 14)) << 16), int(sizes[k]));
+            EXPECT_EQ(peek(uint16_t(r + 15)), 0);
+        }
+    }
+
+    // Criterion 3: a one-character base, no extension and a full 8.3 name each read exactly
+    // as the name, and every label pixel is inside the body (expectWindow checks the rest of
+    // the screen is the desktop and the window's other pixels are background).
+    TEST_F(WindowTest, LabelsReadBaseDotExtensionOnlyWithAnExtensionAndStayInTheBody)
+    {
+        const std::vector<Fat16File> more = {
+            {"A.PRG", blob(3), ""}, {"README", blob(3), ""}, {"LONGNAME.TXT", blob(3), ""},
+            {"WWWWWWWW.WWW", blob(3), ""}, {"MMMMMMMM", blob(3), ""}, {"X", blob(3), ""}};
+        ASSERT_NO_FATAL_FAILURE(bootWindow(more));
+        const std::vector<Entry> want = rootOf(more);
+        ASSERT_NO_FATAL_FAILURE(expectWindow(want, "Disk", int(want.size())));
+        const int bodyLeft = kWinCx * 8, bodyRight = (kWinCx + kWinCw) * 8;
+        for (size_t k = 0; k < want.size(); ++k)
+        {
+            const int pen = labelPen(int(k), want[k].name);
+            EXPECT_GE(pen, bodyLeft);
+            EXPECT_LE(pen + textWidth(want[k].name), bodyRight) << want[k].name;
+            EXPECT_LE(slotY(int(k)) + 2, kWinCy + kWinCh - 1);
+        }
+    }
+
+    // Criteria 4 and 7: started inside a drawer, the title is the drawer's name and the
+    // listing has neither "." nor ".."; DESK.FNT has the generic file icon. And 5: one entry.
+    TEST_F(WindowTest, InsideADrawerTheTitleIsItsNameAndDotEntriesAreNotShown)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootWindow({}, {"OPEN SYSTEM\r"}, "/DESK\r"));
+        ASSERT_EQ(peek(0x036A), 'S') << "DESK did not start in SYSTEM";
+        ASSERT_NO_FATAL_FAILURE(expectWindow({{"DESK.FNT", false}}, "SYSTEM", 1));
+        EXPECT_EQ(kindOf({"DESK.FNT", false}), kFile);
+        // No record starts with a dot.
+        for (int k = 0; k < peek(WIN_N); ++k) EXPECT_NE(peek(uint16_t(WIN_REC + 16 * k)), '.');
+    }
+
+    TEST_F(WindowTest, InRootTheTitleIsDisk)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootWindow({}));
+        ASSERT_EQ(peek(0x036A), 0);
+        ASSERT_NO_FATAL_FAILURE(expectWindow(rootOf({}), "Disk", 2));
+    }
+
+    // Criteria 5 and 8: an empty directory shows the empty window with a count of 0.
+    TEST_F(WindowTest, AnEmptyDrawerShowsTheEmptyWindowAndACountOfZero)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootWindow({}, {"NEWDRAWER EMPTY\r", "OPEN EMPTY\r"}, "/DESK\r"));
+        ASSERT_EQ(peek(0x036A), 'E') << "DESK did not start in EMPTY";
+        ASSERT_NO_FATAL_FAILURE(expectWindow({}, "EMPTY", 0));
+    }
+
+    // Criterion 5: 12 entries, counted by K_DEC_STR's digits.
+    TEST_F(WindowTest, TwelveEntriesShowACountOfTwelve)
+    {
+        const std::vector<Fat16File> more = fillers(10);
+        ASSERT_NO_FATAL_FAILURE(bootWindow(more));
+        ASSERT_NO_FATAL_FAILURE(expectWindow(rootOf(more), "Disk", 12));
+    }
+
+    TEST_F(WindowTest, TwentyFourEntriesFillThePageAndShowACountOfTwentyFour)
+    {
+        const std::vector<Fat16File> more = fillers(22);
+        ASSERT_NO_FATAL_FAILURE(bootWindow(more));
+        ASSERT_NO_FATAL_FAILURE(expectWindow(rootOf(more), "Disk", 24));
+    }
+
+    // Criterion 8: past 24 entries the first 24 show (no paging), nothing past the records
+    // is written, and DESK still runs: a menu drops and closes.
+    TEST_F(WindowTest, MoreThanTwentyFourEntriesShowTheFirstTwentyFourAndWriteNothingPastTheRecords)
+    {
+        const std::vector<Fat16File> more = fillers(29);
+        ASSERT_NO_FATAL_FAILURE(bootFiles(more));
+        box_.getMouse()->setSourceAttached(true);
+        // Sentinels: user RAM past the records ($0815 on, after the 21-byte stub, to the
+        // font's load address) and the state page's one unused gap, $05F0-$05FF.
+        auto sentinel = [](uint32_t a) { return uint8_t((a * 7) ^ 0xA5); };
+        std::vector<std::pair<uint32_t, uint32_t>> ranges = {{0x0815, 0x6FFF}, {0x05F0, 0x05FF}};
+        for (const auto &r : ranges)
+            for (uint32_t a = r.first; a <= r.second; ++a) poke(uint16_t(a), sentinel(a));
+        type("DESK\r");
+        ASSERT_EQ(bank(), 2) << screen();
+        ASSERT_NO_FATAL_FAILURE(startClock());
+        ASSERT_NO_FATAL_FAILURE(runToIdle());
+        runFrames(3);
+        const std::vector<uint8_t> rom = readFile(GUI_ROM_PATH);
+        bar_ = readMenu(rom, labels_.at("MENU_TAB"));
+        file_ = readMenu(rom, labels_.at("FILE_MENU"));
+        ASSERT_TRUE(font_.load());
+        long changed = 0;
+        for (const auto &r : ranges)
+            for (uint32_t a = r.first; a <= r.second; ++a) changed += peek(uint16_t(a)) != sentinel(a);
+        EXPECT_EQ(changed, 0) << "bytes past the records (or in the unused state bytes) changed";
+        const std::vector<Entry> all = rootOf(more);
+        ASSERT_EQ(all.size(), 31u);
+        ASSERT_NO_FATAL_FAILURE(expectWindow(all, "Disk", 24));
+        // The 24th record is the 24th entry; there is no 25th.
+        EXPECT_EQ(peek(uint16_t(WIN_REC + 16 * 23)), 'N');
+        click(titleX(0), 8);
+        EXPECT_NE(peek(MENU_OPEN), 0) << "File did not drop";
+        click(600, 380);
+        EXPECT_EQ(peek(MENU_OPEN), 0);
+        EXPECT_EQ(bank(), 2);
+    }
+
+    // Criterion 9: each drop-down over the window puts back every window cell's glyph bytes
+    // and colour (bd_6502kern-7cg's restore) -- and the rest of the plane.
+    TEST_F(WindowTest, EachDropDownOverTheWindowLeavesEveryWindowCellAsItWas)
+    {
+        const std::vector<Fat16File> more = fillers(22);
+        ASSERT_NO_FATAL_FAILURE(bootWindow(more));
+        const std::vector<uint8_t> rom = readFile(GUI_ROM_PATH);
+        for (int i = 0; i < bar_.count; ++i)
+        {
+            SCOPED_TRACE("title " + bar_.items[size_t(i)].text);
+            const Menu m = readMenu(rom, size_t(bar_.items[size_t(i)].target));
+            ASSERT_LT(m.top / 16, kWinCy + kWinCh);
+            ASSERT_GE(m.bottom / 16, kWinCy) << "the drop-down does not cover the window";
+            runToIdle();
+            const std::vector<uint8_t> font0 = readFont(9);
+            const std::vector<uint8_t> before = planes();
+            click(titleX(i), bar_.top + 8);
+            ASSERT_NE(peek(MENU_OPEN), 0);
+            EXPECT_NE(readFont(9), font0) << "the drop-down drew nothing over the window";
+            click(600, 380);
+            ASSERT_EQ(peek(MENU_OPEN), 0);
+            runToIdle();
+            const std::vector<uint8_t> font = readFont(9);
+            const std::vector<uint8_t> now = planes();
+            long wrong = 0;
+            for (int cy = kWinCy; cy < kWinCy + kWinCh; ++cy)
+                for (int cx = kWinCx; cx < kWinCx + kWinCw; ++cx)
+                {
+                    bool bad = std::memcmp(cellBytes(font, cx, cy), cellBytes(font0, cx, cy), 16) != 0;
+                    const size_t at = size_t(9) * 4096 + (size_t(cy) * 80 + size_t(cx)) * 2;
+                    bad |= now[at] != before[at] || now[at + 1] != before[at + 1];
+                    if (bad && wrong++ < 4) ADD_FAILURE() << "window cell " << cx << "," << cy << " not restored";
+                }
+            EXPECT_EQ(wrong, 0);
+            EXPECT_EQ(planes(), before) << "the plane differs after the close";
+        }
+    }
+
+    // Criterion 10: DESK's entry ($B000) to the window fully drawn (GUI_IDLE) for a
+    // 24-entry root, 8 runs each started at a different eighth of a frame, with the jiffy
+    // IRQ running throughout and the nine-band split from GUI_INIT's install on (the window
+    // is drawn over the running bands). Budget 500 ms; fails over 1 s (the full-redraw row).
+    TEST_F(WindowTest, DeskEntryToTheWindowDrawnFitsTheFullRedrawBudget)
+    {
+        const std::vector<Fat16File> more = fillers(22);
+        ASSERT_NO_FATAL_FAILURE(bootWindow(more));
+        auto *cpu = box_.getCpu();
+        const uint16_t entry = 0xB000;
+        constexpr uint16_t kSpin = 0x7D00;                    // user RAM: JMP to itself
+        uint64_t lo = ~0ull, hi = 0;
+        for (int k = 0; k < 8; ++k)
+        {
+            SCOPED_TRACE("run " + std::to_string(k));
+            ASSERT_NO_FATAL_FAILURE(quitThroughMenu());
+            ASSERT_EQ(bank(), 0);
+            for (char c : std::string("DESK\r")) box_.getPia()->addKeypress(uint8_t(c));
+            for (long n = 0; cpu->reg.PC != entry; ++n)
+            {
+                ASSERT_LT(n, 40'000'000L) << "DESK never reached its entry";
+                tick();
+            }
+            poke(kSpin, 0x4C); poke(kSpin + 1, kSpin & 0xFF); poke(kSpin + 2, kSpin >> 8);
+            cpu->reg.PC = kSpin;                               // park until the phase
+            const uint64_t at = nextJiffy_ + uint64_t(k) * kCyclesPerFrame / 8;
+            for (long n = 0; cpu->getCycles() < at || inIrq_ || cpu->reg.PC != kSpin; ++n)
+            {
+                ASSERT_LT(n, 20'000'000L) << "never reached the phase";
+                tick();
+            }
+            cpu->reg.PC = entry;
+            const uint64_t t0 = cpu->getCycles(), irqs0 = bandIrqs_, frames0 = uint64_t(frames_);
+            ASSERT_NO_FATAL_FAILURE(runToIdle());
+            const uint64_t cycles = cpu->getCycles() - t0;
+            EXPECT_GT(bandIrqs_ - irqs0, 0u) << "the band split never ran during the window's drawing";
+            EXPECT_GT(uint64_t(frames_) - frames0, 0u) << "no jiffy IRQ ran";
+            std::printf("[ MEASURE ] DESK entry to the 24-entry window drawn, run %d: %llu cycles = %.2f ms\n", k,
+                        static_cast<unsigned long long>(cycles), cycles / 4000.0);
+            lo = std::min(lo, cycles);
+            hi = std::max(hi, cycles);
+            EXPECT_EQ(peek(WIN_N), 24);
+        }
+        ASSERT_NO_FATAL_FAILURE(expectWindow(rootOf(more), "Disk", 24));
+        std::printf("[ MEASURE ] DESK entry to the window drawn (24 entries), 8 runs: %llu to %llu cycles = %.2f to %.2f ms "
+                    "(budget 500 ms, fails over 1 s)\n",
+                    static_cast<unsigned long long>(lo), static_cast<unsigned long long>(hi), lo / 4000.0, hi / 4000.0);
+        RecordProperty("window_drawn_cycles_max", std::to_string(hi));
+        EXPECT_LE(hi, 4'000'000u) << "over 1 s: the full-redraw row's failure line";
     }
 }
