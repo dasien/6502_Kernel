@@ -771,6 +771,17 @@ are free, and one band's covered cells are at most 3 rows x 80 cells = 240 bytes
 colour from there. This costs no user RAM (`$0800-$87FF` belongs to the application, which opens dialogs in
 Question 6's model), no state-page buffer and no extra set, and keeps the seven-band overlay capacity.
 
+**What a drop-down covers** (ruling 112, option c; bd_6502kern-7cg). Slice 4 puts a window under the menu
+bar, so closing a drop-down can no longer repaint its cells from the desktop pattern. Opening one saves what
+its cells show into the spare sets instead: the k-th band it touches into set 9 + k, each covered cell's 16
+glyph bytes at the glyph code it has in its own band's set, through the same unrolled bounce and 128-byte
+buffer, and the cells' colours in that set's tail as a dialog's are. No band is switched (`BAND_SET` is never
+written) and the menu is drawn in place as before. Closing copies the glyphs and colours back, then unlights
+the title and, for a drop-down that overlapped the bar, redraws the bar. A menu and a dialog are never open
+together (the menu closes before an item's routine runs), so the menu borrows the dialog's spare sets, copy
+buffer and state bytes and adds no state of its own; a drop-down whose cells touch more than seven bands is
+refused. Measured in "Slice 0 measurements", beside the menu row.
+
 ### Proportional fonts
 
 GEOS fonts are strips. `curIndexTable` holds, per character, an offset in bits into one wide bitmap
@@ -1272,6 +1283,8 @@ interrupts masked: a nested `DEX`/`BNE` delay measures 5,067 cycles against 5,06
 | Operation | Estimate | Budget | Fails if over | Measured (min to max of 8 runs) | Result |
 |---|---|---|---|---|---|
 | Drop a menu (160x112) | 7.8 ms | 100 ms (6 frames) | 100 ms | 33,694 to 33,743 cycles = 8.42 to 8.44 ms (0.51 frame) | met |
+| Drop a menu (160x112) in DESK, saving what it covers into the spare sets, bd_6502kern-7cg (`GUI_OPEN_MENU`: the save, clear, colours and 7 items of proportional text) | about 9 ms for the save on top of the drop (the planner's estimate) | 100 ms (6 frames) | 100 ms | 323,410 to 323,722 cycles = 80.85 to 80.93 ms (4.86 frames); the same drop without the save measured 279,296 cycles = 69.82 ms, so the save is about 44,000 cycles = 11 ms | met |
+| Close a menu (160x112) in DESK, restoring what it covered, bd_6502kern-7cg (`GUI_CLOSE_MENU`) | about 9 ms (the planner's estimate) | 100 ms (6 frames) | 100 ms | 44,059 to 44,493 cycles = 11.01 to 11.12 ms (0.67 frame). Both rows: 8 frame phases with the band split and jiffy IRQ running, `MenuSaveTest.A160By112DropAndCloseFitTheirBudgetsFromEightFramePhases` | met |
 | Open a dialog (320x160), including saving what is under it | 22 ms plus the save, about 2 frames | 200 ms | 200 ms | 193,153 to 193,382 cycles = 48.29 to 48.35 ms (2.90 frames) | met |
 | Close a dialog (restore the screen) | about 1 frame | 100 ms | 100 ms | 94,308 to 94,470 cycles = 23.58 to 23.62 ms (1.42 frames) | met |
 | Open a dialog (320x160) over the spare-font-set overlay, slice 3 (4 bands copied) | about 105 ms of copying plus the drawing (Question 3) | 200 ms | 200 ms | 691,733 to 750,065 cycles = 172.93 to 187.52 ms (10.38 to 11.25 frames); the band switch at 685,830 to 744,162 cycles | met |
