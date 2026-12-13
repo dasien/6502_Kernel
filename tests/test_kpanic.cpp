@@ -23,6 +23,8 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <ctime>
 #include <unistd.h>
 #include <filesystem>
 #include <fstream>
@@ -64,6 +66,8 @@ protected:
 
     void TearDown() override
     {
+        if (had_tz_) ::setenv("TZ", saved_tz_.c_str(), 1); else ::unsetenv("TZ");
+        ::tzset();
         if (!image_path_.empty()) std::remove(image_path_.c_str());
     }
 
@@ -80,6 +84,16 @@ protected:
 
     void SetUp() override
     {
+        // Pin the host timezone too. RTC::latch() converts the pinned instant
+        // below through localtime_r, and rng_seed() folds the resulting hour,
+        // minute and the FAT time into KPANIC's seed, so without this the
+        // terrain (and tests that depend on it) vary with the host's zone.
+        const char *tz = ::getenv("TZ");
+        had_tz_ = tz != nullptr;
+        if (tz) saved_tz_ = tz;
+        ::setenv("TZ", "UTC", 1);
+        ::tzset();
+
         image_path_ = (std::filesystem::temp_directory_path() /
                        ("mfc_kpanic_" + std::to_string(::getpid()) + "_" +
                         std::to_string(++counter_) + ".img")).string();
@@ -252,6 +266,8 @@ protected:
     Computer::PIA *pia = nullptr;
     Computer::VIC *vic = nullptr;
     std::string image_path_;
+    std::string saved_tz_;
+    bool had_tz_ = false;
     static int counter_;
 };
 
