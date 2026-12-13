@@ -27,7 +27,7 @@ shows the failure modes the PR #8 review found. They are illustrations; no GUI c
 | Placement | Code in module bank 2. State in the `$0400-$07FF` scratch page. Overflow and resources on disk | All-RAM `.PRG`; state in bank 0 (not visible while bank 2 is mapped) |
 | Display | Glyph-tiled framebuffer: 640x400, 1 bit a pixel, two colours per 8x16 cell, built from nine font sets switched by raster band. Every colour boundary lies on the 8x16 cell grid | Character-cell GUI; new VIC bitmap mode (kept as a drop-in upgrade) |
 | Pointer | A chipset mouse device (7 registers, **proposed** `$FED5-$FEDB`), drawn as sprite 16 | Keyboard-only pointer on `$FE0F` (kept as a fallback source) |
-| GEOS (part 2) | Adopt its table-driven menus and dialogs, graphics string, process table and flag-and-vector events; five parts adapted, the rest rewritten; drop its bitmap addressing, desk accessories and clock | Copying GEOS's C64 layout; its deskTop (no source in mist64/geos) |
+| GEOS (part 2) | Adopt its table-driven menus and dialogs, graphics string, process table and flag-and-vector events; five parts adapted, the rest rewritten; drop its bitmap addressing, desk accessories and clock. Menu and dialog tables describe **content only**: the toolkit computes every rectangle (revised 2026-12-13, "Menus and dialog boxes as data tables") | Copying GEOS's C64 layout; its deskTop (no source in mist64/geos); GEOS's pixel geometry in the tables |
 | Kernel ABI (part 2) | Six new entries, an NMI change and a RESET line, 544 B of 1,209 B free | An event queue in the kernel; pixel primitives in the kernel |
 | Filesystem (part 2) | Two-pass directory read; the desktop loads programs itself; a plain `.PRG` may overwrite `$0400-$07FF`, so the desktop rebuilds on return | Keeping desktop state alive across a launch |
 | Applications (part 2) | A `.PRG` with a 96-byte GUI header, linked against `libmfcgui` | A header alone; a library alone; a ROM module |
@@ -647,8 +647,8 @@ code, so adopting a layout is a rewrite.
 | Event dispatch | **Adopt** the vector model | Rewrite | `mouse/mouse4.s` (`_DoCheckButtons`) |
 | Hit test | **Adopt** | **Adapted**, y widened to 9 bits | `mouse/mouse1.s` (`_IsMseInRegion`) |
 | Pointer clamp and fault | **Adapt** | Rewrite | `mouse/mouse2.s` (`CheckMsePos`) |
-| Menus | **Adopt** the table format | Rewrite | `menu/menu1.s` (`_DoMenu`) |
-| Dialog boxes | **Adopt** the table format | Rewrite | `dlgbox/dlgbox1a.s` (`_DoDlgBox`) |
+| Menus | **Adapt** the table format: items kept, geometry dropped | Rewrite | `menu/menu1.s` (`_DoMenu`) |
+| Dialog boxes | **Adapt** the table format: commands kept, coordinates dropped | Rewrite | `dlgbox/dlgbox1a.s` (`_DoDlgBox`) |
 | Graphics string | **Adopt** | **Adapted** | `graph/graphicsstring.s` (`_GraphicsString`) |
 | Patterns | **Adopt** | **Adapted** | `graph/pattern.s` (`_SetPattern`) |
 | Rectangles | **Adapt** | Rewrite | `graph/rect.s` (`_Rectangle`) |
@@ -706,10 +706,68 @@ then command bytes ending in `NULL` (for example `DB_USR_ROUT` = 19). Each comma
 `DlgBoxProcL/H`, a table of routines, which the loop calls with the saved `r5-r10`. `DoDlgBox` then
 enters `MainLoop`, and the buttons are icons (`DoIcons`).
 
-**MFC decision.** Adopt the idea completely. It is the cheapest way to describe a user interface: a menu
-bar or a dialog is a byte table in the module ROM or in the application, and the code is a short
-interpreter. Positions are in framebuffer pixels (640x400), so left and right stay words and top and
-bottom grow to words, because 400 exceeds a byte (GEOS's 200 lines did not).
+**MFC decision (revised 2026-12-13).** Keep the idea, and change what the table holds. A menu bar or
+a dialog is still a byte table, in the module ROM or in the application, read by a short interpreter:
+the cheapest way to describe a user interface. But the table describes **content** (titles, items,
+text and buttons) and **not geometry**. The toolkit computes every rectangle.
+
+*Why.* GEOS puts pixel coordinates in the tables, so every application does its own layout: it measures
+its titles, sizes its menus and dialogs, and positions each control. That is tedious, and a slip
+corrupts the screen. The first DESK slices showed it: a table whose left edge is past its right edge
+makes the dialog copy wrap (`bd_6502kern-amm`), and titles wider than their bar are drawn outside it
+(`bd_6502kern-eou`). A modern toolkit (macOS's `NSMenu`, Windows, GTK, Qt) takes a list of items and
+does the layout itself. MFC does the same. The toolkit's own layout also always lands on the cell grid
+(question 1, "The cell-grid rule"), so a program cannot break that rule by choosing an odd rectangle.
+The table format was only ever adopted as a convention (*Rewrite*, below), so dropping GEOS's geometry
+costs no reuse.
+
+**Menus.** A menu table is a count byte ORed with the orientation (`HORIZONTAL` for the bar, `VERTICAL`
+for a drop-down), then GEOS's `text pointer, type, target` triple per item, unchanged. GEOS's `top,
+bottom, left, right` words are gone. The toolkit lays a menu out as follows:
+
+- *The bar* is cell row 0, all 80 cells. Its titles go left to right from cell 0, each in a slot of one
+  cell, the text, one cell, rounded up to whole cells (as `GUI_MENUBAR` already does).
+- *A drop-down* opens under its title's slot, from row 1. It is one cell row per item, and as wide as
+  its widest item plus one cell each side, rounded up to whole cells. If it would pass column 79, it
+  moves left until it ends there.
+- *Limits, checked before anything is drawn or stored.* At most 15 titles (`BAR_X` holds the slot
+  starts and an end sentinel, 16 bytes). The titles must fit the 80 cells. A drop-down has at most
+  20 items, because what it covers is saved in the 7 spare font sets and rows 1-20 touch bands 0-6. A
+  table over any limit is refused: carry set and a reason code, with no state, font set or cell
+  changed. The author sees the refusal the first time the program runs.
+
+**Dialogs.** A dialog table is a form byte, then commands with **no coordinates**, ending in `0`:
+`DB_TITLE` (string), `DBTXTSTR` (string, one line each, in order), and `DB_OK`, `DB_CANCEL` (buttons).
+The toolkit sizes and places it:
+
+- *Size from content.* The title row, a blank row, one row per text line, a blank row, the button row
+  and a blank row. As wide as the widest of the title, the text lines and the button row, plus two
+  cells each side, rounded up to whole cells.
+- *Buttons* go in one row, side by side, centred, in table order, each `DLG_BUTTON_W` cells.
+- *Position.* Centred on the screen, rounded to the cell grid (the form byte's `DEF_DB_POS`). A program
+  that wants a place gives a top-left cell instead (`SET_DB_POS` followed by a column and a row byte).
+  The toolkit still computes the size, and moves the dialog up or left if it would pass the screen's edge.
+- *Limits, checked before anything is written.* At most 7 bands (the spare font sets), and a size whose
+  colour writes fit the blanking lines: 80 columns by 9 rows at full width, up to 12 rows at 60
+  columns and 17 at 40 ("The largest dialog whose colour writes fit the blanking lines", under the
+  slice 0 measurements). Over any of them, it is refused the same way as a menu, with nothing changed.
+  Since the toolkit computes the size, it checks the size it computed, so a program finds out from the
+  refusal rather than from a corrupted screen.
+
+Later controls (a text field, a list, a user routine) join as more commands that take part in the same
+row layout. None of them carries coordinates.
+
+**What changes in DESK.** The slices built so far follow the GEOS format. `MENU_TAB`, `FILE_MENU`,
+`EDIT_MENU` and `DEMO_DLG` carry geometry, `GUI_TABLE_RC` reads it, and `bd_6502kern-og4` made the bar
+and drop-downs follow the table's rectangle. Slice 6 begins by moving DESK to the content tables: the
+geometry words come out of those four tables, layout routines replace `GUI_TABLE_RC`, and the tests that
+build tables with rectangles build content tables instead. Under this design:
+
+- `bd_6502kern-amm` (left past right) and `bd_6502kern-eou` (titles past the bar) cannot occur, and
+  close once the move lands.
+- `bd_6502kern-vfm` (title count) becomes the 15-title limit above.
+- `bd_6502kern-zgb` (a refused dialog writes state) becomes "every limit is checked before anything is
+  written".
 
 *Rewrite.* The layout is adopted as a convention. The code is not reusable: `DoMenu` and `DoDlgBox`
 pass state in `r0-r15` and call the bitmap rectangle routines. The dialog command routines
@@ -1126,8 +1184,9 @@ that equate itself (**proposed**: or `mfc.inc` gains it, with the drift check in
 
 ### A minimal "hello window"
 
-A dialog described as a data table, the shape of GEOS's `DoDlgBox` description. The `gui_*` and `GUI_*`
-names are **proposed** and not final.
+A dialog described as a data table, the shape of GEOS's `DoDlgBox` description but with no coordinates:
+the program says what the dialog contains, and the toolkit sizes, centres and lays it out (question 3,
+"Menus and dialog boxes as data tables"). The `gui_*` and `GUI_*` names are **proposed** and not final.
 
 ```c
 /* hello.c: a window with a line of text and an OK button. cc65, linked with libmfcgui. */
@@ -1136,12 +1195,11 @@ names are **proposed** and not final.
 static void on_ok(void) { gui_quit(); }          /* leave the event loop */
 
 static const GuiDialog hello = {
-    GUI_CENTRE,                  /* position: (216, 144), cell 27, row 9 */
-    208, 112,                    /* width, height in pixels: 26 cells x 7 rows */
+    GUI_CENTRE,                          /* or GUI_AT(column, row) */
     {
-        GUI_TITLE ("Hello"),                 /* row 0 of the window */
-        GUI_TEXT  (16, 32, "Hello, window"), /* row 2; text needs no grid */
-        GUI_BUTTON(72, 64, GUI_OK, on_ok),   /* 64x16 at cell 9, row 4: centred */
+        GUI_TITLE ("Hello"),             /* the title row */
+        GUI_TEXT  ("Hello, window"),     /* one line, under the title */
+        GUI_BUTTON(GUI_OK, on_ok),       /* the button row, centred */
         GUI_END
     }
 };
@@ -1167,11 +1225,13 @@ and the header it ships under (`hello_hdr.s`, linked first; `mkprg` adds the loa
         ; the STARTUP segment (cc65's crt0) follows
 ```
 
-![The hello window at GUI_CENTRE, (216, 144)](images/gui/4-hello-window.png)
+![The hello window, centred (mockup drawn before the 2026-12-13 revision, at 26 cells by 7 rows)](images/gui/4-hello-window.png)
 
-The window lies on the cell grid (question 1): it centres at x = (640 - 208) / 2 = 216 = 27 x 8
-and y = (400 - 112) / 2 = 144 = 9 x 16, and the button at (72, 64) inside it is cell 9, row 4,
-centred because (208 - 64) / 2 = 72.
+The toolkit lays it out by the dialog rules in question 3: the title row, a blank row, the text, a
+blank row, the button row and a blank row make 6 rows. The width is the wider of the text line and the
+8-cell button, plus two cells each side, in whole cells. It is then centred, rounded to the cell grid.
+Everything lands on the grid (question 1) because the toolkit, not the program, chose it. The mockup
+shows the same parts at an earlier, hand-picked size.
 
 The build is a catalog entry (`programs/catalog.txt`: `sources`, `config`, `program`), with the
 standard `$0800` start and the C stack at `$8700`, but it **needs its own `.cfg`**. The header has
@@ -1195,7 +1255,7 @@ ROM. Slice 0 is the measurement part 1 asked for, and its code does not merge.
 | 3 | **Dialog box** | An OK/Cancel dialog from a data table, drawn over the desktop and removed with the screen intact (the spare-font-set overlay, measured against slice 0) | module about 1.4 KB |
 | 4 | **Desktop lists a directory** | A window shows the disk's files and drawers as icons with names. Opening a drawer shows its files, and quitting restores the previous drawer | module about 2.5 KB; `FS_CHDIR` (DOS) about 30 B; `K_DEC_STR` 51 B |
 | 5 | **Launch and return** | Double-click a `.PRG`: the screen goes to text, the program runs, and quitting brings the desktop back | loader about 40 B plus teardown, and the 3 B `STZ GUI_RETURN` on quit and on cold start; `GUI_RETURN`, the NMI additions and the RESET line (kernel 18 B); the DOS hook about 20 B (after the `STZ MODULE_BANK` that `DOS_WARM` now does on entry, DOS 1.26, so both paths return with the window unmapped) |
-| 6 | **Application model** | `HELLO.PRG` with the GUI header shows its icon on the desktop and opens its dialog, from the desktop and standalone | `libmfcgui` about 400 lines of C and assembly; the entry table |
+| 6 | **Application model** | First, DESK moves to content-only menu and dialog tables, with the toolkit computing layout and refusing tables over its limits (question 3). Then `HELLO.PRG` with the GUI header shows its icon on the desktop and opens its dialog, from the desktop and standalone | layout routines about 600 B (**estimate**), less the geometry they replace; `libmfcgui` about 400 lines of C and assembly; the entry table |
 | 7 | **Processes** | The desktop shows a clock and a blinking caret from the timer table | about 300 B (adapted from `process1.s`, `process2.s`) |
 
 Slices 0 to 2 are the minimum that shows a GUI. The kernel set is **one set**: the brief says a promoted
