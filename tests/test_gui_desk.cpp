@@ -3499,8 +3499,11 @@ namespace
         // The whole screen against the window DESK should show for `entries` (in directory
         // order, at most 24 shown) under `title`: every cell's colour, every pixel inside the
         // window (background, the title, the count, the icons from the ROM and the labels),
-        // and the desktop pattern and bar outside it, untouched.
-        void expectWindow(const std::vector<Entry> &entries, const std::string &title, int count)
+        // and the desktop pattern and bar outside it, untouched. With closeBox, the title
+        // row's second cell shows the close box (a drawer's window, bd_6502kern-dgx); without
+        // it, that cell is background like the rest of the row.
+        void expectWindow(const std::vector<Entry> &entries, const std::string &title, int count,
+                          bool closeBox = false)
         {
             ASSERT_NO_FATAL_FAILURE(runToIdle());
             EXPECT_EQ(peek(WIN_N), count) << "records held";
@@ -3523,6 +3526,14 @@ namespace
             std::vector<uint8_t> want(size_t(640) * 400, 0);
             render(want, title, (kWinCx + 3) * 8, kWinCy);
             render(want, countText(count), (kWinCx + 1) * 8, kWinCy + 1);
+            if (closeBox)
+            {
+                const std::vector<uint8_t> rom = readFile(GUI_ROM_PATH);
+                const size_t at = labels_.at("CLOSE_BOX") - 0xB000u;
+                for (int r = 0; r < 16; ++r)
+                    for (int b = 0; b < 8; ++b)
+                        want[size_t(kWinCy * 16 + r) * 640 + size_t((kWinCx + 1) * 8 + b)] = uint8_t((rom[at + size_t(r)] >> (7 - b)) & 1);
+            }
             for (int k = 0; k < shown; ++k)
             {
                 const std::vector<uint8_t> icon = romIcon(kindOf(entries[size_t(k)]));
@@ -3640,7 +3651,7 @@ namespace
     {
         ASSERT_NO_FATAL_FAILURE(bootWindow({}, {"OPEN SYSTEM\r"}, "/DESK\r"));
         ASSERT_EQ(peek(0x036A), 'S') << "DESK did not start in SYSTEM";
-        ASSERT_NO_FATAL_FAILURE(expectWindow({{"DESK.FNT", false}}, "SYSTEM", 1));
+        ASSERT_NO_FATAL_FAILURE(expectWindow({{"DESK.FNT", false}}, "SYSTEM", 1, true));
         EXPECT_EQ(kindOf({"DESK.FNT", false}), kFile);
         // No record starts with a dot.
         for (int k = 0; k < peek(WIN_N); ++k) EXPECT_NE(peek(uint16_t(WIN_REC + 16 * k)), '.');
@@ -3658,7 +3669,7 @@ namespace
     {
         ASSERT_NO_FATAL_FAILURE(bootWindow({}, {"NEWDRAWER EMPTY\r", "OPEN EMPTY\r"}, "/DESK\r"));
         ASSERT_EQ(peek(0x036A), 'E') << "DESK did not start in EMPTY";
-        ASSERT_NO_FATAL_FAILURE(expectWindow({}, "EMPTY", 0));
+        ASSERT_NO_FATAL_FAILURE(expectWindow({}, "EMPTY", 0, true));
     }
 
     // Criterion 5: 12 entries, counted by K_DEC_STR's digits.
@@ -3801,5 +3812,361 @@ namespace
                     static_cast<unsigned long long>(lo), static_cast<unsigned long long>(hi), lo / 4000.0, hi / 4000.0);
         RecordProperty("window_drawn_cycles_max", std::to_string(hi));
         EXPECT_LE(hi, 4'000'000u) << "over 1 s: the full-redraw row's failure line";
+    }
+
+    // ---- drawers: open by double-click, back by the close box, restore on quit -------
+    // (GUI slice 4, bd_6502kern-dgx; rulings 112 and 113)
+
+    class DrawerTest : public WindowTest
+    {
+    protected:
+        static constexpr uint16_t DOS_CWD_CLUS = 0x0368, DOS_CWD_NAME = 0x036A, JIFFY_LO = 0x31;
+
+        uint16_t cwdClus() { return uint16_t(peek(DOS_CWD_CLUS) | (peek(DOS_CWD_CLUS + 1) << 8)); }
+        std::string cwdName()
+        {
+            std::string out;
+            for (uint16_t a = DOS_CWD_NAME; a < DOS_CWD_NAME + 9 && peek(a); ++a) out.push_back(char(peek(a)));
+            return out;
+        }
+        std::vector<uint8_t> cwdBytes()
+        {
+            std::vector<uint8_t> out;
+            for (uint16_t a = DOS_CWD_NAME; a < DOS_CWD_NAME + 9; ++a) out.push_back(peek(a));
+            return out;
+        }
+        uint16_t jiffies() { return uint16_t(peek(JIFFY_LO) | (peek(JIFFY_LO + 1) << 8)); }
+        uint16_t lbl(const char *n) { return labels_.at(n); }
+        int interval() { return lbl("DBL_CLICK_JIFFIES"); }
+
+        // The middle of slot k's icon, and of the close box's cell.
+        static int iconX(int k) { return (slotX(k) + kIconDx) * 8 + 8; }
+        static int iconY(int k) { return slotY(k) * 16 + 16; }
+        static constexpr int kBoxX = (kWinCx + 1) * 8 + 4, kBoxY = kWinCy * 16 + 8;
+
+        void doubleClick(int k)
+        {
+            click(iconX(k), iconY(k));
+            click(iconX(k), iconY(k));
+            ASSERT_NO_FATAL_FAILURE(runToIdle());
+        }
+
+        // The root directory entry of drawer `name` (8.3, padded to 11) in the image file:
+        // its byte offset, or -1.
+        long drawerEntry(const std::string &name)
+        {
+            std::string pad = name;
+            pad.resize(11, ' ');
+            const std::vector<uint8_t> img = readFile(image_);
+            for (size_t at = 0; at + 32 <= img.size(); at += 32)
+                if (std::memcmp(&img[at], pad.data(), 11) == 0 && (img[at + 11] & 0x10)) return long(at);
+            return -1;
+        }
+        uint16_t firstCluster(const std::string &name)
+        {
+            const long at = drawerEntry(name);
+            EXPECT_GE(at, 0) << name << " not in the image";
+            if (at < 0) return 0;
+            const std::vector<uint8_t> img = readFile(image_);
+            return uint16_t(img[size_t(at) + 26] | (img[size_t(at) + 27] << 8));
+        }
+
+        // Everything the window shows, and the DOS's current directory.
+        struct Shot { std::vector<uint8_t> planes, cwd; uint16_t clus; };
+        Shot shot()
+        {
+            runToIdle();
+            return {planes(), cwdBytes(), cwdClus()};
+        }
+        void expectSame(const Shot &a)
+        {
+            const Shot b = shot();
+            EXPECT_EQ(b.clus, a.clus) << "DOS_CWD_CLUS changed";
+            EXPECT_EQ(b.cwd, a.cwd) << "DOS_CWD_NAME changed";
+            EXPECT_TRUE(b.planes == a.planes) << "the window (font sets 0-8, glyphs or colours) changed";
+        }
+
+        // Root: DESK.PRG, HELLO.TXT, GAME.PRG, SYSTEM, TOOLS (5); TOOLS holds 2, GAMES 1.
+        const std::vector<Fat16File> more_ = {
+            {"HELLO.TXT", blob(30), ""}, {"GAME.PRG", blob(40), ""},
+            {"NOTES.TXT", blob(3), "TOOLS"}, {"RUN.PRG", blob(3), "TOOLS"}, {"CHESS.PRG", blob(3), "GAMES"}};
+        static constexpr int kTools = 4, kGames = 5, kHello = 1, kGame = 2;
+        const std::vector<Entry> tools_ = {{"NOTES.TXT", false}, {"RUN.PRG", false}};
+    };
+
+    // Criteria 1 and 3: a double-click on TOOLS enters it (its first cluster), the window
+    // lists exactly its two entries under its name with the close box, and every slot past
+    // the last shows the empty body.
+    TEST_F(DrawerTest, ADoubleClickOnADrawerEntersItAndListsExactlyItsEntries)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootWindow(more_));
+        const std::vector<Entry> root = rootOf(more_);
+        ASSERT_EQ(root[size_t(kTools)].name, "TOOLS");
+        ASSERT_NO_FATAL_FAILURE(expectWindow(root, "Disk", 6));
+        ASSERT_EQ(cwdClus(), 0);
+        ASSERT_NO_FATAL_FAILURE(doubleClick(kTools));
+        EXPECT_EQ(cwdClus(), firstCluster("TOOLS"));
+        EXPECT_NE(cwdClus(), 0);
+        EXPECT_EQ(cwdName(), "TOOLS");
+        ASSERT_NO_FATAL_FAILURE(expectWindow(tools_, "TOOLS", 2, true));
+        // Criterion 3, stated per slot: past the drawer's last entry each icon slot's cells
+        // and its label row are the window's empty body (no glyph bit, the body's colours).
+        const std::vector<uint8_t> font = readFont(9);
+        long stale = 0;
+        for (int k = 2; k < 24; ++k)
+            for (int cy = slotY(k); cy < slotY(k) + 3; ++cy)
+                for (int cx = slotX(k); cx < slotX(k) + kSlotW; ++cx)
+                {
+                    const uint8_t *b = cellBytes(font, cx, cy);
+                    const bool bad = std::any_of(b, b + 16, [](uint8_t v) { return v != 0; }) || colour(cx, cy) != kWinAttr;
+                    if (bad && stale++ < 4) ADD_FAILURE() << "slot " << k << " cell " << cx << "," << cy << " is not empty";
+                }
+        EXPECT_EQ(stale, 0);
+        EXPECT_EQ(peek(lbl("DC_SLOT")), 0xFF);
+    }
+
+    // Criterion 2: a single press opens nothing.
+    TEST_F(DrawerTest, ASinglePressOnADrawerDoesNotOpenIt)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootWindow(more_));
+        const Shot before = shot();
+        click(iconX(kTools), iconY(kTools));
+        runFrames(interval() + 30);
+        EXPECT_EQ(peek(lbl("DC_SLOT")), kTools) << "the press was not seen on the drawer";
+        expectSame(before);
+    }
+
+    // Criterion 2: the second press `gap` jiffies after the first, as K_GET_JIFFIES reads
+    // them (checked: DC_TIME records each press's reading).
+    class DoubleClickGapTest : public DrawerTest
+    {
+    protected:
+        // One press at slot kTools's icon, made just after a frame boundary.
+        void press()
+        {
+            box_.getMouse()->setButtons(Mouse::kButtonLeft);
+            runFrames(3);
+            box_.getMouse()->setButtons(0);
+            runFrames(2);
+            ASSERT_NO_FATAL_FAILURE(runToIdle());
+        }
+        uint16_t dcTime() { return uint16_t(peek(lbl("DC_TIME")) | (peek(uint16_t(lbl("DC_TIME") + 1)) << 8)); }
+        void pressPair(int gap)
+        {
+            moveTo(iconX(kTools), iconY(kTools));
+            // The jiffies from a press to the module's reading of them (the press is latched
+            // by the last band's interrupt and read by the main loop after the boundary),
+            // measured on the first press and the same for the second, made at the same phase.
+            const uint16_t j0 = jiffies();
+            ASSERT_NO_FATAL_FAILURE(press());
+            ASSERT_EQ(peek(lbl("DC_SLOT")), kTools);
+            const uint16_t t1 = dcTime(), lag = uint16_t(t1 - j0);
+            ASSERT_LT(lag, gap);
+            while (uint16_t(jiffies() - t1) < uint16_t(gap - lag)) runFrames(1);
+            ASSERT_EQ(uint16_t(jiffies() - t1), gap - lag);
+            ASSERT_NO_FATAL_FAILURE(press());
+            gapSeen_ = uint16_t(dcTime() - t1);
+        }
+        int gapSeen_ = -1;
+    };
+
+    TEST_F(DoubleClickGapTest, TwoPressesOneJiffyLongerApartThanTheIntervalDoNotOpen)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootWindow(more_));
+        EXPECT_EQ(interval(), 30) << "DBL_CLICK_JIFFIES";
+        const Shot before = shot();
+        ASSERT_NO_FATAL_FAILURE(pressPair(interval() + 1));
+        EXPECT_EQ(gapSeen_, interval() + 1) << "the presses were not interval + 1 jiffies apart";
+        expectSame(before);
+    }
+
+    // The boundary, the positive side: exactly the interval apart opens.
+    TEST_F(DoubleClickGapTest, TwoPressesExactlyTheIntervalApartOpen)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootWindow(more_));
+        ASSERT_NO_FATAL_FAILURE(pressPair(interval()));
+        EXPECT_EQ(gapSeen_, interval());
+        EXPECT_EQ(cwdClus(), firstCluster("TOOLS"));
+        ASSERT_NO_FATAL_FAILURE(expectWindow(tools_, "TOOLS", 2, true));
+    }
+
+    // Criterion 4: the close box in a drawer goes back to root, titled Disk.
+    TEST_F(DrawerTest, TheCloseBoxInADrawerReturnsToRoot)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootWindow(more_));
+        ASSERT_NO_FATAL_FAILURE(doubleClick(kTools));
+        ASSERT_EQ(cwdName(), "TOOLS");
+        ASSERT_NO_FATAL_FAILURE(expectWindow(tools_, "TOOLS", 2, true));
+        click(kBoxX, kBoxY);
+        ASSERT_NO_FATAL_FAILURE(runToIdle());
+        EXPECT_EQ(cwdClus(), 0);
+        EXPECT_EQ(peek(DOS_CWD_NAME), 0);
+        ASSERT_NO_FATAL_FAILURE(expectWindow(rootOf(more_), "Disk", 6, false));
+    }
+
+    // Criterion 4: in root there is no close box (expectWindow: that cell is background) and
+    // a press on its cell changes nothing.
+    TEST_F(DrawerTest, InRootThereIsNoCloseBoxAndAPressOnItsCellChangesNothing)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootWindow(more_));
+        ASSERT_NO_FATAL_FAILURE(expectWindow(rootOf(more_), "Disk", 6, false));
+        EXPECT_EQ(peek(0x04DB) & 0x80, 0) << "WIN_FLAGS has WIN_MAY_CLOSE in root";
+        const Shot before = shot();
+        click(kBoxX, kBoxY);
+        click(kBoxX, kBoxY);
+        runFrames(40);
+        expectSame(before);
+    }
+
+    // Criterion 5: a double-click on a file's icon (.TXT, .PRG) changes nothing.
+    TEST_F(DrawerTest, ADoubleClickOnAFileChangesNothing)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootWindow(more_));
+        for (int k : {kHello, kGame})
+        {
+            SCOPED_TRACE("slot " + std::to_string(k));
+            const Shot before = shot();
+            ASSERT_NO_FATAL_FAILURE(doubleClick(k));
+            runFrames(40);
+            EXPECT_EQ(peek(lbl("DC_SLOT")), 0xFF);
+            expectSame(before);
+        }
+    }
+
+    // Criterion 6: FS_CHDIR fails (TOOLS's entry deleted from the image after the listing
+    // was drawn): the listing stays and the DOS's current directory is untouched.
+    TEST_F(DrawerTest, WhenFsChdirFailsTheWindowAndTheDirectoryStay)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootWindow(more_));
+        const long at = drawerEntry("TOOLS");
+        ASSERT_GE(at, 0);
+        {
+            std::fstream f(image_, std::ios::binary | std::ios::in | std::ios::out);
+            f.seekp(at);
+            f.put(char(0xE5));                  // deleted
+        }
+        const Shot before = shot();
+        bool called = false;
+        bool carry = false;
+        const uint16_t chdir = lbl("GUI_CHDIR");
+        onTick_ = [&] {
+            auto *cpu = box_.getCpu();
+            if (cpu->reg.PC == chdir + 3) { called = true; carry = cpu->reg.P & 0x01; }   // after JSR FS_CHDIR
+        };
+        ASSERT_NO_FATAL_FAILURE(doubleClick(kTools));
+        runFrames(40);
+        onTick_ = nullptr;
+        EXPECT_TRUE(called) << "FS_CHDIR was not called";
+        EXPECT_TRUE(carry) << "FS_CHDIR did not fail";
+        expectSame(before);
+    }
+
+    // Criteria 7 (1): started in root, into a drawer, File > Quit: root at the ] prompt.
+    TEST_F(DrawerTest, QuitAfterEnteringADrawerFromRootRestoresRoot)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootWindow(more_));
+        ASSERT_NO_FATAL_FAILURE(doubleClick(kTools));
+        ASSERT_EQ(cwdClus(), firstCluster("TOOLS"));
+        ASSERT_NO_FATAL_FAILURE(quitThroughMenu());
+        box_.runInstructions(kRunInstructions);
+        expectAtPrompt();
+        EXPECT_EQ(cwdClus(), 0);
+        EXPECT_EQ(peek(DOS_CWD_NAME), 0);
+    }
+
+    // Criteria 7 (2) and 9: started in TOOLS, back to root by the close box, into GAMES,
+    // Quit: TOOLS at the ] prompt. START_NAME holds TOOLS from start-up throughout.
+    // Criterion 8: with the restore removed from GUI_QUIT, this test fails (run by hand).
+    TEST_F(DrawerTest, QuitRestoresTheDrawerDeskStartedIn)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootWindow(more_, {"OPEN TOOLS\r"}, "/DESK\r"));
+        const uint16_t toolsClus = firstCluster("TOOLS");
+        ASSERT_EQ(cwdClus(), toolsClus);
+        const uint16_t start = lbl("START_NAME");
+        auto startName = [&] {
+            std::string out;
+            for (uint16_t a = start; a < start + 9 && peek(a); ++a) out.push_back(char(peek(a)));
+            return out;
+        };
+        EXPECT_EQ(startName(), "TOOLS");
+        ASSERT_NO_FATAL_FAILURE(expectWindow(tools_, "TOOLS", 2, true));
+        click(kBoxX, kBoxY);
+        ASSERT_NO_FATAL_FAILURE(runToIdle());
+        ASSERT_EQ(cwdClus(), 0);
+        EXPECT_EQ(startName(), "TOOLS");
+        ASSERT_NO_FATAL_FAILURE(doubleClick(kGames));
+        ASSERT_EQ(cwdClus(), firstCluster("GAMES"));
+        ASSERT_EQ(cwdName(), "GAMES");
+        ASSERT_NO_FATAL_FAILURE(expectWindow({{"CHESS.PRG", false}}, "GAMES", 1, true));
+        EXPECT_EQ(startName(), "TOOLS") << "a drawer change overwrote the saved name";
+        ASSERT_NO_FATAL_FAILURE(quitThroughMenu());
+        box_.runInstructions(kRunInstructions);
+        expectAtPrompt();
+        EXPECT_EQ(cwdClus(), toolsClus);
+        EXPECT_EQ(cwdName(), "TOOLS");
+    }
+
+    // Criterion 10: each drop-down over a drawer's listing, dropped and closed, leaves the
+    // window (and the directory) as it was.
+    TEST_F(DrawerTest, DroppingAndClosingAMenuOverADrawerLeavesTheWindowUnchanged)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootWindow(more_));
+        ASSERT_NO_FATAL_FAILURE(doubleClick(kTools));
+        ASSERT_EQ(cwdName(), "TOOLS");
+        const std::vector<uint8_t> rom = readFile(GUI_ROM_PATH);
+        for (int i = 0; i < bar_.count; ++i)
+        {
+            SCOPED_TRACE("title " + bar_.items[size_t(i)].text);
+            const Shot before = shot();
+            const std::vector<uint8_t> font0 = readFont(9);
+            click(titleX(i), bar_.top + 8);
+            ASSERT_NE(peek(MENU_OPEN), 0);
+            EXPECT_NE(readFont(9), font0) << "the drop-down drew nothing over the window";
+            click(600, 380);
+            ASSERT_EQ(peek(MENU_OPEN), 0);
+            expectSame(before);
+        }
+        ASSERT_NO_FATAL_FAILURE(expectWindow(tools_, "TOOLS", 2, true));
+    }
+
+    // Ruling 121: each drawer change re-lists, so the re-list is timed against the window's
+    // budget (500 ms, fails over 1 s): from GUI_CHDIR (the second press's FS_CHDIR) to the
+    // window drawn (GUI_IDLE), into a 24-entry drawer and back to a 24-entry root.
+    TEST_F(DrawerTest, EachDrawerChangeRelistsWithinTheWindowBudget)
+    {
+        std::vector<Fat16File> more = fillers(21);           // root: DESK.PRG, 21, SYSTEM, BIG = 24
+        for (int i = 0; i < 24; ++i)
+        {
+            char name[16];
+            std::snprintf(name, sizeof name, "FILE%02d.DAT", i);
+            more.push_back({name, blob(10), "BIG"});
+        }
+        ASSERT_NO_FATAL_FAILURE(bootWindow(more));
+        ASSERT_EQ(peek(WIN_N), 24);
+        const uint16_t chdir = lbl("GUI_CHDIR");
+        auto *cpu = box_.getCpu();
+        uint64_t t0 = 0;
+        onTick_ = [&] { if (cpu->reg.PC == chdir) t0 = cpu->getCycles(); };
+        auto timed = [&](int x, int y, const char *what) {
+            click(x, y);
+            ASSERT_NO_FATAL_FAILURE(runToIdle());
+            ASSERT_NE(t0, 0u) << what << ": GUI_CHDIR never ran";
+            const uint64_t cycles = cpu->getCycles() - t0;
+            std::printf("[ MEASURE ] %s: FS_CHDIR to the 24-entry window drawn: %llu cycles = %.2f ms "
+                        "(budget 500 ms, fails over 1 s)\n",
+                        what, static_cast<unsigned long long>(cycles), cycles / 4000.0);
+            RecordProperty(std::string("relist_cycles_") + what, std::to_string(cycles));
+            EXPECT_LE(cycles, 4'000'000u) << "over 1 s: the full-redraw row's failure line";
+            t0 = 0;
+        };
+        const int big = 23;
+        click(iconX(big), iconY(big));
+        ASSERT_NO_FATAL_FAILURE(timed(iconX(big), iconY(big), "into_drawer"));
+        ASSERT_EQ(cwdName(), "BIG");
+        EXPECT_EQ(peek(WIN_N), 24);
+        ASSERT_NO_FATAL_FAILURE(timed(kBoxX, kBoxY, "back_to_root"));
+        onTick_ = nullptr;
+        EXPECT_EQ(cwdClus(), 0);
+        ASSERT_NO_FATAL_FAILURE(expectWindow(rootOf(more), "Disk", 24));
     }
 }
