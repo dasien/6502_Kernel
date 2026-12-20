@@ -65,6 +65,7 @@ CHIME_ON         = $02E0
 ; The clock's slow switch (kernel_vars.inc). The prompt puts it back to full speed,
 ; so a program that exits -- or is stopped -- while slow cannot leave the shell slow.
 CPU_SPEED        = $FED4
+GUI_RETURN       = $02F4                ; non-zero: DOS_WARM relaunches the desktop
 MODULE_BANK      = $FE23                ; module-window bank select (DOS_WARM unmaps it)
 POWER_ARM        = $5A
 POWER_FIRE       = $A5
@@ -347,8 +348,11 @@ DOS_SIGNATURE:
 ;   1.27 FS_CHDIR ($AF24): a program enters a root drawer by name, or returns
 ;        to root with an empty name, without the shell's argument parsing
 ;        or its newline
+;   1.28 DOS_WARM relaunches the desktop: with GUI_RETURN non-zero it sets it
+;        to 2 ("returning") and runs "/DESK.PRG" from root (the current drawer
+;        is untouched); if that load fails it clears the flag and lands at ]
 DOS_VERSION:
-    .BYTE $01, $1B                      ; version 1.27 (major, minor)
+    .BYTE $01, $1C                      ; version 1.28 (major, minor)
 
 ; ================================================================
 ; DOS SHELL (CCP) - the MFC/OS front door
@@ -663,6 +667,15 @@ _DOS_WARM:
     STZ MODULE_BANK                     ; window back to scratch RAM: a program may
                                         ; exit here with a bank mapped (DOS runs
                                         ; from $8800-$AFFF, outside the window)
+    LDA GUI_RETURN                      ; a program the desktop launched exited here:
+    BEQ @nodesk                         ;   bring the desktop back
+    LDA #$02
+    STA GUI_RETURN                      ; 2 = "returning" (DESK clears it)
+    LDA #<DOS_DESK_PATH                 ; root path: the drawer is left as it is
+    LDX #>DOS_DESK_PATH
+    JSR _DOS_RUN_FILE                   ; no return on success
+    STZ GUI_RETURN                      ; load failed: no relaunch loop, go to ]
+@nodesk:
     JSR K_PRINT_NEWLINE                 ; one blank line on return so the prompt
                                         ; clears row 0 (a program just cleared+homed)
 _DOS_PROMPT:
@@ -2629,6 +2642,7 @@ MSG_CFG_NAME:    .BYTE "SYSTEM/STARTUP.CFG", 0
 MSG_DOS_COPIED:  .BYTE "COPIED", $0D, $0A, 0
 MSG_DOS_MOVED:   .BYTE "MOVED", $0D, $0A, 0
 MSG_DOS_TOOBIG:  .BYTE "FILE TOO BIG", $0D, $0A, 0
+DOS_DESK_PATH:   .BYTE "/DESK.PRG", 0    ; the desktop, always from root
 MSG_DOS_VER:     .BYTE "MFC/OS ", 0      ; version number appended from DOS_VERSION
 MSG_DOS_SHUTDOWN: .BYTE "DISK IS CONSISTENT - POWERING OFF", 0
 MSG_DOS_MEM:     .BYTE "$0000-$00FF ZERO PAGE", $0D, $0A

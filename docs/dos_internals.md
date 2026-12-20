@@ -219,6 +219,14 @@ program that takes over the machine just needs a reset.
 bank 2), leaves `$B000-$EFFF` as scratch RAM. The DOS runs from `$8800-$AFFF`,
 outside the window, so the store is safe. Added in DOS 1.26.
 
+Next comes the desktop return hook (DOS 1.28). If `GUI_RETURN` (`$02F4`) is
+non-zero, a program the desktop launched has exited through `DOS_WARM`: the hook
+sets `GUI_RETURN` to 2 ("returning") and runs `"/DESK.PRG"` from root through
+`_DOS_RUN_FILE`. The path is absolute, so the current drawer is left unchanged and a
+`DESK.PRG` in it cannot stand in. If the load fails the hook clears `GUI_RETURN` and
+falls through to the prompt, so a missing `DESK.PRG` cannot loop. With the flag clear
+nothing changes.
+
 The difference between a ROM and a program is therefore an implementation detail.
 A ROM is fast, always present and not editable, while a file lives on disk and can
 be assembled and saved. `MODULE_DIR` remains the registry the DOS consults through

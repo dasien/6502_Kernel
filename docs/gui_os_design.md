@@ -111,7 +111,7 @@ Quitting runs, in order:
    the display model below overwrites nine of them and a later program that selects a soft
    font set must not find pixels in it. It takes no parameter.
 3. `STZ GUI_RETURN` (**proposed**, `$02F4`, question 5; 3 bytes of module). `K_RETURN_MODULE`
-   ends in `DOS_WARM`, which is exactly where the proposed return hook tests that flag. A flag left
+   ends in `DOS_WARM`, which is exactly where the return hook tests that flag. A flag left
    set by an earlier launch would make Quit relaunch `DESK`, and the user could not reach `]`
    without STOP. Clearing it here makes Quit always land at `]`.
 4. `JMP K_RETURN_MODULE`. Its clear is `CLEAR_SCREEN`, the routine behind `K_CLEAR_SCREEN`
@@ -1081,17 +1081,17 @@ program's return address (part 1). The desktop's own loader is about 40 bytes of
    launched program runs. A program that ends in
    `JMP DOS_WARM`, which is every program using the glue's `QUITDOS` and so most of `programs/`, lands in
    the DOS. `DOS_WARM` itself first writes `MODULE_BANK = 0` (`STZ`, 3 bytes, DOS 1.26), so bank 2 is
-   unmapped on entry, on both the hook and the no-hook path. The **proposed** `DOS_WARM` hook, about 20
-   bytes, comes after it: if `GUI_RETURN` is non-zero, clear it and run
-   `DESK` by name through `_DOS_RUN_FILE`; the DESK stub maps bank 2 itself. The desktop starts from cold. The user sees the program quit
+   unmapped on entry, on both the hook and the no-hook path. The `DOS_WARM` hook (DOS 1.28), about 20
+   bytes, comes after it: if `GUI_RETURN` is non-zero, set it to 2 ("returning") and run
+   `"/DESK.PRG"` from root through `_DOS_RUN_FILE`, leaving the current drawer as it is; if that load
+   fails, clear the flag and land at `]`. The DESK stub maps bank 2 itself. The desktop starts from cold. The user sees the program quit
    and the desktop reappear.
 6. STOP clears `GUI_RETURN` (the NMI line, question 4), so a break into the monitor and `Q` returns to a
    plain `]` prompt rather than starting another desktop. That prompt also has the window back at RAM,
    because `DOS_WARM` unmapped bank 2.
 
 **Without the hook** the desktop still works. An `RTS` program returns to it, and a `QUITDOS` program
-returns to `]` with `MODULE_BANK` already 0 (the `DOS_WARM` store), so the next program finds scratch RAM in `$B000-$EFFF`; the user types `DESK`. The hook makes the return seamless; it is recommended
-and is a separate small DOS change, not part of the first slices.
+returns to `]` with `MODULE_BANK` already 0 (the `DOS_WARM` store), so the next program finds scratch RAM in `$B000-$EFFF`; the user types `DESK`. The hook (DOS 1.28) makes the return seamless.
 
 ### The `$0400-$07FF` page: a plain `.PRG` may overwrite it
 
