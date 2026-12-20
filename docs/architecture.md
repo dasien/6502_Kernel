@@ -285,7 +285,7 @@ because the two never run at the same time.
 | `$02EE` | Kernel | `PTR_RAMP`, the keyboard pointer's acceleration |
 | `$02EF` | Kernel | `PTR_FLAGS`, bit 0 `PTR_SHOWN`: `K_PTR_SHOW` turned the pointer on (gates the STOP-key clear) |
 | `$02F0-$02F3` | Kernel | `CELL_X`, `CELL_Y`, `CELL_W`, `CELL_H`: the rectangle `K_CELL_FILL` and `K_CELL_BLIT` work on |
-| `$02F4` | Kernel | `GUI_RETURN`, non-zero: quitting a program relaunches the desktop. STOP and RESET clear it |
+| `$02F4` | Kernel | `GUI_RETURN`: 0 = none, 1 = a desktop-launched program is running, 2 = the `DOS_WARM` hook is relaunching DESK. Non-zero at `DOS_WARM` runs `"/DESK.PRG"` from root (the drawer is unchanged; a failed load clears it). STOP and RESET clear it |
 | `$02F5-$02FF` | free | available system RAM |
 | `$0300-$03BD` | DOS | the DOS's workspace (`dos.asm`): mount state, the open file, the config reader |
 
@@ -643,7 +643,7 @@ undefined (`mfc.inc`, the comment above the table). Only one file is open at a t
 | `$AF15` | `BLK_READ_SECTOR` | A/X = LBA low/high; `BLK_BUF_PTR` (`$3A-$3B`) = 512-byte buffer | C set = device error, A = `BLK_STATUS` |
 | `$AF18` | `BLK_WRITE_SECTOR` | as `BLK_READ_SECTOR` | as `BLK_READ_SECTOR` |
 | `$AF1B` | `FS_DELETE` | A/X = name pointer | C set = not mounted or not found |
-| `$AF1E` | `DOS_WARM` | none | re-enter the shell without the banner; does not return |
+| `$AF1E` | `DOS_WARM` | none | re-enter the shell without the banner; does not return. With `GUI_RETURN` non-zero it first sets it to 2 and runs `"/DESK.PRG"` from root (DOS 1.28) |
 | `$AF21` | `FS_RENAME` | A/X = old name, `DOS_PTR2` (`$3E-$3F`) = new name | C set = old name not found or not mounted |
 | `$AF24` | `FS_CHDIR` | A/X = drawer name (resolved in root); empty name = root | C clear = changed `DOS_CWD_CLUS`/`DOS_CWD_NAME`; C set = not mounted, not found or not a drawer (state unchanged); prints nothing |
 

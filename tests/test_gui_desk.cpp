@@ -4169,4 +4169,117 @@ namespace
         EXPECT_EQ(cwdClus(), 0);
         ASSERT_NO_FATAL_FAILURE(expectWindow(rootOf(more), "Disk", 24));
     }
+
+    // GUI slice 5, the DOS half: a program the desktop launched (GUI_RETURN non-zero)
+    // that exits through JMP DOS_WARM brings the desktop back from "/DESK.PRG" in root.
+    class ReturnTest : public DeskTest
+    {
+    protected:
+        static constexpr uint16_t DOS_WARM = 0xAF1E, DOS_CWD_CLUS = 0x0368, DOS_CWD_NAME = 0x036A;
+        static constexpr uint16_t kMark = 0x05FF;     // the state page's unused gap
+
+        // Load address $0800: LDA #flag / STA GUI_RETURN / JMP DOS_WARM.
+        static std::vector<uint8_t> exitProgram(uint8_t flag)
+        {
+            return {0x00, 0x08, 0xA9, flag, 0x8D, 0xF4, 0x02, 0x4C, uint8_t(DOS_WARM & 0xFF), uint8_t(DOS_WARM >> 8)};
+        }
+        // Load address $0800: LDA #$77 / STA kMark / RTS (lands on DOS_WARM).
+        static std::vector<uint8_t> decoyProgram()
+        {
+            return {0x00, 0x08, 0xA9, 0x77, 0x8D, uint8_t(kMark & 0xFF), uint8_t(kMark >> 8), 0x60};
+        }
+        std::string cwdName()
+        {
+            std::string out;
+            for (uint16_t a = DOS_CWD_NAME; a < DOS_CWD_NAME + 9 && peek(a); ++a) out.push_back(char(peek(a)));
+            return out;
+        }
+        uint16_t cwdClus() { return uint16_t(peek(DOS_CWD_CLUS) | (peek(DOS_CWD_CLUS + 1) << 8)); }
+
+        // Step until the PC reaches `pc`, or fail after a bounded number of instructions.
+        bool runTo(uint16_t pc, long limit = 3'000'000)
+        {
+            for (long n = 0; n < limit; ++n)
+            {
+                if (box_.getCpu()->reg.PC == pc) return true;
+                box_.runInstructions(1);
+            }
+            return false;
+        }
+
+        void expectMissingDeskLandsAtPrompt(uint8_t flag)
+        {
+            ASSERT_NO_FATAL_FAILURE(bootFiles({{"BACK.PRG", exitProgram(flag), "TOOLS"},
+                                               {"DESK.PRG", decoyProgram(), "TOOLS"}}));
+            type("ERASE DESK.PRG\r");
+            type("OPEN TOOLS\r");
+            ASSERT_EQ(cwdName(), "TOOLS");
+            ASSERT_EQ(peek(kMark), 0);
+            type("BACK\r");                                // one bounded run: a loop would not reach ]
+            EXPECT_EQ(peek(GUI_RETURN), 0);
+            EXPECT_EQ(peek(kMark), 0) << "the drawer's decoy DESK.PRG ran";
+            EXPECT_EQ(cwdName(), "TOOLS");
+            EXPECT_EQ(bank(), 0) << screen();
+            EXPECT_NE(screen().rfind("TOOLS]"), std::string::npos) << screen();
+        }
+    };
+
+    // Criterion 1: the relaunch. DESK is entered with bank 2 mapped and GUI_RETURN 2.
+    TEST_F(ReturnTest, AProgramExitingThroughDosWarmWithTheFlagSetRelaunchesDeskWithTwo)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootFiles({{"BACK.PRG", exitProgram(1), ""}}));
+        for (char c : std::string("BACK\r")) box_.getPia()->addKeypress(uint8_t(c));
+        ASSERT_TRUE(runTo(0xB000)) << "DESK was not entered\n" << screen();
+        EXPECT_EQ(bank(), 2);
+        EXPECT_EQ(peek(GUI_RETURN), 2);
+    }
+
+    // Criterion 2: with the flag clear, DOS_WARM lands at ] as before.
+    TEST_F(ReturnTest, WithNoFlagTheProgramExitLandsAtThePrompt)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootFiles({{"BACK.PRG", exitProgram(0), ""}}));
+        type("BACK\r");
+        EXPECT_EQ(peek(GUI_RETURN), 0);
+        expectAtPrompt();
+    }
+
+    // Criterion 3: no /DESK.PRG in root (a decoy in the drawer we are in): the flag is
+    // cleared, the prompt appears within the bound, and the decoy never runs.
+    TEST_F(ReturnTest, AMissingRootDeskWithTheFlagOneClearsItAndLandsAtThePrompt)
+    {
+        expectMissingDeskLandsAtPrompt(1);
+    }
+    TEST_F(ReturnTest, AMissingRootDeskWithTheFlagTwoClearsItAndLandsAtThePrompt)
+    {
+        expectMissingDeskLandsAtPrompt(2);
+    }
+
+    // Criterion 4: launched from inside a drawer, DESK is still reached and the drawer
+    // is the one the program was launched from.
+    TEST_F(ReturnTest, TheHookRunsDeskFromRootAndLeavesTheCurrentDrawer)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootFiles({{"BACK.PRG", exitProgram(1), "TOOLS"}}));
+        type("OPEN TOOLS\r");
+        ASSERT_EQ(cwdName(), "TOOLS");
+        const uint16_t clus = cwdClus();
+        ASSERT_NE(clus, 0);
+        for (char c : std::string("BACK\r")) box_.getPia()->addKeypress(uint8_t(c));
+        ASSERT_TRUE(runTo(0xB000)) << "DESK was not entered\n" << screen();
+        EXPECT_EQ(peek(GUI_RETURN), 2);
+        EXPECT_EQ(cwdName(), "TOOLS");
+        EXPECT_EQ(cwdClus(), clus);
+    }
+
+    // Criterion 5: STOP, then Q in the monitor, lands at ] and does not relaunch DESK.
+    TEST_F(ReturnTest, StopThenQuitInTheMonitorDoesNotRelaunchDesk)
+    {
+        ASSERT_NO_FATAL_FAILURE(boot());
+        poke(GUI_RETURN, 1);
+        box_.getCpu()->requestNmi();
+        box_.runInstructions(kRunInstructions);
+        ASSERT_EQ(peek(GUI_RETURN), 0);
+        type("Q\r");
+        EXPECT_EQ(peek(GUI_RETURN), 0);
+        expectAtPrompt();
+    }
 }
