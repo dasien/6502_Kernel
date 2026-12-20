@@ -7,7 +7,9 @@
 ; Reached from DESK.PRG (programs/desk), a 21-byte stub that maps bank 2 and jumps to
 ; $B000. A module's window is ROM, so this keeps no writable state in $B000-$EFFF;
 ; its state page is $0400-$07FF and its zero page $45-$5A (docs/gui_os_design.md,
-; Question 3). It leaves through K_RETURN_MODULE, as BASIC and FORTH do.
+; Question 3), and START_NAME is in page 2 ($02F5-$02FD, kernel_vars.inc), where a
+; program DESK launches cannot overwrite it. It leaves through K_RETURN_MODULE, as
+; BASIC and FORTH do.
 ;
 ; The display is the glyph-tiled framebuffer of Question 1, option A: a 640x400
 ; 1-bit plane held in nine font sets, one per raster band (8 bands of 3 cell rows
@@ -32,6 +34,7 @@
 
 ; The $FF00 ABI entries this module calls.
 K_GET_KEYSTROKE  = $FF09
+K_CLEAR_SCREEN   = $FF0C
 K_RETURN_MODULE  = $FF12
 K_WAIT_FRAME     = $FF42
 K_SET_ATTR       = $FF2D
@@ -145,6 +148,9 @@ SLOT_DY          = 3            ;   (under the title row, the info line and a bl
 ICON_DX          = 5            ; the 2x2-cell icon's column in its slot (centred)
 REC_ATTR         = 11           ; a record: 11 name, 1 attribute, 3 size, 1 spare
 REC_SIZE         = 12
+LAUNCH_LOW       = $0800        ; GUI_LAUNCH: a body must start at or above user RAM's start
+LAUNCH_END       = $8800        ;   and end at or below $87FF (this is one past it)
+KIND_PRG         = 0            ; (WIN_KIND's EXT_TAB order: PRG first)
 KIND_FILE        = 3            ; icon kinds: 0 program, 1 text, 2 basic, 3 file, 4 folder
 KIND_FOLDER      = 4
 DBL_CLICK_JIFFIES = 30          ; a double-click: two presses on one drawer at most this many
@@ -198,7 +204,8 @@ BAND_SET         = $0400        ; 16 B: font set of each band, indexed by band (
 BAND_IDX         = $0410        ;    the band whose start the next raster IRQ switches to
 ; Drawer navigation (slice 4, "The directory window" below), in the gap after BAND_IDX:
 ; nothing else in the module writes these, and a drawer change writes only DC_*.
-START_NAME       = $0411        ; 9 B: DOS_CWD_NAME as DESK found it, restored by GUI_QUIT
+; START_NAME, the drawer DESK started in (restored by GUI_QUIT), is page 2's $02F5-$02FD
+; (kernel_vars.inc): it must outlive a launched program, which may write all of this page.
 DC_SLOT          = $041A        ; the drawer slot of the last press, $FF none (the double-click)
 DC_TIME          = $041B        ; 2  the jiffies of the last press on a drawer
 TXT_MASKL        = $0420        ; GUI_GLYPH: the glyph's columns in the left font byte
@@ -343,9 +350,11 @@ WIN_RECSZ        = 16
 .assert WIN_REC = DLG_BUF + DLG_BUF_SIZE, error, "the records do not follow the copy buffer"
 .assert WIN_REC + WIN_MAX * WIN_RECSZ = $0800, error, "the records are not the state page's last 384 bytes"
 .assert WIN_RECSZ = 16 && WIN_MAX = 24, error, "a record is 16 bytes and a page 24 records (Question 5)"
-; The drawer DESK restores on quit is saved where no drawer change, listing, menu or dialog
-; writes: after BAND_IDX, before the glyph renderer's state, below every other block.
-.assert START_NAME = BAND_IDX + 1 && START_NAME + 9 = DC_SLOT && DC_TIME = DC_SLOT + 1, error, "drawer state mis-sized"
+; The drawer DESK restores on quit is saved in page 2, above GUI_RETURN (RESET and STOP
+; clear page 2 only up to it) and below $02FE, outside the state page a program may write.
+; The double-click state stays here, after BAND_IDX, below every other block.
+.assert START_NAME = GUI_RETURN + 1 && START_NAME + 9 <= $02FE, error, "START_NAME is not $02F5-$02FD"
+.assert DC_SLOT > BAND_IDX && DC_TIME = DC_SLOT + 1, error, "drawer state mis-sized"
 .assert DC_TIME + 2 <= TXT_MASKL && TXT_MASKL < NAME_BUF && NAME_BUF + 16 <= R_TOP, error, "drawer state overlaps the renderer's"
 .assert DC_TIME + 2 <= WIN_FIRST && DC_TIME + 2 <= DLG_FIRST && DC_TIME + 2 <= WIN_REC, error, "drawer state overlaps the window, dialog or records"
 
@@ -377,11 +386,15 @@ GUI_CALL_MAIN:
 ; nine font sets, the cell plane, the hardware cursor hidden, and the band handler.
 ; ----------------------------------------------------------------
 GUI_INIT:
-        LDX #8                  ; the drawer DESK started in, before anything can change
-@cwd:   LDA DOS_CWD_NAME,X      ;   the directory (GUI_QUIT restores it, even from the
-        STA START_NAME,X        ;   no-font path below)
+        LDA GUI_RETURN          ; 2: back from a program DESK launched (either return
+        CMP #2                  ;   path), so START_NAME is still the drawer DESK first
+        BEQ @kept               ;   started in: keep it
+        LDX #8                  ; any other value: the drawer DESK starts in, before
+@cwd:   LDA DOS_CWD_NAME,X      ;   anything can change the directory (GUI_QUIT restores
+        STA START_NAME,X        ;   it, even from the no-font path below)
         DEX
         BPL @cwd
+@kept:  STZ GUI_RETURN          ; the flag is spent: a later DOS_WARM lands at ]
         LDA #$FF
         STA DC_SLOT             ; no press yet
         JSR GUI_LOAD_FONT       ; first, while a failure can still leave cleanly
@@ -1804,6 +1817,16 @@ GUI_NOP:
 ; The order matters (docs/gui_os_design.md, "Quitting and DOS state intact").
 ; ----------------------------------------------------------------
 GUI_QUIT:
+        JSR GUI_TEARDOWN
+        LDA #<START_NAME        ; the drawer DESK started in (empty: root). FS_CHDIR resolves
+        LDX #>START_NAME        ;   it in root, so it restores from inside another drawer
+        JSR FS_CHDIR            ;   (a failure is ignored: Quit still quits)
+        STZ GUI_RETURN          ; Quit always lands at ], never relaunches DESK
+        JMP K_RETURN_MODULE     ; unmaps bank 2, clears the screen (which shows the
+                                ;   hardware cursor again), enters DOS_WARM
+
+; GUI_TEARDOWN - the desktop's hold on the machine let go, as Quit and a launch both need.
+GUI_TEARDOWN:
         LDA #$00                ; pointer hidden, capture released, PTR_SHOWN clear:
         JSR K_PTR_SHOW          ;   a later program's STOP must not clear its screen
         LDA #$00
@@ -1814,13 +1837,93 @@ GUI_QUIT:
         LDA #kCmdFontRom
         STA VREG_CMD            ; render from the ROM font again
         LDA #$00
-        JSR GUI_FONT_SET        ; set 0 (the clear below does this too; stated here)
-        LDA #<START_NAME        ; the drawer DESK started in (empty: root). FS_CHDIR resolves
-        LDX #>START_NAME        ;   it in root, so it restores from inside another drawer
-        JSR FS_CHDIR            ;   (a failure is ignored: Quit still quits)
-        STZ GUI_RETURN          ; Quit always lands at ], never relaunches DESK
-        JMP K_RETURN_MODULE     ; unmaps bank 2, clears the screen (which shows the
-                                ;   hardware cursor again), enters DOS_WARM
+        JMP GUI_FONT_SET        ; set 0 (a clear of the screen does this too; stated here)
+
+; ----------------------------------------------------------------
+; GUI_LAUNCH - run the .PRG named in WIN_STR (in the current directory), whose listing
+; record is at MENU_PTR (docs/gui_os_design.md, "Launching a .PRG and returning").
+; The bounds are checked before anything is torn down: a body starting below $0800
+; (user RAM's start) or running past $87FF (its end), or a file too short to have a
+; load address, is refused -- the file is closed and DESK carries on as it was, with
+; GUI_RETURN untouched. Otherwise: the teardown Quit does, a cleared text screen in the
+; default colours with the cursor home, GUI_RETURN = 1 (a program DESK launched is
+; running), the body streamed to its header address, and a JSR to it on a fresh stack.
+; Two ways back, both into DESK's cold start with GUI_RETURN 2 ("returning"), so GUI_INIT
+; keeps START_NAME: JMP DOS_WARM (the DOS hook sets 2 and runs /DESK.PRG), or RTS, which
+; lands here and sets 2 itself. Nothing after the JSR reads the state page, which the
+; program may have overwritten; this code is bank 2's ROM.
+; ----------------------------------------------------------------
+GUI_LAUNCH:
+        LDY #REC_SIZE+2         ; the size: 64 KB or more cannot fit
+        LDA (MENU_PTR),Y
+        BEQ @len
+@no:    RTS                     ; refused, nothing opened
+@len:   DEY
+        LDA (MENU_PTR),Y        ; WTMP = the body's length, the size less the 2-byte header
+        STA WTMP+1
+        DEY
+        LDA (MENU_PTR),Y
+        SEC
+        SBC #2
+        STA WTMP
+        LDA WTMP+1
+        SBC #0
+        STA WTMP+1
+        BCC @no                 ; under 2 bytes: no load address
+        LDA #<WIN_STR
+        LDX #>WIN_STR
+        LDY #0                  ; read
+        JSR FS_OPEN
+        BCS @no
+        JSR FS_GETB             ; the load address, low
+        BCS @close
+        STA TXT_PTR
+        JSR FS_GETB             ;   and high
+        BCS @close
+        STA TXT_PTR+1
+        CMP #>LAUNCH_LOW        ; below $0800: refused
+        BCC @close
+        LDA TXT_PTR             ; WTMP = the address past the body's last byte
+        CLC
+        ADC WTMP
+        STA WTMP
+        LDA TXT_PTR+1
+        ADC WTMP+1
+        STA WTMP+1
+        BCS @close              ; past $FFFF
+        CMP #>LAUNCH_END
+        BCC @fits               ; ends by $87FF with room in the page
+        BNE @close              ;   past $88FF: refused
+        LDA WTMP
+        BNE @close              ; $8801 or more: past $87FF
+@fits:  LDA TXT_PTR             ; WTMP = the entry, the load address
+        STA WTMP
+        LDA TXT_PTR+1
+        STA WTMP+1
+        JSR GUI_TEARDOWN        ; accepted: from here on the desktop is gone
+        JSR K_CLEAR_SCREEN      ; text, the default colours, the cursor home and shown
+        LDA #1
+        STA GUI_RETURN          ; a program DESK launched is running
+@byte:  JSR FS_GETB             ; the body to (TXT_PTR), checked to fit above
+        BCS @eof
+        STA (TXT_PTR)
+        INC TXT_PTR
+        BNE @byte
+        INC TXT_PTR+1
+        BRA @byte
+@eof:   JSR FS_CLOSE
+        LDX #$FF                ; a fresh stack for the program
+        TXS
+        JSR @run                ; the program's RTS comes back here
+        CLD                     ; whatever the program left: binary mode, interrupts on
+        CLI
+        LDA #2
+        STA GUI_RETURN          ; "returning", as the DOS hook leaves it on the other path
+        LDX #$FF
+        TXS
+        JMP GUI_ENTRY           ; the cold start, which keeps START_NAME and clears the flag
+@run:   JMP (WTMP)
+@close: JMP FS_CLOSE            ; refused: closed, and DESK carries on as it was
 
 ; ================================================================
 ; Dialogs: a table interpreter over the spare-font-set overlay (docs/gui_os_design.md,
@@ -2699,8 +2802,9 @@ GUI_DIR_WINDOW:
 ; GUI_WIN_CLICK - a press at (HIT_X, HIT_Y) with no menu open and off the bar's titles.
 ;   on the close box (only while WIN_FLAGS has WIN_MAY_CLOSE): back to root
 ;   on a drawer's icon, the second press on it within DBL_CLICK_JIFFIES: open the drawer
-;   on a drawer's icon otherwise: remember it and when (DC_SLOT, DC_TIME)
-;   anywhere else (a file's icon, the body, the desktop): forget any first press
+;   on a .PRG's icon, the same: run the program (GUI_LAUNCH)
+;   on a drawer's or a .PRG's icon otherwise: remember it and when (DC_SLOT, DC_TIME)
+;   anywhere else (another file's icon, the body, the desktop): forget any first press
 ; A single press opens nothing, and nothing is highlighted. Hit tests are on the icons'
 ; 2x2 cells and the close box's cell, through GUI_INREGION.
 ; ----------------------------------------------------------------
@@ -2759,8 +2863,12 @@ GUI_WIN_CLICK:
         LDY #REC_ATTR
         LDA (MENU_PTR),Y
         AND #ATTR_DRAWER
-        BEQ @miss               ; a file: no double-click to finish
-        JSR K_GET_JIFFIES
+        BNE @dc                 ; a drawer
+        JSR WIN_KIND
+        CMP #KIND_PRG
+        BEQ @dc                 ; a .PRG: a double-click runs it
+        JMP @miss               ; any other file: no double-click to finish
+@dc:    JSR K_GET_JIFFIES
         STA WTMP
         STX WTMP+1
         LDA WIN_I
@@ -2787,10 +2895,15 @@ GUI_WIN_CLICK:
         BCS @r                  ; too slow
         LDA #$FF
         STA DC_SLOT
-        JSR WIN_LABEL           ; WIN_STR = the drawer's name, as FS_CHDIR reads one
+        JSR WIN_LABEL           ; WIN_STR = the name, as FS_CHDIR and FS_OPEN read one
+        LDY #REC_ATTR
+        LDA (MENU_PTR),Y
+        AND #ATTR_DRAWER
+        BEQ @prg
         LDA #<WIN_STR
         LDX #>WIN_STR
         JMP GUI_CHDIR
+@prg:   JMP GUI_LAUNCH          ; a .PRG (the only file kind that gets here)
 @r:     RTS
 @miss:  LDA #$FF
         STA DC_SLOT
@@ -3384,4 +3497,5 @@ BAND_LINE_HI:
 .export DLG_COPY_BAND           ; for the tests: the band copy, called alone (bd_6502kern-417)
 .export GUI_DIR_WINDOW, WIN_OPEN, WIN_DRAW, WIN_ERASE, WIN_LIST, WIN_SHOW_LIST
 .export ICON_PRG, ICON_TXT, ICON_BAS, ICON_FILE, ICON_FOLDER, STR_DISK
+.export GUI_LAUNCH
 .export GUI_WIN_CLICK, GUI_CHDIR, DBL_CLICK_JIFFIES, START_NAME, DC_SLOT, DC_TIME, CLOSE_BOX
