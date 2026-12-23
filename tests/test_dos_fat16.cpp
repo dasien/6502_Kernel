@@ -45,8 +45,8 @@ constexpr uint16_t kFsDirNext = 0xAF12;
 constexpr uint16_t kFsDelete = 0xAF1B;
 constexpr uint16_t kFsRename = 0xAF21;
 constexpr uint16_t kFsChdir = 0xAF24;
-constexpr uint16_t kDosCwdClus = 0x0368;
-constexpr uint16_t kDosCwdName = 0x036A; // 9 bytes, NUL-terminated
+constexpr uint16_t kDosCwdClus = MFC_DOS_CWD_CLUS;
+constexpr uint16_t kDosCwdName = MFC_DOS_CWD_NAME; // 9 bytes, NUL-terminated
 
 // DOS second name pointer (FS_RENAME new name).
 constexpr uint16_t kDosPtr2 = 0x003E;

@@ -3650,7 +3650,7 @@ namespace
     TEST_F(WindowTest, InsideADrawerTheTitleIsItsNameAndDotEntriesAreNotShown)
     {
         ASSERT_NO_FATAL_FAILURE(bootWindow({}, {"OPEN SYSTEM\r"}, "/DESK\r"));
-        ASSERT_EQ(peek(0x036A), 'S') << "DESK did not start in SYSTEM";
+        ASSERT_EQ(peek(MFC_DOS_CWD_NAME), 'S') << "DESK did not start in SYSTEM";
         ASSERT_NO_FATAL_FAILURE(expectWindow({{"DESK.FNT", false}}, "SYSTEM", 1, true));
         EXPECT_EQ(kindOf({"DESK.FNT", false}), kFile);
         // No record starts with a dot.
@@ -3660,7 +3660,7 @@ namespace
     TEST_F(WindowTest, InRootTheTitleIsDisk)
     {
         ASSERT_NO_FATAL_FAILURE(bootWindow({}));
-        ASSERT_EQ(peek(0x036A), 0);
+        ASSERT_EQ(peek(MFC_DOS_CWD_NAME), 0);
         ASSERT_NO_FATAL_FAILURE(expectWindow(rootOf({}), "Disk", 2));
     }
 
@@ -3668,7 +3668,7 @@ namespace
     TEST_F(WindowTest, AnEmptyDrawerShowsTheEmptyWindowAndACountOfZero)
     {
         ASSERT_NO_FATAL_FAILURE(bootWindow({}, {"NEWDRAWER EMPTY\r", "OPEN EMPTY\r"}, "/DESK\r"));
-        ASSERT_EQ(peek(0x036A), 'E') << "DESK did not start in EMPTY";
+        ASSERT_EQ(peek(MFC_DOS_CWD_NAME), 'E') << "DESK did not start in EMPTY";
         ASSERT_NO_FATAL_FAILURE(expectWindow({}, "EMPTY", 0, true));
     }
 
@@ -3820,7 +3820,7 @@ namespace
     class DrawerTest : public WindowTest
     {
     protected:
-        static constexpr uint16_t DOS_CWD_CLUS = 0x0368, DOS_CWD_NAME = 0x036A, JIFFY_LO = 0x31;
+        static constexpr uint16_t DOS_CWD_CLUS = MFC_DOS_CWD_CLUS, DOS_CWD_NAME = MFC_DOS_CWD_NAME, JIFFY_LO = 0x31;
 
         uint16_t cwdClus() { return uint16_t(peek(DOS_CWD_CLUS) | (peek(DOS_CWD_CLUS + 1) << 8)); }
         std::string cwdName()
@@ -4175,7 +4175,8 @@ namespace
     class ReturnTest : public DeskTest
     {
     protected:
-        static constexpr uint16_t DOS_WARM = 0xAF1E, DOS_CWD_CLUS = 0x0368, DOS_CWD_NAME = 0x036A;
+        static constexpr uint16_t DOS_WARM = MFC_DOS_WARM, DOS_CWD_CLUS = MFC_DOS_CWD_CLUS,
+                                  DOS_CWD_NAME = MFC_DOS_CWD_NAME;
         static constexpr uint16_t kMark = 0x05FF;     // the state page's unused gap
 
         // Load address $0800: LDA #flag / STA GUI_RETURN / JMP DOS_WARM.
@@ -4290,7 +4291,7 @@ namespace
     class LaunchTest : public DrawerTest
     {
     protected:
-        static constexpr uint16_t DOS_WARM = 0xAF1E, kMark = 0x8000, CURSOR_X = 0x0276, CURSOR_Y = 0x0277,
+        static constexpr uint16_t DOS_WARM = MFC_DOS_WARM, kMark = 0x8000, CURSOR_X = 0x0276, CURSOR_Y = 0x0277,
                                   K_RASTER_IRQ = 0xFF45, K_CLEAR_SCREEN = 0xFF0C, VREG_CMD = 0xFE32,
                                   kStartName = 0x02F5;
         static constexpr uint8_t kCmdFontReset = 0x0A, kTrash = 0xE5;

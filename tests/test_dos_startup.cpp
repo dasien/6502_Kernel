@@ -207,6 +207,17 @@ TEST_F(DosStartupTest, ThePromptPutsTheClockBackToFullSpeed)
     EXPECT_EQ(box_.clockHz(), 4000000u);
 }
 
+/* VERSION states the shipped number. A version bump changes this line with it.
+   The sign-on box shows the same text, indented inside its border; only VERSION
+   prints it at column 0. */
+TEST_F(DosStartupTest, VersionPrintsOnePointTwentyEight)
+{
+    bootWith("");
+    for (char c : std::string("VERSION\r")) box_.getPia()->addKeypress(c);
+    box_.runInstructions(100000);
+    EXPECT_NE(screen().find("\nMFC/OS 1.28"), std::string::npos) << screen();
+}
+
 /* HELP lists RESTART and SHUTDOWN. SHUTDOWN's help line was written when the verb
    was, and never put in the table, so HELP did not mention it. HELP pages, so the
    screens are collected across the --MORE-- break. */

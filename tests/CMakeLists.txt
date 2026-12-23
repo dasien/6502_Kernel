@@ -217,6 +217,19 @@ target_include_directories(dos_blockio_tests PRIVATE
 
 target_compile_features(dos_blockio_tests PRIVATE cxx_std_20)
 
+# The DOS addresses the FAT16 and DESK tests peek at or jump to come from mfc.inc,
+# read at configure time; io_equates_agree holds mfc.inc to dos.asm.
+set(MFC_INC_PATH ${CMAKE_SOURCE_DIR}/programs/common/mfc.inc)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${MFC_INC_PATH})
+set(MFC_DOS_DEFINITIONS "")
+foreach(_name DOS_WARM DOS_CWD_NAME DOS_CWD_CLUS)
+    file(STRINGS ${MFC_INC_PATH} _line REGEX "^${_name}[ \t]*=")
+    if(NOT _line MATCHES "=[ \t]*\\$([0-9A-Fa-f]+)")
+        message(FATAL_ERROR "${_name} not found in ${MFC_INC_PATH}")
+    endif()
+    list(APPEND MFC_DOS_DEFINITIONS MFC_${_name}=0x${CMAKE_MATCH_1})
+endforeach()
+
 # Create test executable for the DOS FAT16 driver (runs the real dos.rom 6502
 # mount + directory + file-read routines against a built FAT16 image)
 add_executable(dos_fat16_tests
@@ -249,6 +262,7 @@ target_include_directories(dos_fat16_tests PRIVATE
 )
 
 target_compile_features(dos_fat16_tests PRIVATE cxx_std_20)
+target_compile_definitions(dos_fat16_tests PRIVATE ${MFC_DOS_DEFINITIONS})
 
 # Spike: emulated 6551 ACIA + ported XMODEM receiver (headless end-to-end)
 add_executable(acia_xmodem_tests
@@ -1112,6 +1126,7 @@ target_include_directories(gui_desk_tests PRIVATE
 target_compile_features(gui_desk_tests PRIVATE cxx_std_20)
 
 target_compile_definitions(gui_desk_tests PRIVATE
+    ${MFC_DOS_DEFINITIONS}
     DESK_PRG_PATH="${CMAKE_BINARY_DIR}/programs/desk/desk/DESK.PRG"
     DESK_FNT_PATH="${CMAKE_SOURCE_DIR}/programs/desk/DESK.FNT"
     GUI_ROM_PATH="${CMAKE_BINARY_DIR}/kernel/gui.rom"

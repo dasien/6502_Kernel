@@ -110,7 +110,7 @@ Quitting runs, in order:
 2. `kCmdFontReset` (`$0A`) through `VREG_CMD`. It reloads CP437 into every font set, because
    the display model below overwrites nine of them and a later program that selects a soft
    font set must not find pixels in it. It takes no parameter.
-3. `STZ GUI_RETURN` (**proposed**, `$02F4`, question 5; 3 bytes of module). `K_RETURN_MODULE`
+3. `STZ GUI_RETURN` (`$02F4`, question 5; 3 bytes of module). `K_RETURN_MODULE`
    ends in `DOS_WARM`, which is exactly where the return hook tests that flag. A flag left
    set by an earlier launch would make Quit relaunch `DESK`, and the user could not reach `]`
    without STOP. Clearing it here makes Quit always land at `]`.
@@ -1022,7 +1022,7 @@ and its state fits the 23 free bytes. The pointer, cell and font routines pass. 
 
 Two additions to the DOS ROM, both **proposed**; neither touches the kernel ROM.
 
-- The `DOS_WARM` hook (question 5): about 20 bytes, plus the 3-byte `STZ MODULE_BANK` that DOS 1.26 already carries on `DOS_WARM` entry. `dos.map` (map) gives `CODE` `$8800-$AA11`
+- The `DOS_WARM` hook (question 5): 30 bytes (20 of code and the 10-byte `"/DESK.PRG"` string), plus the 3-byte `STZ MODULE_BANK` that DOS 1.26 already carries on `DOS_WARM` entry. `dos.map` (map) gives `CODE` `$8800-$AA11`
   (`$2212`) and `DOSJUMP` sits at `$AF00`, so `$AF00 - $AA12 = $04EE` = **1,262 bytes** free.
 - `FS_CHDIR` appended to the DOS ABI at `$AF24` (the table ends at `$AF23`): about 30 bytes
   (`_DOS_DO_OPEN` less its shell argument parsing). Also **proposed**: export `DOS_CWD_NAME` and the
@@ -1086,8 +1086,8 @@ loop and the `JSR`. A double-click on a `.PRG`'s icon runs it; a double-click on
    the way back. A program that ends in
    `JMP DOS_WARM`, which is every program using the glue's `QUITDOS` and so most of `programs/`, lands in
    the DOS. `DOS_WARM` itself first writes `MODULE_BANK = 0` (`STZ`, 3 bytes, DOS 1.26), so bank 2 is
-   unmapped on entry, on both the hook and the no-hook path. The `DOS_WARM` hook (DOS 1.28), about 20
-   bytes, comes after it: if `GUI_RETURN` is non-zero, set it to 2 ("returning") and run
+   unmapped on entry, on both the hook and the no-hook path. The `DOS_WARM` hook (DOS 1.28), 30
+   bytes with its path string, comes after it: if `GUI_RETURN` is non-zero, set it to 2 ("returning") and run
    `"/DESK.PRG"` from root through `_DOS_RUN_FILE`, leaving the current drawer as it is; if that load
    fails, clear the flag and land at `]`. The DESK stub maps bank 2 itself. The desktop starts from cold. The user sees the program quit
    and the desktop reappear.
@@ -1265,7 +1265,7 @@ ROM. Slice 0 is the measurement part 1 asked for, and its code does not merge.
 | 2 | **Menu bar** | A menu bar with proportional text. Clicking a title drops a menu, clicking an item calls its routine, and `Quit` returns to `]` | module about 3 KB (text 1.5 KB, menus 1.2 KB, hit testing and flags); kernel `K_CELL_FILL`, `K_CELL_BLIT`, `K_FONT_PUT` 245 B |
 | 3 | **Dialog box** | An OK/Cancel dialog from a data table, drawn over the desktop and removed with the screen intact (the spare-font-set overlay, measured against slice 0) | module about 1.4 KB |
 | 4 | **Desktop lists a directory** | A window shows the disk's files and drawers as icons with names. Opening a drawer shows its files, and quitting restores the previous drawer | module about 2.5 KB; `FS_CHDIR` (DOS) about 30 B; `K_DEC_STR` 51 B |
-| 5 | **Launch and return** | Double-click a `.PRG`: the screen goes to text, the program runs, and quitting brings the desktop back | loader about 40 B plus teardown, and the 3 B `STZ GUI_RETURN` on quit and on cold start; `GUI_RETURN`, the NMI additions and the RESET line (kernel 18 B); the DOS hook about 20 B (after the `STZ MODULE_BANK` that `DOS_WARM` now does on entry, DOS 1.26, so both paths return with the window unmapped) |
+| 5 | **Launch and return** | Double-click a `.PRG`: the screen goes to text, the program runs, and quitting brings the desktop back | loader about 40 B plus teardown, and the 3 B `STZ GUI_RETURN` on quit and on cold start; `GUI_RETURN`, the NMI additions and the RESET line (kernel 18 B); the DOS hook 30 B (after the `STZ MODULE_BANK` that `DOS_WARM` now does on entry, DOS 1.26, so both paths return with the window unmapped) |
 | 6 | **Application model** | First, DESK moves to content-only menu and dialog tables, with the toolkit computing layout and refusing tables over its limits (question 3). Then `HELLO.PRG` with the GUI header shows its icon on the desktop and opens its dialog, from the desktop and standalone | layout routines about 600 B (**estimate**), less the geometry they replace; `libmfcgui` about 400 lines of C and assembly; the entry table |
 | 7 | **Processes** | The desktop shows a clock and a blinking caret from the timer table | about 300 B (adapted from `process1.s`, `process2.s`) |
 
