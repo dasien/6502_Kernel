@@ -226,13 +226,15 @@ time. Monitor variables that must survive a trip through BASIC start above it.
 
 #### Available Memory Ranges
 
-`$02E9-$02FF` is free, 23 bytes. Beyond that, `$0500-$07FF` is already taken by
-the assembler's identifier buffers and symbol table.
+`$02FE-$02FF` is free, 2 bytes: `$02E9-$02F4` is the GUI kernel state (pointer,
+cell rectangle, `GUI_RETURN`) and `$02F5-$02FD` is DESK's `START_NAME`, as
+`architecture.md`'s page-2 table shows. Beyond that, `$0500-$07FF` is already
+taken by the assembler's identifier buffers and symbol table.
 
 #### Variable Allocation Guidelines
 
 1. Add the definition to `kernel_vars.inc`, not to `monitor.asm`.
-2. Place it after the existing allocations, starting at `$02E9`.
+2. Place it after the existing allocations, in `$02FE-$02FF`.
 3. Use the naming convention `MON_[COMMAND]_[PURPOSE]`.
 4. Give it a comment saying what it holds and how wide it is.
 5. Keep a command's variables together.
@@ -558,7 +560,7 @@ recognise than a dozen bespoke ones.
 
 1. Choose a command letter from the free ones listed in section 1.
 2. Design the command syntax, including its parameter format and validation.
-3. Allocate any variables in `kernel_vars.inc`, starting at `$02E9`.
+3. Allocate any variables in `kernel_vars.inc`, in `$02FE-$02FF`.
 4. Add entries to all three jump and mapping tables.
 5. Implement the parser as `PARSE_CMD_[NAME]`.
 6. Implement the command as `CMD_[NAME]`.

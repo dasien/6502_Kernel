@@ -1064,21 +1064,26 @@ directory.
 
 The desktop does **not** call the shell. It loads the program itself, because the shell's loader
 (`_DOS_RUN_FILE`) is not in the ABI and never returns: it resets the stack and pushes `DOS_WARM` as the
-program's return address (part 1). The desktop's own loader is about 40 bytes of module
-(**estimate**: `FS_OPEN`, two `FS_GETB` for the load address, a store loop).
+program's return address (part 1). The desktop's own loader is `GUI_LAUNCH` in bank 2 (slice 5,
+bd_6502kern-e6c): `FS_OPEN`, two `FS_GETB` for the load address, the bounds check, the teardown, a store
+loop and the `JSR`. A double-click on a `.PRG`'s icon runs it; a double-click on any other file does nothing.
 
 1. Tear the GUI down as quit does (part 1: `K_RASTER_IRQ` with 0, then `kCmdFontReset`), but clear with
    `JSR K_CLEAR_SCREEN` (`$FF0C`) rather than leaving through `K_RETURN_MODULE`, because the desktop
    must stay mapped and keep its stack. The program starts on a text screen in the default colours with
    the cursor home and no handler left pointing into bank 2.
-2. Set `GUI_RETURN` (**proposed**, `$02F4`) to 1.
-3. `FS_OPEN` the name, read the 2-byte header, stream the body to the load address. Refuse a body that
-   would pass `$87FF`, because stores above it land in the DOS ROM and are silently discarded.
+2. Set `GUI_RETURN` (`$02F4`) to 1.
+3. `FS_OPEN` the name, read the 2-byte header, stream the body to the load address. The bounds are
+   checked first, before step 1 (ruling 144): a body that starts below `$0800` (user RAM's start) or
+   would pass `$87FF` (stores above it land in the DOS ROM and are silently discarded) is refused, the
+   file closed and the desktop left as it was, `GUI_RETURN` still 0. A body starting exactly at `$0800`
+   or ending exactly at `$87FF` runs.
 4. `JSR` the load address. Bank 2 stays mapped while the program runs, because a plain program does not touch `MODULE_BANK`.
-5. **Return, two cases.** A program that ends in `RTS` returns to the instruction after the `JSR`, in
-   bank 2, and the desktop clears `GUI_RETURN` (`STZ`, 3 bytes) and re-initialises from cold
-   (consequence 3 below). Every cold start of the desktop clears the flag, so it is set only while a
-   launched program runs. A program that ends in
+5. **Return, two cases, both into the desktop's cold start with `GUI_RETURN` 2.** 2 means "returning"
+   on both paths (ruling 145). A program that ends in `RTS` returns to the instruction after the `JSR`, in
+   bank 2; the loader sets `GUI_RETURN` to 2 and re-enters the cold start (consequence 3 below). Every
+   cold start of the desktop clears the flag, so it is set only while a launched program runs and on
+   the way back. A program that ends in
    `JMP DOS_WARM`, which is every program using the glue's `QUITDOS` and so most of `programs/`, lands in
    the DOS. `DOS_WARM` itself first writes `MODULE_BANK = 0` (`STZ`, 3 bytes, DOS 1.26), so bank 2 is
    unmapped on entry, on both the hook and the no-hook path. The `DOS_WARM` hook (DOS 1.28), about 20
@@ -1106,12 +1111,18 @@ returns to `]` with `MODULE_BANK` already 0 (the `DOS_WARM` store), so the next 
 Consequences:
 
 1. The desktop assumes the page is **destroyed** by any launch and keeps nothing there that must outlive it.
-2. State that must survive is outside the page. The only such state is the current drawer, which the DOS
-   already holds (`DOS_CWD_CLUS`, `DOS_CWD_NAME`), and `GUI_RETURN` in the kernel variables.
+2. State that must survive is outside the page. The current drawer the DOS already holds
+   (`DOS_CWD_CLUS`, `DOS_CWD_NAME`), and so the desktop comes back on the drawer the program was launched
+   from. `GUI_RETURN` is in the kernel variables. `START_NAME`, the drawer the desktop first started in
+   (which File > Quit restores), is page 2's `$02F5-$02FD` (ruling 144), above the range RESET and STOP
+   clear (`$0200-$02F4`). The cold-start rule: entered with `GUI_RETURN` 2, the desktop keeps
+   `START_NAME` and clears the flag; entered with any other value, it saves `START_NAME` fresh from
+   `DOS_CWD_NAME` and the flag is 0. So after STOP or RESET, typing `DESK` saves it fresh.
 3. After any return the desktop rebuilds from the DOS and the disk: re-enumerate, reload the icons,
    redraw. The cost is unmeasured. A rough bound: 24 icons x 96 header bytes at an assumed 40 cycles a byte
    is 92,160 cycles = 23 ms, plus the directory walks and `FS_OPEN`'s own scan per file, whose cost is not
-   known. Slice 5 times it. Selection and window position are lost; that is accepted.
+   known. Slice 5 times it ("Slice 0 measurements", the return row; no budget this slice). Selection and
+   window position are lost; that is accepted.
 4. The `DESK` stub is entered once and never returned to (part 1), and every re-entry loads it from disk
    again, so a program that overwrites `$0800` breaks nothing.
 5. A **GUI-aware** application (question 6) declares in its header that it leaves `$0400-$07FF` alone. For
@@ -1354,6 +1365,7 @@ interrupts masked: a nested `DEX`/`BNE` delay measures 5,067 cycles against 5,06
 | A 40-character line of proportional text | 16 ms | 50 ms | 50 ms | 104,990 to 105,267 cycles = 26.25 to 26.32 ms (1.58 frames) | met |
 | Full-screen redraw (repaint the desktop) | 112 ms | 500 ms | 1 s | 457,604 to 457,767 cycles = 114.40 to 114.44 ms (6.87 frames) | met |
 | DESK's entry to the directory window fully drawn, 24-entry root, slice 4, bd_6502kern-ij5 (font load, desktop, bar, pointer, bands, then the enumerate pass, the window and 24 icons with labels and the count) | none (ruling 112 set the budget at the full-redraw row's) | 500 ms | 1 s | 1,970,580 to 1,971,682 cycles = 492.64 to 492.92 ms (29.6 frames) | met |
+| Return from a launched program to DESK at rest, slice 5, bd_6502kern-e6c (from the program's exit instruction to `GUI_IDLE`: the cold start's font load, desktop, bar, pointer, bands and a 1-entry drawer's window; `LaunchTest.AProgramEndingInRtsBringsTheDesktopBackOnItsDrawer` and `LaunchTest.AProgramEndingInJmpDosWarmBringsTheDesktopBackOnItsDrawer`) | none | none this slice (ruling 144) | none | RTS: 689,553 cycles = 172.39 ms (10.3 frames). JMP `DOS_WARM` (the hook loads `/DESK.PRG` first): 694,886 cycles = 173.72 ms (10.4 frames). One run each | recorded |
 | The nine-band split, as CPU per frame | 1.4% | 5% | 10% | 1,025 to 1,027 cycles a frame = 1.54% of 66,667 | met |
 | Late band switches, idle, with no sound playing | none expected | 0 in 10 s | any repeatable visible glitch | 0 late of 24,000 switches in 3,000 frames (5 runs of 600 frames, 50 s) | met |
 | Late band switches, with a beep or chime playing | an occasional single line | rare, one line | a glitch visible on every sound | 0 of 50 sounds had a late switch (25 beeps, 25 chimes); most lines any switch was late: 0 | met |

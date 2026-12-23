@@ -120,6 +120,11 @@ CELL_Y             = $02F1         ;   top row
 CELL_W             = $02F2         ;   width in cells
 CELL_H             = $02F3         ;   height in rows
 GUI_RETURN         = $02F4         ; non-zero: DOS_WARM relaunches the desktop (cleared by STOP and RESET)
+; The drawer DESK started in, as DOS_CWD_NAME read then (9 bytes, $02F5-$02FD; DESK's,
+; gui.asm). Above GUI_RETURN, so RESET and STOP leave it, and outside $0400-$07FF, so a
+; program DESK launches cannot overwrite it. DESK saves it on a cold start unless
+; GUI_RETURN is 2 ("returning" from a program); File > Quit restores it.
+START_NAME         = $02F5
 PTR_SHOWN          = $01           ; PTR_FLAGS: the pointer is shown (gates the NMI screen clear)
 PTR_RAMP_MAX       = 28            ; step = PTR_RAMP/4 + 1, so the ramp tops out at 8 pixels
 MON_SNAP_BUF       = $0400         ; 256-byte page snapshot for T:/Z: (free RAM)

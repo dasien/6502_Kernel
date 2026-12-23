@@ -285,8 +285,9 @@ because the two never run at the same time.
 | `$02EE` | Kernel | `PTR_RAMP`, the keyboard pointer's acceleration |
 | `$02EF` | Kernel | `PTR_FLAGS`, bit 0 `PTR_SHOWN`: `K_PTR_SHOW` turned the pointer on (gates the STOP-key clear) |
 | `$02F0-$02F3` | Kernel | `CELL_X`, `CELL_Y`, `CELL_W`, `CELL_H`: the rectangle `K_CELL_FILL` and `K_CELL_BLIT` work on |
-| `$02F4` | Kernel | `GUI_RETURN`: 0 = none, 1 = a desktop-launched program is running, 2 = the `DOS_WARM` hook is relaunching DESK. Non-zero at `DOS_WARM` runs `"/DESK.PRG"` from root (the drawer is unchanged; a failed load clears it). STOP and RESET clear it |
-| `$02F5-$02FF` | free | available system RAM |
+| `$02F4` | Kernel | `GUI_RETURN`: 0 = none, 1 = a desktop-launched program is running, 2 = returning to DESK (set by the `DOS_WARM` hook, or by DESK's loader when the program ends in RTS). Non-zero at `DOS_WARM` runs `"/DESK.PRG"` from root (the drawer is unchanged; a failed load clears it). DESK's cold start clears it. STOP and RESET clear it |
+| `$02F5-$02FD` | DESK | `START_NAME`: the drawer DESK started in (9 bytes, `DOS_CWD_NAME` as it was), restored by File > Quit. A cold start saves it fresh unless `GUI_RETURN` is 2. Above RESET's and STOP's range, and outside `$0400-$07FF`, so it survives a launched program |
+| `$02FE-$02FF` | free | available system RAM |
 | `$0300-$03BD` | DOS | the DOS's workspace (`dos.asm`): mount state, the open file, the config reader |
 
 #### Monitor variables (`$0269-$028D`)
@@ -704,7 +705,8 @@ vectors, with `VEC_IN` and `VEC_OUT` pointing at the keyboard and screen and
 
 - `$45-$5A` is a small free zero-page gap, useful for fast addressing when BASIC
   is not in use.
-- `$02F5-$02FF` is leftover system-variable space; `$0300` up is the DOS's.
+- `$02FE-$02FF` is leftover system-variable space (`$02F5-$02FD` is DESK's
+  `START_NAME`); `$0300` up is the DOS's.
 - `$0800-$87FF` is the main user RAM, 32 KB. Below it, `$0400` holds the `T:` and
   `Z:` page snapshot and `$0500-$07FF` holds the assembler's identifier buffers
   and symbol table, and above it `$8800-$AFFF` is the DOS ROM. When BASIC is

@@ -4282,4 +4282,429 @@ namespace
         EXPECT_EQ(peek(GUI_RETURN), 0);
         expectAtPrompt();
     }
+
+    // GUI slice 5, the desktop half: a double-click on a .PRG's icon runs it on a text
+    // screen, and an RTS or a JMP DOS_WARM brings the desktop back on the drawer it was
+    // launched from (src/kernel/gui/gui.asm, GUI_LAUNCH; docs/gui_os_design.md,
+    // "Launching a .PRG and returning").
+    class LaunchTest : public DrawerTest
+    {
+    protected:
+        static constexpr uint16_t DOS_WARM = 0xAF1E, kMark = 0x8000, CURSOR_X = 0x0276, CURSOR_Y = 0x0277,
+                                  K_RASTER_IRQ = 0xFF45, K_CLEAR_SCREEN = 0xFF0C, VREG_CMD = 0xFE32,
+                                  kStartName = 0x02F5;
+        static constexpr uint8_t kCmdFontReset = 0x0A, kTrash = 0xE5;
+
+        // A .PRG: the load address, then the body.
+        static std::vector<uint8_t> prg(uint16_t at, const std::vector<uint8_t> &body)
+        {
+            std::vector<uint8_t> out = {uint8_t(at & 0xFF), uint8_t(at >> 8)};
+            out.insert(out.end(), body.begin(), body.end());
+            return out;
+        }
+        // The way out: RTS, or JMP DOS_WARM.
+        static std::vector<uint8_t> exitBy(bool rts)
+        {
+            if (rts) return {0x60};
+            return {0x4C, uint8_t(DOS_WARM & 0xFF), uint8_t(DOS_WARM >> 8)};
+        }
+        // LDA #$77 / STA kMark, then the exit (at offset 5), then `pad` NOPs.
+        static std::vector<uint8_t> markBody(bool rts, size_t pad = 0)
+        {
+            std::vector<uint8_t> b = {0xA9, 0x77, 0x8D, uint8_t(kMark & 0xFF), uint8_t(kMark >> 8)};
+            for (uint8_t v : exitBy(rts)) b.push_back(v);
+            b.insert(b.end(), pad, 0xEA);
+            return b;
+        }
+        // Every byte of $0400-$07FF set to kTrash, then LDA #$77 / STA kMark, then the exit
+        // (at offset 24).
+        static std::vector<uint8_t> trashBody(bool rts)
+        {
+            std::vector<uint8_t> b = {0xA2, 0x00, 0xA9, kTrash, 0x9D, 0x00, 0x04, 0x9D, 0x00, 0x05,
+                                      0x9D, 0x00, 0x06, 0x9D, 0x00, 0x07, 0xE8, 0xD0, 0xEF,
+                                      0xA9, 0x77, 0x8D, uint8_t(kMark & 0xFF), uint8_t(kMark >> 8)};
+            for (uint8_t v : exitBy(rts)) b.push_back(v);
+            return b;
+        }
+
+        std::string startName()
+        {
+            std::string out;
+            for (uint16_t a = kStartName; a < kStartName + 9 && peek(a); ++a) out.push_back(char(peek(a)));
+            return out;
+        }
+        void setStartName(const std::string &n)
+        {
+            for (uint16_t i = 0; i < 9; ++i) poke(uint16_t(kStartName + i), i < n.size() ? uint8_t(n[i]) : 0);
+        }
+        // From the ] prompt: run `cmd` (DESK) and run it to its idle loop.
+        void startDesk(const std::string &cmd)
+        {
+            type(cmd);
+            ASSERT_EQ(bank(), 2) << screen();
+            ASSERT_NO_FATAL_FAILURE(startClock());
+            ASSERT_NO_FATAL_FAILURE(runToIdle());
+            runFrames(3);
+        }
+
+        // What one launch saw.
+        struct Run
+        {
+            bool entered = false, exited = false, reentered = false;
+            int returnAtEntry = -1;          // GUI_RETURN at DESK's entry ($B000) after the exit
+            uint64_t exitCycle = 0, returnCycles = 0;
+            std::string order;               // R: K_RASTER_IRQ 0, F: kCmdFontReset, C: K_CLEAR_SCREEN
+        };
+        // Double-click slot k, whose program is entered at `entry` and leaves by the
+        // instruction at `exitPc`; step until the desktop is back at GUI_IDLE. `atEntry`
+        // runs once as the program is entered, `atExit` as it leaves.
+        Run launchSlot(int k, uint16_t entry, uint16_t exitPc, std::function<void()> atEntry = nullptr,
+                       std::function<void()> atExit = nullptr)
+        {
+            Run r;
+            auto *cpu = box_.getCpu();
+            onTick_ = [&] {
+                const uint16_t pc = cpu->reg.PC;
+                if (!r.entered)
+                {
+                    if (pc == K_RASTER_IRQ && cpu->reg.A == 0 && cpu->reg.X == 0) r.order += 'R';
+                    if (pc == K_CLEAR_SCREEN) r.order += 'C';
+                    if (peek(pc) == 0x8D && peek(uint16_t(pc + 1)) == (VREG_CMD & 0xFF) &&
+                        peek(uint16_t(pc + 2)) == (VREG_CMD >> 8) && cpu->reg.A == kCmdFontReset)
+                        r.order += 'F';
+                    if (pc == entry)
+                    {
+                        r.entered = true;
+                        if (atEntry) atEntry();
+                    }
+                }
+                else if (!r.exited)
+                {
+                    if (pc == exitPc)
+                    {
+                        r.exited = true;
+                        r.exitCycle = cpu->getCycles();
+                        if (atExit) atExit();
+                    }
+                }
+                else if (!r.reentered && pc == 0xB000)
+                {
+                    r.reentered = true;
+                    r.returnAtEntry = peek(GUI_RETURN);
+                }
+            };
+            click(iconX(k), iconY(k));
+            click(iconX(k), iconY(k));
+            for (long n = 0; !(r.exited && cpu->reg.PC == idle_); ++n)
+            {
+                if (n > 40'000'000L) { ADD_FAILURE() << "the desktop never came back to GUI_IDLE"; break; }
+                tick();
+            }
+            if (r.exited) r.returnCycles = cpu->getCycles() - r.exitCycle;
+            onTick_ = nullptr;
+            return r;
+        }
+
+        // Whether a double-click on slot k reached GUI_LAUNCH, and what it changed:
+        // the screen and font sets 0-8, the bands, user RAM and GUI_RETURN all as before.
+        void expectRefused(int k)
+        {
+            const Shot before = shot();
+            std::vector<uint8_t> bands, ram;
+            for (uint16_t a = BAND_SET; a < BAND_SET + 16; ++a) bands.push_back(peek(a));
+            for (uint32_t a = 0x0800; a <= 0x87FF; ++a) ram.push_back(peek(uint16_t(a)));
+            bool loader = false;
+            const uint16_t at = lbl("GUI_LAUNCH");
+            onTick_ = [&] { if (box_.getCpu()->reg.PC == at) loader = true; };
+            ASSERT_NO_FATAL_FAILURE(doubleClick(k));
+            runFrames(40);
+            onTick_ = nullptr;
+            EXPECT_TRUE(loader) << "the double-click never reached GUI_LAUNCH";
+            EXPECT_EQ(peek(GUI_RETURN), 0);
+            EXPECT_EQ(peek(kMark), 0) << "the program ran";
+            EXPECT_EQ(bank(), 2);
+            std::vector<uint8_t> bands2, ram2;
+            for (uint16_t a = BAND_SET; a < BAND_SET + 16; ++a) bands2.push_back(peek(a));
+            for (uint32_t a = 0x0800; a <= 0x87FF; ++a) ram2.push_back(peek(uint16_t(a)));
+            EXPECT_EQ(bands2, bands) << "BAND_SET changed";
+            EXPECT_TRUE(ram2 == ram) << "user RAM $0800-$87FF changed";
+            expectSame(before);
+        }
+
+        // Root: DESK.PRG, SYSTEM, TOOLS, GAMES. TOOLS: NOTES.TXT; GAMES: the program.
+        std::vector<Fat16File> drawers(const std::vector<uint8_t> &program)
+        {
+            return {{"NOTES.TXT", blob(3), "TOOLS"}, {"PROG.PRG", program, "GAMES"}};
+        }
+        static constexpr int kToolsSlot = 2, kGamesSlot = 3;
+        const std::vector<Entry> games_ = {{"PROG.PRG", false}};
+    };
+
+    // Criterion 1: the launch. DESK tears down as Quit does (K_RASTER_IRQ 0, then the font
+    // reset, then K_CLEAR_SCREEN), GUI_RETURN is 1, and the program, loaded at its header
+    // address, starts on a cleared text screen in the default colours with the cursor home.
+    TEST_F(LaunchTest, ADoubleClickOnAPrgRunsItOnAClearedTextScreen)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootWindow({{"PROG.PRG", prg(0x0800, markBody(true)), ""}}));
+        const int slot = 1;                                   // DESK.PRG, PROG.PRG, SYSTEM
+        bool blank = false, cursorHome = false, cp437 = false;
+        int flag = -1, mapped = -1, raster = -1, sprite = -1;
+        std::vector<uint8_t> body;
+        const Run r = launchSlot(slot, 0x0800, 0x0805, [&] {
+            flag = peek(GUI_RETURN);
+            mapped = bank();
+            raster = peek(VIC::kRegRasterCtl) & VIC::kRasterEnable;
+            sprite = peek(kSpr16YHi) & kSprEnable;
+            blank = true;
+            for (int cy = 0; cy < 25; ++cy)
+                for (int cx = 0; cx < 80; ++cx)
+                    if (box_.getVideoChip()->getCharacterAt(uint16_t(cx), uint16_t(cy)) != ' ' || colour(cx, cy) != 0x02)
+                        blank = false;
+            uint16_t idx = 0xFFFF;
+            bool hidden = true;
+            box_.getVideoChip()->getCursorCell(idx, hidden);
+            cursorHome = peek(CURSOR_X) == 0 && peek(CURSOR_Y) == 0 && idx == 0 && !hidden;
+            cp437 = true;
+            for (int set = 0; set < 16; ++set) cp437 = cp437 && setAIsCp437(set);
+            for (uint16_t a = 0x0800; a < 0x0806; ++a) body.push_back(peek(a));
+        });
+        ASSERT_TRUE(r.entered) << "the program was never entered";
+        EXPECT_EQ(r.order, "RFC") << "the teardown, in order: K_RASTER_IRQ 0, kCmdFontReset, K_CLEAR_SCREEN";
+        EXPECT_EQ(flag, 1) << "GUI_RETURN as the program starts";
+        EXPECT_EQ(mapped, 2);
+        EXPECT_EQ(raster, 0) << "the raster interrupt is still on";
+        EXPECT_EQ(sprite, 0) << "the pointer sprite is still shown";
+        EXPECT_TRUE(blank) << "not a cleared screen in the default colours ($02)";
+        EXPECT_TRUE(cursorHome) << "the cursor is not home and shown";
+        EXPECT_TRUE(cp437) << "a font set is not CP437";
+        EXPECT_EQ(body, markBody(true)) << "the body is not at its header address";
+        EXPECT_EQ(peek(kMark), 0x77) << "the program did not run";
+    }
+
+    // Criteria 2 and 8: the RTS path, launched from a drawer. DESK re-enters its cold start
+    // with GUI_RETURN 2, the flag is 0 at GUI_IDLE, and the redrawn window lists the drawer.
+    TEST_F(LaunchTest, AProgramEndingInRtsBringsTheDesktopBackOnItsDrawer)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootWindow(drawers(prg(0x0800, markBody(true)))));
+        ASSERT_NO_FATAL_FAILURE(doubleClick(kGamesSlot));
+        ASSERT_EQ(cwdName(), "GAMES");
+        const Run r = launchSlot(0, 0x0800, 0x0805);
+        ASSERT_TRUE(r.entered && r.exited) << "the program did not run to its RTS";
+        EXPECT_EQ(peek(kMark), 0x77);
+        EXPECT_TRUE(r.reentered) << "DESK's cold start was not re-entered";
+        EXPECT_EQ(r.returnAtEntry, 2) << "GUI_RETURN as DESK re-enters";
+        EXPECT_EQ(peek(GUI_RETURN), 0) << "GUI_RETURN at GUI_IDLE";
+        EXPECT_EQ(bank(), 2);
+        EXPECT_EQ(cwdName(), "GAMES");
+        ASSERT_NO_FATAL_FAILURE(expectWindow(games_, "GAMES", 1, true));
+        std::printf("[ MEASURE ] RTS path: program exit to GUI_IDLE: %llu cycles = %.2f ms\n",
+                    static_cast<unsigned long long>(r.returnCycles), r.returnCycles / 4000.0);
+        RecordProperty("return_cycles_rts", std::to_string(r.returnCycles));
+    }
+
+    // Criteria 3 and 8: the JMP DOS_WARM path. The DOS hook runs /DESK.PRG, DESK enters with
+    // GUI_RETURN 2, the flag is 0 at GUI_IDLE, and the window lists the launch drawer.
+    TEST_F(LaunchTest, AProgramEndingInJmpDosWarmBringsTheDesktopBackOnItsDrawer)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootWindow(drawers(prg(0x0800, markBody(false)))));
+        ASSERT_NO_FATAL_FAILURE(doubleClick(kGamesSlot));
+        ASSERT_EQ(cwdName(), "GAMES");
+        const Run r = launchSlot(0, 0x0800, 0x0805);
+        ASSERT_TRUE(r.entered && r.exited) << "the program did not reach its JMP DOS_WARM";
+        EXPECT_EQ(peek(kMark), 0x77);
+        EXPECT_TRUE(r.reentered) << "DESK was not entered again";
+        EXPECT_EQ(r.returnAtEntry, 2) << "GUI_RETURN as DESK enters";
+        EXPECT_EQ(peek(GUI_RETURN), 0) << "GUI_RETURN at GUI_IDLE";
+        EXPECT_EQ(bank(), 2);
+        EXPECT_EQ(cwdName(), "GAMES");
+        ASSERT_NO_FATAL_FAILURE(expectWindow(games_, "GAMES", 1, true));
+        std::printf("[ MEASURE ] JMP DOS_WARM path: program exit to GUI_IDLE: %llu cycles = %.2f ms\n",
+                    static_cast<unsigned long long>(r.returnCycles), r.returnCycles / 4000.0);
+        RecordProperty("return_cycles_dos_warm", std::to_string(r.returnCycles));
+    }
+
+    // Criterion 4: a body starting below $0800 is refused before teardown.
+    TEST_F(LaunchTest, ABodyStartingBelow0800IsRefusedBeforeTeardown)
+    {
+        std::vector<uint8_t> body = {0xEA};                  // $07FF, then the marker at $0800
+        for (uint8_t v : markBody(true)) body.push_back(v);
+        ASSERT_NO_FATAL_FAILURE(bootWindow({{"LOW.PRG", prg(0x07FF, body), ""}}));
+        expectRefused(1);
+    }
+
+    // Criterion 4: a body that would pass $87FF (17 bytes from $87F0, last at $8800) is refused.
+    TEST_F(LaunchTest, ABodyPassing87FFIsRefusedBeforeTeardown)
+    {
+        const std::vector<uint8_t> body = markBody(true, 11);
+        ASSERT_EQ(body.size(), 17u);
+        ASSERT_NO_FATAL_FAILURE(bootWindow({{"HIGH.PRG", prg(0x87F0, body), ""}}));
+        expectRefused(1);
+    }
+
+    // Criterion 4, the accepted edges: a body starting exactly at $0800 and one ending
+    // exactly at $87FF (16 bytes from $87F0) are each loaded and run.
+    TEST_F(LaunchTest, BodiesStartingAt0800AndEndingAt87FFAreLoadedAndRun)
+    {
+        const std::vector<uint8_t> hi = markBody(true, 10);
+        ASSERT_EQ(hi.size(), 16u);
+        ASSERT_NO_FATAL_FAILURE(bootWindow({{"EDGEHI.PRG", prg(0x87F0, hi), ""},
+                                            {"EDGELO.PRG", prg(0x0800, markBody(true)), ""}}));
+        struct Edge { int slot; uint16_t at; size_t len; };
+        for (const Edge e : {Edge{1, 0x87F0, 16}, Edge{2, 0x0800, 6}})
+        {
+            SCOPED_TRACE("load address " + std::to_string(e.at));
+            poke(kMark, 0);
+            std::vector<uint8_t> loaded;
+            const Run r = launchSlot(e.slot, e.at, uint16_t(e.at + 5), [&] {
+                for (uint16_t a = e.at; a < e.at + e.len; ++a) loaded.push_back(peek(a));
+            });
+            ASSERT_TRUE(r.entered && r.exited) << "not run";
+            EXPECT_EQ(loaded.size(), e.len);
+            EXPECT_EQ(peek(kMark), 0x77);
+            EXPECT_EQ(peek(GUI_RETURN), 0);
+            ASSERT_NO_FATAL_FAILURE(expectWindow(rootOf({{"EDGEHI.PRG", {}, ""}, {"EDGELO.PRG", {}, ""}}), "Disk", 4));
+        }
+    }
+
+    // Criterion 7: a double-click on a file that is not a .PRG (.TXT, .BAS, another type)
+    // never reaches the loader and changes nothing; one on a drawer still opens it.
+    TEST_F(LaunchTest, ADoubleClickOnAFileThatIsNotAPrgDoesNothingAndADrawerStillOpens)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootWindow({{"HELLO.TXT", blob(30), ""}, {"GAME.BAS", blob(30), ""},
+                                            {"DATA.BIN", blob(30), ""}, {"NOTES.TXT", blob(3), "TOOLS"}}));
+        bool loader = false;
+        const uint16_t at = lbl("GUI_LAUNCH");
+        onTick_ = [&] { if (box_.getCpu()->reg.PC == at) loader = true; };
+        for (int k : {1, 2, 3})
+        {
+            SCOPED_TRACE("slot " + std::to_string(k));
+            const Shot before = shot();
+            ASSERT_NO_FATAL_FAILURE(doubleClick(k));
+            runFrames(40);
+            EXPECT_EQ(peek(lbl("DC_SLOT")), 0xFF);
+            EXPECT_EQ(peek(GUI_RETURN), 0);
+            expectSame(before);
+        }
+        EXPECT_FALSE(loader) << "a double-click on a file that is not a .PRG reached GUI_LAUNCH";
+        ASSERT_NO_FATAL_FAILURE(doubleClick(5));             // DESK.PRG, 3 files, SYSTEM, TOOLS
+        onTick_ = nullptr;
+        EXPECT_FALSE(loader);
+        EXPECT_EQ(cwdName(), "TOOLS");
+        ASSERT_NO_FATAL_FAILURE(expectWindow({{"NOTES.TXT", false}}, "TOOLS", 1, true));
+    }
+
+    // Criterion 5: START_NAME is page 2's $02F5-$02FD, and survives a program that writes
+    // all of $0400-$07FF. DESK starts in TOOLS, goes to GAMES by root, and runs the program
+    // there; after it returns, Quit lands in TOOLS. One test per return path.
+    class StartNameTest : public LaunchTest
+    {
+    protected:
+        void survives(bool rts)
+        {
+            ASSERT_NO_FATAL_FAILURE(bootWindow(drawers(prg(0x0800, trashBody(rts))), {"OPEN TOOLS\r"}, "/DESK\r"));
+            EXPECT_EQ(lbl("START_NAME"), 0x02F5);
+            // Read where the build put it (its label), so a START_NAME moved back into the
+            // state page fails on what Quit restores, not only on the address above.
+            const uint16_t at = lbl("START_NAME");
+            auto saved = [&] {
+                std::string out;
+                for (uint16_t a = at; a < at + 9 && peek(a); ++a) out.push_back(char(peek(a)));
+                return out;
+            };
+            ASSERT_EQ(cwdName(), "TOOLS");
+            ASSERT_EQ(saved(), "TOOLS");
+            click(kBoxX, kBoxY);
+            ASSERT_NO_FATAL_FAILURE(runToIdle());
+            ASSERT_EQ(cwdClus(), 0);
+            ASSERT_NO_FATAL_FAILURE(doubleClick(kGamesSlot));
+            ASSERT_EQ(cwdName(), "GAMES");
+            bool trashed = false;
+            const Run r = launchSlot(0, 0x0800, 0x0818, nullptr, [&] {
+                trashed = true;
+                for (uint16_t a = 0x0400; a < 0x0800; ++a) trashed = trashed && peek(a) == kTrash;
+            });
+            ASSERT_TRUE(r.entered && r.exited) << "the program did not run to its exit";
+            EXPECT_TRUE(trashed) << "the program did not overwrite all of $0400-$07FF";
+            EXPECT_EQ(r.returnAtEntry, 2);
+            EXPECT_EQ(cwdName(), "GAMES");
+            EXPECT_EQ(saved(), "TOOLS");
+            ASSERT_NO_FATAL_FAILURE(quitThroughMenu());
+            box_.runInstructions(kRunInstructions);
+            expectAtPrompt();
+            EXPECT_EQ(cwdName(), "TOOLS") << "Quit did not restore the drawer DESK first started in";
+            EXPECT_EQ(cwdClus(), firstCluster("TOOLS"));
+        }
+    };
+
+    TEST_F(StartNameTest, StartNameSurvivesAProgramThatOverwritesTheStatePageByRts)
+    {
+        survives(true);
+    }
+    TEST_F(StartNameTest, StartNameSurvivesAProgramThatOverwritesTheStatePageByDosWarm)
+    {
+        survives(false);
+    }
+
+    // Criterion 6: the cold-start rule. Entered with GUI_RETURN 2, DESK keeps START_NAME and
+    // clears the flag; with 0 or 1 it saves START_NAME fresh from DOS_CWD_NAME, flag 0.
+    TEST_F(LaunchTest, ColdStartWithTwoKeepsStartNameAndClearsTheFlag)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootFiles(drawers(prg(0x0800, markBody(true)))));
+        type("OPEN TOOLS\r");
+        setStartName("GAMES");
+        poke(GUI_RETURN, 2);
+        ASSERT_NO_FATAL_FAILURE(startDesk("/DESK\r"));
+        EXPECT_EQ(cwdName(), "TOOLS");
+        EXPECT_EQ(startName(), "GAMES") << "START_NAME was saved fresh";
+        EXPECT_EQ(peek(GUI_RETURN), 0);
+    }
+
+    TEST_F(LaunchTest, ColdStartWithZeroOrOneSavesStartNameFresh)
+    {
+        for (uint8_t flag : {uint8_t(0), uint8_t(1)})
+        {
+            SCOPED_TRACE("GUI_RETURN " + std::to_string(flag));
+            ASSERT_NO_FATAL_FAILURE(bootFiles(drawers(prg(0x0800, markBody(true)))));
+            type("OPEN TOOLS\r");
+            setStartName("GAMES");
+            poke(GUI_RETURN, flag);
+            ASSERT_NO_FATAL_FAILURE(startDesk("/DESK\r"));
+            EXPECT_EQ(startName(), "TOOLS");
+            EXPECT_EQ(peek(GUI_RETURN), 0);
+        }
+    }
+
+    // Criterion 6: STOP and RESET clear GUI_RETURN, so DESK typed after either saves fresh.
+    TEST_F(LaunchTest, AfterStopTypingDeskSavesStartNameFresh)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootFiles(drawers(prg(0x0800, markBody(true)))));
+        setStartName("GAMES");
+        poke(GUI_RETURN, 2);
+        box_.getCpu()->requestNmi();
+        box_.runInstructions(kRunInstructions);
+        ASSERT_EQ(bank(), 4) << "STOP did not break to the monitor";
+        type("Q\r");
+        type("OPEN TOOLS\r");
+        ASSERT_EQ(cwdName(), "TOOLS");
+        ASSERT_EQ(startName(), "GAMES") << "STOP cleared START_NAME: this test proves nothing";
+        ASSERT_NO_FATAL_FAILURE(startDesk("/DESK\r"));
+        EXPECT_EQ(startName(), "TOOLS");
+        EXPECT_EQ(peek(GUI_RETURN), 0);
+    }
+
+    TEST_F(LaunchTest, AfterResetTypingDeskSavesStartNameFresh)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootFiles(drawers(prg(0x0800, markBody(true)))));
+        setStartName("GAMES");
+        poke(GUI_RETURN, 2);
+        box_.reset();
+        box_.runInstructions(kBootInstructions);
+        ASSERT_NE(screen().find("OPERATIONAL"), std::string::npos) << screen();
+        ASSERT_EQ(peek(GUI_RETURN), 0);
+        type("OPEN TOOLS\r");
+        ASSERT_EQ(startName(), "GAMES") << "RESET cleared START_NAME: this test proves nothing";
+        ASSERT_NO_FATAL_FAILURE(startDesk("/DESK\r"));
+        EXPECT_EQ(startName(), "TOOLS");
+        EXPECT_EQ(peek(GUI_RETURN), 0);
+    }
 }
