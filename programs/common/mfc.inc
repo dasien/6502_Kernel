@@ -87,6 +87,7 @@ FS_RENAME          = $AF21      ; A/X = old name, DOS_PTR2 = new
 FS_CHDIR           = $AF24      ; A/X = drawer name (in root); empty name = root. C set = failed
 
 DOS_ENTRY          = $0320      ; 32-byte current directory entry (name = first 11)
+DOS_CWD_CLUS       = $0368      ; word: current drawer's first cluster, 0 = root
 DOS_CWD_NAME       = $036A      ; 9 bytes: current drawer's name, NUL-terminated; first byte 0 = root
 
 ; DOS_ENTRY field offsets
