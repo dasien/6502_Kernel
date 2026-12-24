@@ -1,7 +1,7 @@
 ; ================================================================
 ; gui.asm - the MFC desktop (DESK), as module bank 2
 ; ================================================================
-; Version:      0.6 (slice 4: a window listing the current directory as icons)
+; Version:      0.7 (slice 6: menus from content-only tables, laid out here)
 ; Bank:         2 (MODULE_BANK), entry at $B000
 ;
 ; Reached from DESK.PRG (programs/desk), a 21-byte stub that maps bank 2 and jumps to
@@ -84,16 +84,28 @@ MENU_ATTR        = $70          ; a dropped menu's colours: the bar's
 MENU_HI_ATTR     = $07          ; a highlighted item (or open title): the cells' colours swapped
 
 ; ---- menu tables (docs/gui_os_design.md, "Menus and dialog boxes as data tables") ----
-; GEOS's layout, widened for 640x400: top, bottom, left, right as words (pixels, inclusive),
-; one byte of item count ORed with an orientation, then one 5-byte item each: a text
-; pointer (word), a type byte and a target (word). The target is the item's routine
-; (MENU_ACTION) or, for a menu bar's title, the menu table it drops (SUB_MENU).
-HORIZONTAL       = $00          ; orientation bits of the count byte
-VERTICAL         = $80
+; Content only: a table says what a menu holds and the toolkit computes every rectangle.
+; One byte of item count (bits 0-6) ORed with an orientation (bit 7), then GEOS's 5-byte
+; item for each: a text pointer (word), a type byte and a target (word). The target is the
+; item's routine (MENU_ACTION) or, for a menu bar's title, the menu table it drops (SUB_MENU).
+HORIZONTAL       = $00          ; orientation bit of the count byte: a bar,
+VERTICAL         = $80          ;   or a drop-down
+MENU_COUNT       = $7F          ; the count's bits: all seven, so no count reads as a smaller one
 MENU_ACTION      = $00          ; item types (GEOS const.inc)
 DYN_SUB_MENU     = $40          ;   named for the convention; not built (out of scope)
 SUB_MENU         = $80
-MENU_HDR         = 9            ; header bytes; item k starts at MENU_HDR + 5 * k
+MENU_HDR         = 1            ; header bytes; item k starts at MENU_HDR + MENU_ITEM * k
+MENU_ITEM        = 5            ; bytes an item
+SCREEN_CELLS     = 80           ; the screen's width in cells, and so the most a menu may take
+MENU_MAX_TITLES  = 15           ; titles in a bar: BAR_X holds their slots and an end sentinel
+MENU_MAX_ITEMS   = 20           ; items in a drop-down: rows 1-20 are bands 0-6, one spare set each
+; Why a table was refused: GUI_MENUBAR and GUI_OPEN_MENU return one of these in A, carry
+; set, having changed nothing but zero page. Distinct from each other and from DLG_R_*.
+MENU_E_TITLES    = $10          ; a bar of more than MENU_MAX_TITLES titles
+MENU_E_BAR_WIDE  = $11          ; a bar whose title slots total more than 80 cells
+MENU_E_DROP_SIZE = $12          ; a drop-down with no items, or wider than 80 cells
+MENU_E_ITEMS     = $13          ; a drop-down of more than MENU_MAX_ITEMS items
+MENU_E_ORIENT    = $14          ; a bar that is not HORIZONTAL, a drop-down that is not VERTICAL
 
 ; ---- dialog tables (the same section of the design; GEOS _DoDlgBox, dlgbox1a.s) ----
 ; GEOS's layout, widened for 640x400 as the menus are: a form byte, then top, bottom,
@@ -198,6 +210,13 @@ TXT_N            = $5A          ;    (free: GUI_GLYPH counts its rows in X)
 MENU_PTR         = $52          ; 2  the menu table being read. Shares PAINT_BAND:
                                 ;   GUI_PAINT_DESKTOP runs only at start-up, never with a
                                 ;   menu table in hand (the 22-byte budget has no spare)
+; The menu checks' scratch, shared with the mapper's and GUI_GLYPH's: a refusal may write
+; no byte of the state page, and nothing is mapped or drawn while a table is checked.
+CHK_COL          = MAP_X        ;    GUI_OPEN_MENU: the column its caller wants
+CHK_ITEM         = MAP_X+1      ;    offset of the item being measured
+CHK_N            = MAP_Y        ;    items still to measure
+CHK_W            = MAP_Y+1      ;    cells so far: the bar's total, or the widest item
+STR_W            = TXT_ROWP     ; 2  GUI_STR_WIDTH out: the string's width in pixels
 
 ; ---- state page $0400-$07FF ----
 BAND_SET         = $0400        ; 16 B: font set of each band, indexed by band (9 used)
@@ -245,11 +264,11 @@ R_RIGHT          = $0456
 MENU_TBL         = $0458        ; 2  the open drop-down's table
 MENU_OPEN        = $045A        ; non-zero: a drop-down is showing
 MENU_HI          = $045B        ; the highlighted item, $FF none
-MENU_CX          = $045C        ; the drop-down's rectangle in cells (rounded outward): column,
+MENU_CX          = $045C        ; the drop-down's rectangle in cells (GUI_OPEN_MENU's layout): column,
 MENU_CY          = $045D        ;   row, width, height -- in this order, matching RC_*
 MENU_CW          = $045E
 MENU_CH          = $045F
-MENU_N           = $0460        ; its items (never more than its rows)
+MENU_N           = $0460        ; its items, one to a row
 MENU_TARGET      = $0461        ; 2  the chosen item's routine
 RC_X             = $0463        ; the cell rectangle the drawing routines work on
 RC_Y             = $0464
@@ -260,16 +279,11 @@ RC_MODE          = $0468        ; GUI_RECT_PIXELS: 0 clear, else pattern
 BAR_N            = $0469        ; titles in the bar
 BAR_I            = $046A        ; loop counters
 ITEM_Y           = $046B        ; offset of an item in its table
-SLOT_X           = $046C        ; 2  the bar layout's pen, pixels
 TEST_COUNT       = $046F        ; the test item's effect: counts its calls
 ITEM_K           = $0470
 BAR_SEL          = $0471        ; the open title + 1, 0 none
 BAR_X            = $0472        ; 16 B: each title's slot, as a start cell; slot n is the end
 BAR_TBL          = $0482        ; 2  the bar's menu table (GUI_MENUBAR's A/X; DESK's is MENU_TAB)
-BAR_CX           = $0484        ; the bar's rectangle in cells (rounded outward): column,
-BAR_CY           = $0485        ;   row, width, height -- in this order, matching RC_*
-BAR_CW           = $0486
-BAR_CH           = $0487
 GLYPH_RAMP      = $0500        ; 240 B: 0, 1, 2 ... 239, the glyph codes of one band
 ; The open dialog, $0490-$04CF (GUI_DLG_OPEN and GUI_DLG_CLOSE; see "Dialogs" below).
 DLG_FIRST        = $0490        ; (the first byte of the block, for the asserts)
@@ -330,14 +344,16 @@ WIN_MAX          = 24
 WIN_RECSZ        = 16
 
 ; Nothing new overlaps what was there, and the build fails if it does. The state page runs BAND_SET ($0400) ...
-; BAR_X ($0472-$0481), the bar's table and rectangle ($0482-$0487), then the dialog
-; block, GLYPH_RAMP, and the copy buffer; zero page
+; BAR_X ($0472-$0481), the bar's table ($0482-$0483), then the dialog block, GLYPH_RAMP,
+; and the copy buffer; zero page
 ; is unchanged ($45-$5A: the dialog reads its table through MENU_PTR and draws through
 ; MAP_* and TXT_PTR, and never runs with a menu table in hand -- the menu closes before
 ; an item's routine runs). An open drop-down keeps what it covers through the dialog
 ; block too (MNU_SAVE: DLG_CX..DLG_NB, DLG_SPARE, DLG_MODE and the copy counters), for
 ; the same reason, so it adds no state of its own.
-.assert BAR_X + 16 = BAR_TBL && BAR_CH < DLG_FIRST, error, "dialog state overlaps the menu state"
+.assert BAR_X + 16 = BAR_TBL && BAR_TBL + 2 <= DLG_FIRST, error, "dialog state overlaps the menu state"
+.assert BAR_X + MENU_MAX_TITLES + 1 = BAR_TBL, error, "the title limit's end sentinel is not BAR_X's last byte"
+.assert MENU_MAX_ITEMS / 3 + 1 <= DLG_MAX_BANDS, error, "a full drop-down touches more bands than there are spare sets"
 .assert DLG_PREV + 16 = DLG_BTNX && DLG_RESULT = DLG_LAST, error, "dialog state block mis-sized"
 .assert DLG_LAST < GLYPH_RAMP, error, "dialog state overlaps GLYPH_RAMP"
 .assert GLYPH_RAMP + BAND_GLYPHS <= DLG_BUF, error, "the copy buffer overlaps GLYPH_RAMP"
@@ -438,7 +454,7 @@ GUI_INIT:
                                 ;   desktop but under the window, which is drawn below
         LDA #<MENU_TAB
         LDX #>MENU_TAB
-        JSR GUI_MENUBAR         ; the bar's pixels over the desktop, where MENU_TAB puts it
+        JSR GUI_MENUBAR         ; the bar's pixels over the desktop, on row 0
         LDA #kCmdFontRam
         STA VREG_CMD            ; (takes no parameter) render from font RAM
         LDA #0
@@ -820,118 +836,173 @@ GUI_TEXT:
 @done:  RTS
 
 ; ----------------------------------------------------------------
-; GUI_MENUBAR - the bar's pixels, drawn from the horizontal menu table at A/X (low/high;
-; DESK's is MENU_TAB). The bar is the table's rectangle -- its top, bottom, left and right
-; words, rounded outward to the cell grid as a drop-down's are (GUI_TABLE_RC) -- cleared
-; to background, then each title set in the proportional font on the rectangle's top cell
-; row, from its left cell on. A title's slot is a whole number of cells (the cell-grid
-; rule, so a highlight can colour it): one cell of space, the text, one more, rounded up
-; to a cell. Each slot's start cell goes in BAR_X, and the end of the last as a sentinel;
-; the table goes in BAR_TBL and its cells in BAR_CX..BAR_CH, for GUI_BAR_CELLS and the
-; clicks. Out: C clear = drawn; C set = the table is not HORIZONTAL, nothing drawn or
-; recorded. GUI_INIT runs it while the fonts are being built, before the cell plane is
-; set; GUI_CLOSE_MENU runs it again to redraw a bar a drop-down overlapped.
+; GUI_STR_WIDTH - STR_W = the width in pixels of the NUL-terminated string at TXT_PTR (left
+; as it was): the sum of its glyphs' advances, each looked up as GUI_GLYPH does (a character
+; outside the font counts as '?'). A string with no NUL in its first 256 characters gives
+; $7F00 or more; it is past the screen anyway (DESK.FNT's narrowest glyph is 3 pixels).
+; Writes only zero page. Uses A, X, Y.
 ; ----------------------------------------------------------------
-GUI_MENUBAR:
-        STA MENU_PTR
-        STX MENU_PTR+1
-        LDY #8
-        LDA (MENU_PTR),Y
-        BPL @horiz              ; the orientation: a bar is HORIZONTAL
+GUI_STR_WIDTH:
+        STZ STR_W
+        STZ STR_W+1
+        LDY #0
+@ch:    LDA (TXT_PTR),Y
+        BEQ @r
         SEC
-        RTS
-@horiz: AND #$1F
-        STA BAR_N
-        LDA MENU_PTR
-        STA BAR_TBL
-        LDA MENU_PTR+1
-        STA BAR_TBL+1
-        JSR GUI_TABLE_RC        ; RC_X..RC_H = the table's rectangle in cells
-        LDX #3
-@rc:    LDA RC_X,X
-        STA BAR_CX,X
-        DEX
-        BPL @rc
-        LDA #0
-        JSR GUI_RECT_PIXELS     ; the bar's cells cleared to background
-        LDA BAR_CX              ; the first slot starts at the bar's left cell
-        LDX #0
-        JSR GUI_PEN_AT
-        LDA MAP_X
-        STA SLOT_X
-        LDA MAP_X+1
-        STA SLOT_X+1
-        STZ BAR_I
-        LDA #MENU_HDR
-        STA ITEM_Y
-        LDA BAR_N
-        BEQ @end
-@title: JSR GUI_SLOT_CELL
-        LDX BAR_I
-        STA BAR_X,X
-        LDA #0
-        LDX BAR_CY
-        JSR GUI_PEN_AT          ; the pen's y: the bar's top cell row
-        LDA SLOT_X              ; the pen's x: one cell into the slot
+        SBC #FONT_FIRST
+        BCC @bad
+        CMP #FONT_COUNT
+        BCC @have
+@bad:   LDA #'?'-FONT_FIRST
+@have:  ASL
+        TAX
+        LDA FONT_IDX+2,X
+        SEC
+        SBC FONT_IDX,X
         CLC
-        ADC #8
-        STA MAP_X
-        LDA SLOT_X+1
+        ADC STR_W
+        STA STR_W
+        BCC @n
+        INC STR_W+1
+@n:     INY
+        BNE @ch
+        LDA #$7F
+        STA STR_W+1
+@r:     RTS
+
+; GUI_STR_CELLS - A = the cells the string at TXT_PTR takes in a menu: a cell of space, the
+; text, another cell, rounded up to whole cells. Both a title's slot and a drop-down's width.
+; Anything over SCREEN_CELLS comes back as SCREEN_CELLS + 1, so a byte holds it. As
+; GUI_STR_WIDTH, writes only zero page.
+GUI_STR_CELLS:
+        JSR GUI_STR_WIDTH
+        LDA STR_W
+        CLC
+        ADC #8 + 8 + 7
+        STA STR_W
+        LDA STR_W+1
         ADC #0
-        STA MAP_X+1
-        LDY ITEM_Y
+        LSR
+        ROR STR_W
+        LSR
+        ROR STR_W
+        LSR
+        ROR STR_W
+        TAX                     ; 256 cells or more?
+        BNE @over
+        LDA STR_W
+        CMP #SCREEN_CELLS + 1
+        BCC @r
+@over:  LDA #SCREEN_CELLS + 1
+@r:     RTS
+
+; MENU_TEXT - TXT_PTR = the text of the item at offset Y of the table at MENU_PTR; Y comes
+; back as the next item's offset.
+MENU_TEXT:
         LDA (MENU_PTR),Y
         STA TXT_PTR
         INY
         LDA (MENU_PTR),Y
         STA TXT_PTR+1
-        JSR GUI_TEXT
-        LDA MAP_X               ; the next slot: the pen, a cell, rounded up to a cell
-        CLC
-        ADC #15
-        AND #$F8
-        STA SLOT_X
-        LDA MAP_X+1
-        ADC #0
-        STA SLOT_X+1
-        LDA ITEM_Y
-        CLC
-        ADC #5
-        STA ITEM_Y
-        INC BAR_I
-        LDA BAR_I
-        CMP BAR_N
-        BNE @title
-@end:   JSR GUI_SLOT_CELL
-        LDX BAR_I
-        STA BAR_X,X
-        CLC
-        RTS
-
-; GUI_SLOT_CELL - A = SLOT_X / 8, the cell column.
-GUI_SLOT_CELL:
-        LDA SLOT_X+1
-        STA WTMP
-        LDA SLOT_X
-        LSR WTMP
-        ROR
-        LSR WTMP
-        ROR
-        LSR WTMP
-        ROR
+.repeat MENU_ITEM - 1
+        INY
+.endrepeat
         RTS
 
 ; ----------------------------------------------------------------
-; GUI_BAR_CELLS - the bar's colours: the cells GUI_MENUBAR took from its table
-; (BAR_CX..BAR_CH) coloured BAR_ATTR, their glyphs put back as they are. The latch ends
-; at the desktop's.
+; GUI_MENUBAR - the bar's pixels, from the horizontal menu table at A/X (low/high; DESK's
+; is MENU_TAB). The bar is always cell row 0, all 80 cells: cleared to background, then each
+; title set in the proportional font, left to right from cell 0. A title's slot is a whole
+; number of cells (the cell-grid rule, so a highlight can colour it): GUI_STR_CELLS, with
+; the text a cell in. Each slot's start cell goes in BAR_X, and the end of the last as a
+; sentinel; the table goes in BAR_TBL for the clicks.
+; Out: C clear = drawn. C set = refused, A = why (MENU_E_ORIENT, MENU_E_TITLES or
+; MENU_E_BAR_WIDE): every check comes before the first write, so nothing is drawn or
+; recorded. GUI_INIT runs it while the fonts are being built, before the cell plane is set.
+; ----------------------------------------------------------------
+GUI_MENUBAR:
+        STA MENU_PTR
+        STX MENU_PTR+1
+        LDA (MENU_PTR)
+        BPL @horiz              ; the orientation: a bar is HORIZONTAL
+        LDA #MENU_E_ORIENT
+        SEC
+        RTS
+@horiz: CMP #MENU_MAX_TITLES + 1
+        BCC @few
+        LDA #MENU_E_TITLES      ; BAR_X has no room for their slots and the sentinel
+        SEC
+        RTS
+@few:   STA CHK_N               ; the slots' total, at most 80 + 81 at any step
+        STZ CHK_W
+        LDA #MENU_HDR
+        STA CHK_ITEM
+@sum:   LDA CHK_N
+        BEQ @ok
+        LDY CHK_ITEM
+        JSR MENU_TEXT
+        STY CHK_ITEM
+        JSR GUI_STR_CELLS
+        CLC
+        ADC CHK_W
+        STA CHK_W
+        CMP #SCREEN_CELLS + 1
+        BCS @wide
+        DEC CHK_N
+        BRA @sum
+@wide:  LDA #MENU_E_BAR_WIDE
+        SEC
+        RTS
+@ok:    LDA (MENU_PTR)          ; accepted: the first write is here
+        STA BAR_N
+        LDA MENU_PTR
+        STA BAR_TBL
+        LDA MENU_PTR+1
+        STA BAR_TBL+1
+        JSR GUI_BAR_RC
+        LDA #0
+        JSR GUI_RECT_PIXELS     ; the bar's cells cleared to background
+        STZ BAR_X               ; the first slot starts at cell 0
+        STZ BAR_I
+        LDA #MENU_HDR
+        STA ITEM_Y
+@title: LDX BAR_I
+        CPX BAR_N
+        BEQ @end
+        LDY ITEM_Y
+        JSR MENU_TEXT
+        STY ITEM_Y
+        JSR GUI_STR_CELLS
+        LDX BAR_I
+        CLC
+        ADC BAR_X,X
+        STA BAR_X+1,X           ; where the next slot starts, or the sentinel
+        LDA BAR_X,X
+        INC A                   ; the pen: a cell into the slot, on row 0
+        LDX #0
+        JSR GUI_PEN_AT
+        JSR GUI_TEXT
+        INC BAR_I
+        BRA @title
+@end:   CLC
+        RTS
+
+; GUI_BAR_RC - RC_X..RC_H = the bar's cells: row 0, all of it.
+GUI_BAR_RC:
+        STZ RC_X
+        STZ RC_Y
+        LDA #SCREEN_CELLS
+        STA RC_W
+        LDA #1
+        STA RC_H
+        RTS
+
+; ----------------------------------------------------------------
+; GUI_BAR_CELLS - the bar's colours: its cells coloured BAR_ATTR, their glyphs put back as
+; they are. The latch ends at the desktop's.
 ; ----------------------------------------------------------------
 GUI_BAR_CELLS:
-        LDX #3
-@rc:    LDA BAR_CX,X
-        STA RC_X,X
-        DEX
-        BPL @rc
+        JSR GUI_BAR_RC
         LDA #BAR_ATTR
         JMP GUI_RECT_COLOURS
 
@@ -1355,92 +1426,79 @@ GUI_RECT_COLOURS:
         JMP K_SET_ATTR
 
 ; ----------------------------------------------------------------
-; GUI_TABLE_RC - RC_X..RC_H = the rectangle of the menu table at MENU_PTR (its top,
-; bottom, left and right words), rounded outward to the cell grid: left and top down to
-; a cell, right and bottom up to the end of one (the cell-grid rule). The bar and every
-; drop-down take their cells from here.
-; ----------------------------------------------------------------
-GUI_TABLE_RC:
-        LDY #4
-        LDX #3
-        JSR GUI_WORDSHR
-        STA RC_X                ; left / 8
-        LDY #6
-        LDX #3
-        JSR GUI_WORDSHR
-        SEC
-        SBC RC_X
-        INC A
-        STA RC_W                ; right / 8 - left / 8 + 1
-        LDY #0
-        LDX #4
-        JSR GUI_WORDSHR
-        STA RC_Y                ; top / 16
-        LDY #2
-        LDX #4
-        JSR GUI_WORDSHR
-        SEC
-        SBC RC_Y
-        INC A
-        STA RC_H                ; bottom / 16 - top / 16 + 1
-        RTS
-
-; ----------------------------------------------------------------
-; GUI_OPEN_MENU - draw the vertical menu at table A/X (low/high) and make it the open one.
-; The rectangle is the table's top, bottom, left and right words, rounded outward to the
-; cell grid (GUI_TABLE_RC), cleared, coloured MENU_ATTR, and its items set one to a row
-; of cells from the top, at the left plus 8: the VERTICAL orientation. Before anything is
-; drawn, what the cells show is saved (MNU_SAVE: their glyphs into spare font sets, their
-; colours into those sets' tails), so the close puts back exactly what was under the
-; menu -- the desktop, a window, anything (ruling 112, option c). A table that is not
-; VERTICAL, or whose cells touch more than DLG_MAX_BANDS bands (one spare set each), is
-; refused (carry set, nothing drawn and no menu state changed); one drawn returns carry
-; clear. The caller closes any open menu first. Closing restores the saved cells, and
-; redraws the bar if the menu overlapped it.
+; GUI_OPEN_MENU - draw the vertical menu at table A/X (low/high), its left edge at cell
+; column Y (its title's slot), and make it the open one. The layout is computed here: the
+; top is row 1, under the bar; one cell row an item; as wide as the widest item needs
+; (GUI_STR_CELLS). A menu that would pass column 79 moves left until it ends there.
+; Before anything is drawn, what the cells show is saved (MNU_SAVE: their glyphs into spare
+; font sets, their colours into those sets' tails), so the close puts back exactly what was
+; under the menu -- the desktop, a window, anything (ruling 112, option c). Then the cells
+; are cleared and coloured MENU_ATTR, and the items set one to a row, a cell in.
+; Out: C clear = drawn. C set = refused, A = why (MENU_E_ORIENT, MENU_E_DROP_SIZE or
+; MENU_E_ITEMS): every check comes before the first write, so nothing is drawn or recorded.
+; An empty menu must not get through: a rectangle 0 rows tall draws as 256. The caller
+; closes any open menu first.
 ; ----------------------------------------------------------------
 GUI_OPEN_MENU:
         STA MENU_PTR
         STX MENU_PTR+1
-        LDY #8
-        LDA (MENU_PTR),Y
+        STY CHK_COL
+        LDA (MENU_PTR)
         BMI @vert               ; the orientation: a drop-down is VERTICAL
+        LDA #MENU_E_ORIENT
         SEC
         RTS
-@vert:  JSR GUI_TABLE_RC
-        LDA RC_Y                ; the bands its cells touch: one spare set each
-        CLC
-        ADC RC_H
-        DEC A
-        JSR GUI_DIV3
-        STX WTMP                ; the last
-        LDA RC_Y
-        JSR GUI_DIV3            ; X = the first
-        TXA
-        EOR #$FF
+@vert:  AND #MENU_COUNT
+        BNE @some
+        LDA #MENU_E_DROP_SIZE   ; no items
         SEC
-        ADC WTMP                ; last - first
-        INC A
-        CMP #DLG_MAX_BANDS + 1
-        BCC @fits
-        RTS                     ; (carry set) more bands than spare sets: refused
-@fits:  STX DLG_B0
-        STA DLG_NB
+        RTS
+@some:  CMP #MENU_MAX_ITEMS + 1
+        BCC @few
+        LDA #MENU_E_ITEMS       ; more rows than the spare sets can save
+        SEC
+        RTS
+@few:   STA CHK_N               ; the widest item
+        STZ CHK_W
+        LDA #MENU_HDR
+        STA CHK_ITEM
+@width: LDY CHK_ITEM
+        JSR MENU_TEXT
+        STY CHK_ITEM
+        JSR GUI_STR_CELLS
+        CMP CHK_W
+        BCC @no
+        STA CHK_W
+@no:    DEC CHK_N
+        BNE @width
+        LDA CHK_W
+        CMP #SCREEN_CELLS + 1
+        BCC @ok
+        LDA #MENU_E_DROP_SIZE   ; wider than the screen
+        SEC
+        RTS
+@ok:    STA MENU_CW             ; accepted: the first write is here
+        LDA #SCREEN_CELLS
+        SEC
+        SBC CHK_W               ; the last column it can start at,
+        CMP CHK_COL
+        BCC @col                ;   if the one wanted is past it: moved left
+        LDA CHK_COL
+@col:   STA MENU_CX
+        LDA #1
+        STA MENU_CY
+        LDA (MENU_PTR)
+        AND #MENU_COUNT
+        STA MENU_N
+        STA MENU_CH
+        JSR GUI_DIV3            ; the bands its cells touch: 0 to the last row's
+        INX
+        STX DLG_NB
+        STZ DLG_B0
         LDA MENU_PTR
         STA MENU_TBL
         LDA MENU_PTR+1
         STA MENU_TBL+1
-        LDX #3
-@rc:    LDA RC_X,X
-        STA MENU_CX,X
-        DEX
-        BPL @rc
-        LDY #8
-        LDA (MENU_PTR),Y
-        AND #$1F
-        CMP MENU_CH
-        BCC @n
-        LDA MENU_CH             ; an item to a row, no more
-@n:     STA MENU_N
         LDA #$FF
         STA MENU_HI
         STA MENU_OPEN
@@ -1469,16 +1527,9 @@ GUI_OPEN_MENU:
         BCC @t
         INC MAP_X+1
 @t:     LDY ITEM_Y
-        LDA (MENU_PTR),Y
-        STA TXT_PTR
-        INY
-        LDA (MENU_PTR),Y
-        STA TXT_PTR+1
+        JSR MENU_TEXT
+        STY ITEM_Y
         JSR GUI_TEXT
-        LDA ITEM_Y
-        CLC
-        ADC #5
-        STA ITEM_Y
         INC ITEM_K
         BRA @item
 @done:  CLC
@@ -1486,10 +1537,7 @@ GUI_OPEN_MENU:
 
 ; GUI_CLOSE_MENU - hide the open drop-down (and unlight its title): its cells get back
 ; the glyphs and colours MNU_SAVE kept when it opened (MNU_RESTORE), whatever they were.
-; A drop-down that overlapped the bar (one not at row 0 can be) took some of the bar's
-; cells with it, so the bar is drawn again from its own table (BAR_TBL): its pixels,
-; titles and colours as GUI_INIT left them. No menu open: nothing. Uses MENU_PTR and the
-; bar's scratch (BAR_I, ITEM_Y, SLOT_X, WTMP) on that path.
+; A drop-down starts at row 1, so it never covers a bar cell. No menu open: nothing.
 GUI_CLOSE_MENU:
         LDA MENU_OPEN
         BEQ @out
@@ -1501,13 +1549,7 @@ GUI_CLOSE_MENU:
         LDA #BAR_ATTR
         JSR GUI_RECT_COLOURS
 @bar:   STZ BAR_SEL
-        JSR GUI_MENU_HITS_BAR
-        BCC @shut               ; clear of the bar: the desktop was all it covered
-        LDA BAR_TBL
-        LDX BAR_TBL+1
-        JSR GUI_MENUBAR         ; the bar's pixels and titles, unlit
-        JSR GUI_BAR_CELLS       ;   and its colours
-@shut:  STZ MENU_OPEN
+        STZ MENU_OPEN
         LDA #$FF
         STA MENU_HI
 @out:   RTS
@@ -1576,31 +1618,7 @@ MNU_GLYPHS:
         BNE @row
         RTS
 
-; GUI_MENU_HITS_BAR - C set if the open drop-down's cells (MENU_CX..MENU_CH) share a cell
-; with the bar's (BAR_CX..BAR_CH): on each axis, each starts before the other ends.
-GUI_MENU_HITS_BAR:
-        LDX #1                  ; rows (X 1), then columns (X 0)
-@axis:  LDA BAR_CX,X
-        CLC
-        ADC BAR_CW,X
-        STA WTMP                ; the bar's end on this axis, exclusive
-        LDA MENU_CX,X
-        CMP WTMP
-        BCS @no                 ; the menu starts at or past the bar's end
-        ADC MENU_CW,X           ; (C clear) the menu's end, exclusive
-        STA WTMP
-        LDA BAR_CX,X
-        CMP WTMP
-        BCS @no                 ; the bar starts at or past the menu's end
-        DEX
-        BPL @axis
-        SEC
-        RTS
-@no:    CLC
-        RTS
-
-; GUI_BAR_SLOT_RC - RC_* = the cells of the bar's title slot A: its columns, and the
-; bar's rows (BAR_CY, BAR_CH).
+; GUI_BAR_SLOT_RC - RC_* = the cells of the bar's title slot A: its columns, on row 0.
 GUI_BAR_SLOT_RC:
         TAX
         LDA BAR_X,X
@@ -1609,9 +1627,8 @@ GUI_BAR_SLOT_RC:
         SEC
         SBC RC_X
         STA RC_W
-        LDA BAR_CY
-        STA RC_Y
-        LDA BAR_CH
+        STZ RC_Y
+        LDA #1
         STA RC_H
         RTS
 
@@ -1630,8 +1647,9 @@ GUI_ITEM_RC:
         STA RC_H
         RTS
 
-; GUI_OPEN_BAR - drop the menu of bar title A (its target in the bar's table) and, if
-; it was drawn, light the title.
+; GUI_OPEN_BAR - drop the menu of bar title A (its target in the bar's table) under the
+; title's slot and, if it was drawn, light the title. Refused: C set, A = GUI_OPEN_MENU's
+; reason, no menu and no lit title.
 GUI_OPEN_BAR:
         PHA
         STA ITEM_K
@@ -1650,14 +1668,16 @@ GUI_OPEN_BAR:
         INY
         LDA (MENU_PTR),Y
         TAX
+        LDY ITEM_K              ; the title's slot: where the menu hangs from
+        LDA BAR_X,Y
+        TAY
         PLA
         JSR GUI_OPEN_MENU
-        PLA                     ; the title (PLA keeps the carry)
-        BCS @out                ; refused: no menu, no lit title
-        PHA
-        INC A
-        STA BAR_SEL
-        PLA
+        PLX                     ; the title (PLX keeps the carry, and A the reason)
+        BCS @out                ; refused
+        TXA
+        INX
+        STX BAR_SEL
         JSR GUI_BAR_SLOT_RC
         LDA #MENU_HI_ATTR
         JMP GUI_RECT_COLOURS
@@ -3271,33 +3291,18 @@ WIN_LABEL:
 @end:   STZ WIN_STR,X
         RTS
 
-; WIN_WIDTH - WIN_W = WIN_STR's width in pixels: the sum of its glyphs' advances, each
-; looked up as GUI_GLYPH does (a character outside the font counts as '?').
+; WIN_WIDTH - WIN_W = WIN_STR's width in pixels (GUI_STR_WIDTH).
 WIN_WIDTH:
-        STZ WIN_W
-        STZ WIN_W+1
-        LDY #0
-@ch:    LDA WIN_STR,Y
-        BEQ @r
-        SEC
-        SBC #FONT_FIRST
-        BCC @bad
-        CMP #FONT_COUNT
-        BCC @have
-@bad:   LDA #'?'-FONT_FIRST
-@have:  ASL
-        TAX
-        LDA FONT_IDX+2,X
-        SEC
-        SBC FONT_IDX,X
-        CLC
-        ADC WIN_W
+        LDA #<WIN_STR
+        STA TXT_PTR
+        LDA #>WIN_STR
+        STA TXT_PTR+1
+        JSR GUI_STR_WIDTH
+        LDA STR_W
         STA WIN_W
-        BCC @n
-        INC WIN_W+1
-@n:     INY
-        BRA @ch
-@r:     RTS
+        LDA STR_W+1
+        STA WIN_W+1
+        RTS
 
 ; ---- data ----
 
@@ -3335,12 +3340,9 @@ MASK_TAB:
         .byte   $00, $80, $C0, $E0, $F0, $F8, $FC, $FE, $FF
 
 ; The menu bar, as a menu table: MENU_TAB, a horizontal menu whose items are the titles,
-; each dropping a vertical menu (SUB_MENU, the target the table). GUI_MENUBAR draws the bar
-; in its rectangle (cell row 0, all 80 cells) and lays the titles out from its left cell;
-; GUI_OPEN_MENU draws each drop-down in its own rectangle. The drop-downs lie on the cell
-; grid: left a multiple of 8 (under its title's slot), top 16, items 16 tall.
+; each dropping a vertical menu (SUB_MENU, the target the table). Content only: GUI_MENUBAR
+; and GUI_OPEN_MENU lay the bar and the drop-downs out.
 MENU_TAB:
-        .word   0, 15, 0, 639           ; top, bottom, left, right
         .byte   2 | HORIZONTAL
         .word   STR_FILE
         .byte   SUB_MENU
@@ -3350,7 +3352,6 @@ MENU_TAB:
         .word   EDIT_MENU
 
 FILE_MENU:
-        .word   16, 63, 0, 159
         .byte   3 | VERTICAL
         .word   STR_TEST
         .byte   MENU_ACTION
@@ -3363,7 +3364,6 @@ FILE_MENU:
         .word   GUI_QUIT
 
 EDIT_MENU:
-        .word   16, 79, 48, 175
         .byte   4 | VERTICAL
         .word   STR_UNDO
         .byte   MENU_ACTION
@@ -3490,10 +3490,11 @@ BAND_LINE_HI:
         .endrepeat
 
 .export GUI_IDLE, GUI_GLYPH, GUI_TEXT, GUI_MENUBAR, GUI_LOAD_FONT, MENU_TAB, FILE_MENU, EDIT_MENU, GUI_MAP, GUI_SEEK, GUI_SETPATTERN, GUI_PAINT_DESKTOP, GUI_BAND_IRQ
-.export GUI_OPEN_MENU, GUI_CLOSE_MENU, GUI_INREGION, GUI_PEN_OK, GUI_QUIT, GUI_TEST_ITEM
+.export GUI_OPEN_MENU, GUI_CLOSE_MENU, GUI_INREGION, GUI_PEN_OK, GUI_QUIT, GUI_TEST_ITEM, GUI_NOP
 .export GUI_DIALOG, GUI_DLG_IDLE, GUI_DLG_OPEN, GUI_DLG_CLOSE, GUI_DEMO_DIALOG, DEMO_DLG
 .export GUI_RECT_PIXELS, GUI_RECT_COLOURS
-.export GUI_BAR_CELLS           ; for the tests: a bar's colours from its table (bd_6502kern-og4)
+.export MENU_E_TITLES, MENU_E_BAR_WIDE, MENU_E_DROP_SIZE, MENU_E_ITEMS, MENU_E_ORIENT
+.export GUI_BAR_CELLS           ; for the tests: the bar's colours
 .export DLG_COPY_BAND           ; for the tests: the band copy, called alone (bd_6502kern-417)
 .export GUI_DIR_WINDOW, WIN_OPEN, WIN_DRAW, WIN_ERASE, WIN_LIST, WIN_SHOW_LIST
 .export ICON_PRG, ICON_TXT, ICON_BAS, ICON_FILE, ICON_FOLDER, STR_DISK
