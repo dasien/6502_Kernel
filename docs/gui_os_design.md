@@ -183,22 +183,16 @@ there. It holds the pointer, the event queue, menu and window records and the di
 `$3A-$5A` that `architecture.md` lists. **Part 2 corrects this**: the DOS uses `$3A-$3F`, so
 the free gap is `$45-$5A`, 22 bytes (see "Part 2 conventions and sources").
 
-The menu bar's state sits in this page at the end of the menu block, after the title slots
-`BAR_X` (`$0472-$0481`, 16 bytes) and before the dialog block at `$0490`. An `.assert` in
-`src/kernel/gui/gui.asm` fails the build if the two overlap. `GUI_MENUBAR` records these
-bytes and `GUI_BAR_CELLS` and `GUI_CLOSE_MENU` read them:
+The menu bar's state sits in this page at the end of the menu block, before the dialog block at
+`$0490`. An `.assert` in `src/kernel/gui/gui.asm` fails the build if the two overlap. `GUI_MENUBAR`
+records these bytes and the clicks read them:
 
 | Address | Name | Size | Contents |
 |---|---|---|---|
+| `$0472-$0481` | `BAR_X` | 16 | the cell each title's slot starts at, then the end of the last slot: at most 15 titles |
 | `$0482-$0483` | `BAR_TBL` | 2 | the bar's horizontal menu table (DESK's is `MENU_TAB`) |
-| `$0484` | `BAR_CX` | 1 | the bar's left cell column |
-| `$0485` | `BAR_CY` | 1 | its top cell row |
-| `$0486` | `BAR_CW` | 1 | its width in cells |
-| `$0487` | `BAR_CH` | 1 | its height in cells |
 
-`BAR_CX..BAR_CH` are the table's rectangle rounded outward to the cell grid, in the same
-order as a drop-down's `MENU_CX..MENU_CH`. Closing a drop-down that overlaps them draws the
-bar again from `BAR_TBL`.
+The bar's rectangle is not recorded: it is always cell row 0, all 80 cells. `$0484-$048F` is free.
 
 Two consequences. A **STOP** key press maps the monitor over the window, and `Q` returns to
 the DOS prompt, not the desktop: the GUI is dropped, and that is acceptable for a debugger
@@ -726,15 +720,27 @@ for a drop-down), then GEOS's `text pointer, type, target` triple per item, unch
 bottom, left, right` words are gone. The toolkit lays a menu out as follows:
 
 - *The bar* is cell row 0, all 80 cells. Its titles go left to right from cell 0, each in a slot of one
-  cell, the text, one cell, rounded up to whole cells (as `GUI_MENUBAR` already does).
+  cell, the text, one cell, rounded up to whole cells (`GUI_MENUBAR`).
 - *A drop-down* opens under its title's slot, from row 1. It is one cell row per item, and as wide as
   its widest item plus one cell each side, rounded up to whole cells. If it would pass column 79, it
-  moves left until it ends there.
+  moves left until it ends there (`GUI_OPEN_MENU`, whose caller gives the slot's column in Y).
 - *Limits, checked before anything is drawn or stored.* At most 15 titles (`BAR_X` holds the slot
-  starts and an end sentinel, 16 bytes). The titles must fit the 80 cells. A drop-down has at most
-  20 items, because what it covers is saved in the 7 spare font sets and rows 1-20 touch bands 0-6. A
-  table over any limit is refused: carry set and a reason code, with no state, font set or cell
-  changed. The author sees the refusal the first time the program runs.
+  starts and an end sentinel, 16 bytes), whose slots fit the 80 cells. A drop-down has 1 to 20 items,
+  because what it covers is saved in the 7 spare font sets and rows 1-20 touch bands 0-6, and is at
+  most 80 cells wide. A table over any limit, or of the wrong orientation, is refused: carry set and a
+  reason code in A, with no byte of the state page, font set or cell changed. (The checks use only zero
+  page.) The author sees the refusal the first time the program runs.
+
+Each refusal has a code of its own (ruling 157), named in `gui.asm` and distinct from the dialog results
+`DLG_R_OK` (1), `DLG_R_CANCEL` (2) and `DLG_R_REFUSED` (`$FF`):
+
+| Name | Value | Returned by | Meaning |
+|---|---|---|---|
+| `MENU_E_TITLES` | `$10` | `GUI_MENUBAR` | too many titles: more than 15 |
+| `MENU_E_BAR_WIDE` | `$11` | `GUI_MENUBAR` | bar too wide: the title slots total more than 80 cells |
+| `MENU_E_DROP_SIZE` | `$12` | `GUI_OPEN_MENU` | drop-down empty (no items) or too wide (more than 80 cells) |
+| `MENU_E_ITEMS` | `$13` | `GUI_OPEN_MENU` | too many items: more than 20 |
+| `MENU_E_ORIENT` | `$14` | both | wrong orientation: a bar that is not `HORIZONTAL`, or a drop-down that is not `VERTICAL` |
 
 **Dialogs.** A dialog table is a form byte, then commands with **no coordinates**, ending in `0`:
 `DB_TITLE` (string), `DBTXTSTR` (string, one line each, in order), and `DB_OK`, `DB_CANCEL` (buttons).
@@ -757,15 +763,16 @@ The toolkit sizes and places it:
 Later controls (a text field, a list, a user routine) join as more commands that take part in the same
 row layout. None of them carries coordinates.
 
-**What changes in DESK.** The slices built so far follow the GEOS format. `MENU_TAB`, `FILE_MENU`,
-`EDIT_MENU` and `DEMO_DLG` carry geometry, `GUI_TABLE_RC` reads it, and `bd_6502kern-og4` made the bar
-and drop-downs follow the table's rectangle. Slice 6 begins by moving DESK to the content tables: the
-geometry words come out of those four tables, layout routines replace `GUI_TABLE_RC`, and the tests that
-build tables with rectangles build content tables instead. Under this design:
+**What changes in DESK.** The first five slices followed the GEOS format, with geometry in the tables.
+Slice 6 begins by moving DESK to the content tables. The menus are done (`bd_6502kern-3oo`):
+`MENU_TAB`, `FILE_MENU` and `EDIT_MENU` hold content only, and `GUI_MENUBAR` and `GUI_OPEN_MENU` compute
+the layout. Its drop-downs are now as wide as their text, 8 and 7 cells instead of 20 and 16.
+`DEMO_DLG` still carries geometry until the dialog bead. Under this design:
 
-- `bd_6502kern-amm` (left past right) and `bd_6502kern-eou` (titles past the bar) cannot occur, and
-  close once the move lands.
-- `bd_6502kern-vfm` (title count) becomes the 15-title limit above.
+- `bd_6502kern-eou` (titles past the bar) cannot occur: the bar is always all 80 cells, and titles that
+  total more are refused.
+- `bd_6502kern-vfm` (title count) is the 15-title limit above.
+- `bd_6502kern-amm` (left past right, in a dialog) cannot occur, and closes, once dialogs move.
 - `bd_6502kern-zgb` (a refused dialog writes state) becomes "every limit is checked before anything is
   written".
 
@@ -835,10 +842,10 @@ its cells show into the spare sets instead: the k-th band it touches into set 9 
 glyph bytes at the glyph code it has in its own band's set, through the same unrolled bounce and 128-byte
 buffer, and the cells' colours in that set's tail as a dialog's are. No band is switched (`BAND_SET` is never
 written) and the menu is drawn in place as before. Closing copies the glyphs and colours back, then unlights
-the title and, for a drop-down that overlapped the bar, redraws the bar. A menu and a dialog are never open
+the title; a drop-down starts at row 1, so it never covers the bar. A menu and a dialog are never open
 together (the menu closes before an item's routine runs), so the menu borrows the dialog's spare sets, copy
-buffer and state bytes and adds no state of its own; a drop-down whose cells touch more than seven bands is
-refused. Measured in "Slice 0 measurements", beside the menu row.
+buffer and state bytes and adds no state of its own; a drop-down of more than 20 items, which would touch more
+than seven bands, is refused. Measured in "Slice 0 measurements", beside the menu row.
 
 ### Proportional fonts
 
@@ -1020,13 +1027,13 @@ and its state fits the 23 free bytes. The pointer, cell and font routines pass. 
 
 ### DOS-side changes (outside the kernel ABI)
 
-Two additions to the DOS ROM, both **proposed**; neither touches the kernel ROM.
+Two additions to the DOS ROM, both shipped; neither touches the kernel ROM.
 
-- The `DOS_WARM` hook (question 5): 30 bytes (20 of code and the 10-byte `"/DESK.PRG"` string), plus the 3-byte `STZ MODULE_BANK` that DOS 1.26 already carries on `DOS_WARM` entry. `dos.map` (map) gives `CODE` `$8800-$AA11`
+- The `DOS_WARM` hook (question 5), shipped in DOS 1.28: 30 bytes (20 of code and the 10-byte `"/DESK.PRG"` string), plus the 3-byte `STZ MODULE_BANK` that DOS 1.26 already carries on `DOS_WARM` entry. `dos.map` (map) gives `CODE` `$8800-$AA11`
   (`$2212`) and `DOSJUMP` sits at `$AF00`, so `$AF00 - $AA12 = $04EE` = **1,262 bytes** free.
-- `FS_CHDIR` appended to the DOS ABI at `$AF24` (the table ends at `$AF23`): about 30 bytes
-  (`_DOS_DO_OPEN` less its shell argument parsing). Also **proposed**: export `DOS_CWD_NAME` and the
-  `DOS_ENTRY` field offsets through `mfc.inc`.
+- `FS_CHDIR`, shipped in DOS 1.27, appended to the DOS ABI at `$AF24` (the table ended at `$AF23`): about
+  30 bytes (`_DOS_DO_OPEN` less its shell argument parsing). Shipped with it: `mfc.inc` exports
+  `DOS_CWD_NAME` and the `DOS_ENTRY` field offsets.
 
 Both together are under 4% of the DOS free space.
 
@@ -1047,8 +1054,8 @@ works in two passes and never interleaves them.
    icon is held in RAM.
 
 Drawers (the DOS's one level of subdirectories, attribute `$10`) show as folder icons and do not nest.
-Entering one calls `FS_CHDIR` (proposed); going back calls it with an empty name. On entry the desktop
-reads the current drawer's name (`DOS_CWD_NAME`, 9 bytes in `dos.asm`, **proposed** to export) and on quit
+Entering one calls `FS_CHDIR` (shipped in DOS 1.27); going back calls it with an empty name. On entry the desktop
+reads the current drawer's name (`DOS_CWD_NAME`, 9 bytes in `dos.asm`, exported by `mfc.inc` since DOS 1.27) and on quit
 restores it with `FS_CHDIR`. That is what "DOS state intact" requires of a program that moves the current
 directory.
 

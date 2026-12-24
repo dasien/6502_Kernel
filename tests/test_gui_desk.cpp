@@ -342,8 +342,9 @@ namespace
             return cpu->getCycles() - t0;
         }
 
-        // As call(), with A and X set at the JSR (a menu table's address, say).
-        uint64_t callAX(uint16_t addr, uint8_t a, uint8_t x)
+        // As call(), with A, X and Y set at the JSR (a menu table's address in A/X, say, and
+        // the column GUI_OPEN_MENU hangs it from in Y).
+        uint64_t callAX(uint16_t addr, uint8_t a, uint8_t x, uint8_t y = 0)
         {
             runToIdle();
             auto *cpu = box_.getCpu();
@@ -353,6 +354,7 @@ namespace
             cpu->reg.PC = addr;
             cpu->reg.A = a;
             cpu->reg.X = x;
+            cpu->reg.Y = y;
             const uint64_t t0 = cpu->getCycles();
             for (long n = 0; cpu->reg.PC != idle_; ++n)
             {
@@ -383,6 +385,9 @@ namespace
         }
 
         // ---- menus: the module's tables read out of its ROM image --------------------
+        // A table holds content only. top..right are not in it: they are what the toolkit's
+        // layout rules give, worked out here from the font's glyph widths (never read back
+        // from the module's state).
         struct MenuItem { std::string text; int type; int target; };
         struct Menu
         {
@@ -394,22 +399,59 @@ namespace
         {
             auto word = [&](size_t a) { return rom[a - 0xB000] | (rom[a - 0xB000 + 1] << 8); };
             Menu m{};
-            m.top = word(addr);
-            m.bottom = word(addr + 2);
-            m.left = word(addr + 4);
-            m.right = word(addr + 6);
-            m.count = rom[addr - 0xB000 + 8] & 0x1F;
-            m.orient = rom[addr - 0xB000 + 8] & 0x80;
+            m.count = rom[addr - 0xB000] & 0x7F;
+            m.orient = rom[addr - 0xB000] & 0x80;
             for (int k = 0; k < m.count; ++k)
             {
-                const size_t it = addr + 9 + 5 * size_t(k);
+                const size_t it = addr + 1 + 5 * size_t(k);
                 MenuItem mi{};
                 for (size_t t = size_t(word(it)); rom[t - 0xB000]; ++t) mi.text.push_back(char(rom[t - 0xB000]));
                 mi.type = rom[it - 0xB000 + 2];
                 mi.target = word(it + 3);
                 m.items.push_back(mi);
             }
+            if (m.orient == 0) { m.right = 639; m.bottom = 15; }    // the bar: row 0, 80 cells
             return m;
+        }
+
+        // The cells a text takes in a menu: a cell, the text, a cell, rounded up to whole
+        // cells. A title's slot, and (for the widest item) a drop-down's width.
+        static int textCells(const std::string &text)
+        {
+            static const PropFont font = [] { PropFont f; f.load(); return f; }();
+            int px = 0;
+            for (char c : text) px += font.width(c);
+            return (8 + px + 8 + 7) / 8;
+        }
+        // The cell column title i's slot starts at (i = the count: where the last one ends).
+        static int slotCell(const std::vector<std::string> &titles, int i)
+        {
+            int cell = 0;
+            for (int k = 0; k < i; ++k) cell += textCells(titles[size_t(k)]);
+            return cell;
+        }
+        static std::vector<std::string> texts(const Menu &m)
+        {
+            std::vector<std::string> out;
+            for (const MenuItem &it : m.items) out.push_back(it.text);
+            return out;
+        }
+        // Drop-down m's rectangle, hung from cell column `cell`: row 1, a row an item, as wide
+        // as its widest item, moved left to end at column 79 if it would pass it.
+        static Menu placed(Menu m, int cell)
+        {
+            int cw = 0;
+            for (const MenuItem &it : m.items) cw = std::max(cw, textCells(it.text));
+            m.left = std::min(cell, 80 - cw) * 8;
+            m.right = m.left + cw * 8 - 1;
+            m.top = 16;
+            m.bottom = m.top + 16 * int(m.items.size()) - 1;
+            return m;
+        }
+        // Title i's drop-down out of the ROM image, placed under its title.
+        Menu dropOf(const std::vector<uint8_t> &rom, const Menu &bar, int i)
+        {
+            return placed(readMenu(rom, size_t(bar.items[size_t(i)].target)), slotCell(texts(bar), i));
         }
 
         // The state page's title slots (BAR_X): slot i spans cells [BAR_X[i], BAR_X[i+1]).
@@ -440,7 +482,7 @@ namespace
         void quitThroughMenu()
         {
             const std::vector<uint8_t> rom = readFile(GUI_ROM_PATH);
-            const Menu file = readMenu(rom, labels_.at("FILE_MENU"));
+            const Menu file = dropOf(rom, readMenu(rom, labels_.at("MENU_TAB")), 0);
             int quit = -1;
             for (int k = 0; k < file.count; ++k)
                 if (file.items[size_t(k)].text == "Quit") quit = k;
@@ -1025,8 +1067,8 @@ namespace
         for (const MenuItem &item : bar.items)
         {
             const std::string &title = item.text;
+            EXPECT_EQ(slotStart(titles), slotCell(texts(bar), titles) * 8) << "slot " << titles;
             int pen = slotStart(titles) + 8;
-            EXPECT_EQ(slotStart(titles) % 8, 0);
             if (titles++ == 0) first = title;
             for (char c : title)
             {
@@ -1040,7 +1082,12 @@ namespace
             }
         }
         EXPECT_EQ(first, "File");
-        EXPECT_GE(titles, 1);
+        ASSERT_EQ(titles, 2);
+        EXPECT_EQ(slotStart(titles), slotCell(texts(bar), titles) * 8) << "the end sentinel";
+        // DESK's own slots, as they have always been: six cells each, from cell 0.
+        EXPECT_EQ(slotStart(0), 0);
+        EXPECT_EQ(slotStart(1), 6 * 8);
+        EXPECT_EQ(slotStart(2), 12 * 8);
         // Everything in the bar that no title covers is background.
         long stray = 0;
         for (int y = 0; y < 16; ++y)
@@ -1123,15 +1170,17 @@ namespace
     protected:
         Menu bar_{}, file_{}, edit_{};
         PropFont font_;
-        static constexpr uint16_t kTable = 0x7E00, kStrings = 0x7F00;
+        // User RAM clear of the font: a menu or dialog table and its strings, and a second.
+        static constexpr uint16_t kTable = 0x7E00, kStrings = 0x7F00, kDrop = 0x7C00, kDropStrings = 0x7C80;
+        static constexpr uint16_t BAR_TBL = 0x0482;
 
         void bootMenu(bool withMouse = true)
         {
             ASSERT_NO_FATAL_FAILURE(bootPointer(withMouse));
             const std::vector<uint8_t> rom = readFile(GUI_ROM_PATH);
             bar_ = readMenu(rom, labels_.at("MENU_TAB"));
-            file_ = readMenu(rom, labels_.at("FILE_MENU"));
-            edit_ = readMenu(rom, labels_.at("EDIT_MENU"));
+            file_ = dropOf(rom, bar_, 0);
+            edit_ = dropOf(rom, bar_, 1);
             ASSERT_TRUE(font_.load());
         }
 
@@ -1177,62 +1226,90 @@ namespace
             EXPECT_GT(ink, 50) << "no item text in the menu";
         }
 
-        // A menu table in user RAM (vertical unless orient says otherwise): top, bottom,
-        // left, right, then the items.
-        void pokeMenu(int top, int bottom, int left, int right, const std::vector<std::string> &texts,
-                      int orient = 0x80)
+        // A menu table in user RAM (vertical unless orient says otherwise): the count byte,
+        // then the items, every one of `type` and `target`. Returns it as dropOf would, hung
+        // from column 0.
+        Menu pokeMenu(const std::vector<std::string> &texts, int orient = 0x80, int type = 0, uint16_t target = 0,
+                      uint16_t table = kTable, uint16_t strings = kStrings)
         {
             auto w = [&](uint16_t a, int v) { poke(a, uint8_t(v & 0xFF)); poke(uint16_t(a + 1), uint8_t(v >> 8)); };
-            w(kTable, top); w(kTable + 2, bottom); w(kTable + 4, left); w(kTable + 6, right);
-            poke(kTable + 8, uint8_t(orient | int(texts.size())));
-            uint16_t s = kStrings;
+            poke(table, uint8_t(orient | int(texts.size())));
+            Menu m{};
+            m.count = int(texts.size());
+            m.orient = orient;
+            uint16_t s = strings;
             for (size_t k = 0; k < texts.size(); ++k)
             {
-                const uint16_t it = uint16_t(kTable + 9 + 5 * k);
+                const uint16_t it = uint16_t(table + 1 + 5 * k);
                 w(it, s);
-                poke(uint16_t(it + 2), 0);
-                w(uint16_t(it + 3), 0);
+                poke(uint16_t(it + 2), uint8_t(type));
+                w(uint16_t(it + 3), target);
                 for (char c : texts[k]) poke(s++, uint8_t(c));
                 poke(s++, 0);
+                m.items.push_back({texts[k], type, target});
             }
+            return placed(m, 0);
+        }
+
+        // The 160x112 menu of the 100 ms budget: seven items, the widest 144 pixels of text,
+        // which with a cell each side is 20 cells.
+        static std::vector<std::string> sevenItems()
+        {
+            return {"Item one", "Item two", "Item three", "Item four", "Item five", "Item six", "Item sevenMMMMMMMMM"};
+        }
+
+        // The bar's 640x16 pixels: each title a cell into its slot, background elsewhere.
+        void expectBarPixels(const std::vector<std::string> &titles)
+        {
+            const std::vector<uint8_t> font = readFont(9);
+            std::vector<uint8_t> want(640 * 16, 0);
+            for (size_t i = 0; i < titles.size(); ++i)
+            {
+                int pen = slotCell(titles, int(i)) * 8 + 8;
+                for (char c : titles[i])
+                {
+                    for (int row = 0; row < 16; ++row)
+                        for (int col = 0; col < std::min(font_.width(c), 8); ++col)
+                            want.at(size_t(row) * 640 + size_t(pen + col)) = uint8_t(font_.bit(c, col, row));
+                    pen += font_.width(c);
+                }
+            }
+            long wrong = 0;
+            for (int y = 0; y < 16; ++y)
+                for (int x = 0; x < 640; ++x) wrong += planePixel(font, x, y) != want[size_t(y) * 640 + size_t(x)];
+            EXPECT_EQ(wrong, 0) << "the bar's pixels differ from background plus its titles";
         }
     };
 
-    TEST_F(MenuTest, TheMenuTablesAreInTheDocumentedFormatAndOnTheCellGrid)
+    // The three tables hold content only, and say what DESK's menus have always said.
+    TEST_F(MenuTest, TheMenuTablesHoldOnlyACountByteAndFiveByteItems)
     {
         ASSERT_NO_FATAL_FAILURE(bootMenu());
-        // The bar: a horizontal menu of titles, each dropping a menu table (SUB_MENU).
-        EXPECT_EQ(bar_.orient, 0x00);
-        ASSERT_EQ(bar_.count, 2);
-        EXPECT_EQ(bar_.items[0].text, "File");
-        EXPECT_EQ(bar_.items[0].type, 0x80);
-        EXPECT_EQ(bar_.items[0].target, labels_.at("FILE_MENU"));
-        EXPECT_EQ(bar_.items[1].target, labels_.at("EDIT_MENU"));
-        // Drop-downs: vertical, items one cell row (16 px) tall, rectangles on the 8x16 grid.
-        for (const Menu *m : {&file_, &edit_})
+        const uint16_t menuTab = labels_.at("MENU_TAB"), fileMenu = labels_.at("FILE_MENU"),
+                       editMenu = labels_.at("EDIT_MENU"), nop = labels_.at("GUI_NOP");
+        struct Want { uint16_t at; int orient; std::vector<MenuItem> items; };
+        const std::vector<Want> want = {
+            {menuTab, 0x00, {{"File", 0x80, fileMenu}, {"Edit", 0x80, editMenu}}},
+            {fileMenu, 0x80, {{"Test", 0, labels_.at("GUI_TEST_ITEM")}, {"Dialog", 0, labels_.at("GUI_DEMO_DIALOG")},
+                              {"Quit", 0, labels_.at("GUI_QUIT")}}},
+            {editMenu, 0x80, {{"Undo", 0, nop}, {"Cut", 0, nop}, {"Copy", 0, nop}, {"Paste", 0, nop}}}};
+        const std::vector<uint8_t> rom = readFile(GUI_ROM_PATH);
+        for (const Want &w : want)
         {
-            EXPECT_EQ(m->orient, 0x80);
-            EXPECT_EQ(m->left % 8, 0);
-            EXPECT_EQ((m->right + 1) % 8, 0);
-            EXPECT_EQ(m->top % 16, 0);
-            EXPECT_EQ((m->bottom + 1) % 16, 0);
-            EXPECT_EQ(m->bottom - m->top + 1, 16 * m->count) << "items are 16 pixels tall";
-            for (const MenuItem &it : m->items) EXPECT_EQ(it.type, 0x00);
+            SCOPED_TRACE(w.items[0].text);
+            EXPECT_EQ(rom[w.at - 0xB000u], w.orient | int(w.items.size())) << "the count byte is not the table's first";
+            const Menu m = readMenu(rom, w.at);
+            ASSERT_EQ(m.items.size(), w.items.size());
+            for (size_t k = 0; k < w.items.size(); ++k)
+            {
+                EXPECT_EQ(m.items[k].text, w.items[k].text);
+                EXPECT_EQ(m.items[k].type, w.items[k].type) << w.items[k].text;
+                EXPECT_EQ(m.items[k].target, w.items[k].target) << w.items[k].text;
+            }
         }
-        // The File menu holds a test item, Dialog (slice 3) and Quit, whose routine is the
-        // quit sequence.
-        ASSERT_EQ(file_.count, 3);
-        EXPECT_EQ(file_.items[0].text, "Test");
-        EXPECT_EQ(file_.items[1].text, "Dialog");
-        EXPECT_EQ(file_.items[1].target, labels_.at("GUI_DEMO_DIALOG"));
-        EXPECT_EQ(file_.items[2].text, "Quit");
-        EXPECT_EQ(file_.items[2].target, labels_.at("GUI_QUIT"));
-        EXPECT_EQ(file_.items[0].target, labels_.at("GUI_TEST_ITEM"));
-        // Each title's slot is whole cells.
-        for (int i = 0; i <= bar_.count; ++i) EXPECT_EQ(slotStart(i) % 8, 0);
-        EXPECT_EQ(slotStart(0), 0);
-        EXPECT_EQ(slotStart(1), file_.left + 48) << "the Edit menu hangs from the Edit title";
-        EXPECT_EQ(edit_.left, slotStart(1));
+        // Nothing but those bytes: each table ends where the next starts.
+        EXPECT_EQ(fileMenu, menuTab + 1 + 5 * 2);
+        EXPECT_EQ(editMenu, fileMenu + 1 + 5 * 3);
     }
 
     TEST_F(MenuTest, ClickingATitleDropsItsMenuAndOnlyThatRectangleChanges)
@@ -1337,35 +1414,14 @@ namespace
         EXPECT_EQ(planes(), before);
     }
 
-    TEST_F(MenuTest, ADroppedMenuOffTheCellGridIsRoundedOutwardToWholeCells)
-    {
-        ASSERT_NO_FATAL_FAILURE(bootMenu());
-        const std::vector<uint8_t> before = planes();
-        // left 13 -> 8, right 130 -> 135, top 21 -> 16, bottom 70 -> 79: cells 1-16 by 1-4.
-        pokeMenu(21, 70, 13, 130, {"One", "Two", "Three", "Four"});
-        callAX(labels_.at("GUI_OPEN_MENU"), kTable & 0xFF, kTable >> 8);
-        EXPECT_EQ(peek(MENU_CX), 1);
-        EXPECT_EQ(peek(uint16_t(MENU_CX + 1)), 1);
-        EXPECT_EQ(peek(uint16_t(MENU_CX + 2)), 16);
-        EXPECT_EQ(peek(uint16_t(MENU_CX + 3)), 4);
-        EXPECT_TRUE(rectIs(1, 1, 16, 4, kMenuAttr));
-        for (int cy = 0; cy < 25; ++cy)
-            for (int cx = 0; cx < 80; ++cx)
-                if (!(cx >= 1 && cx <= 16 && cy >= 1 && cy <= 4))
-                    ASSERT_EQ(colour(cx, cy), restColour(cx, cy)) << cx << "," << cy;
-        Menu m{};
-        m.items = {{"One", 0, 0}, {"Two", 0, 0}, {"Three", 0, 0}, {"Four", 0, 0}};
-        expectMenuPixels(m, 1, 1, 16, 4);
-        callAX(labels_.at("GUI_CLOSE_MENU"), 0, 0);
-        EXPECT_EQ(planes(), before);
-    }
-
     TEST_F(MenuTest, DroppingA160By112MenuFitsTheHundredMillisecondBudget)
     {
         ASSERT_NO_FATAL_FAILURE(bootMenu());
         const std::vector<uint8_t> before = planes();
         // Seven items at 16 pixels: 112 rows of pixels by 160 across (20 cells by 7 rows).
-        pokeMenu(16, 127, 0, 159, {"Item one", "Item two", "Item three", "Item four", "Item five", "Item six", "Item seven"});
+        const Menu m = pokeMenu(sevenItems());
+        ASSERT_EQ(m.right, 159);
+        ASSERT_EQ(m.bottom, 127);
         const uint64_t cycles = callAX(labels_.at("GUI_OPEN_MENU"), kTable & 0xFF, kTable >> 8);
         std::printf("[ MEASURE ] 160x112 menu drop (7 items): %llu cycles = %.2f ms at 4 MHz\n",
                     static_cast<unsigned long long>(cycles), cycles / 4000.0);
@@ -1382,200 +1438,61 @@ namespace
     TEST_F(MenuTest, TheHitTestIncludesAllFourEdgesAndTakesNineBitY)
     {
         ASSERT_NO_FATAL_FAILURE(bootMenu());
-        // A menu low on the plane: its bottom edge is y 399, which needs the ninth bit.
-        pokeMenu(384, 399, 560, 639, {"Low"});
-        callAX(labels_.at("GUI_OPEN_MENU"), kTable & 0xFF, kTable >> 8);
+        // The tallest menu, hung from column 79 so it moves left to end there: its right edge
+        // is x 639 and its bottom edge y 335, which needs the ninth bit.
+        const Menu m = placed(pokeMenu(std::vector<std::string>(20, "Low")), 79);
+        callAX(labels_.at("GUI_OPEN_MENU"), kTable & 0xFF, kTable >> 8, 79);
         ASSERT_NE(peek(MENU_OPEN), 0);
-        const int cx = 560 / 8;
-        EXPECT_TRUE(rectIs(cx, 24, 10, 1, kMenuAttr));
-        moveTo(639, 399);                              // the corner pixel: inside
-        EXPECT_TRUE(rectIs(cx, 24, 10, 1, kMenuHiAttr)) << "the bottom-right pixel is inside";
-        moveTo(559, 399);                              // one pixel left of it: outside
-        EXPECT_TRUE(rectIs(cx, 24, 10, 1, kMenuAttr));
-        moveTo(560, 383);                              // one pixel above: outside
-        EXPECT_TRUE(rectIs(cx, 24, 10, 1, kMenuAttr));
-        moveTo(560, 384);                              // the top-left pixel: inside
-        EXPECT_TRUE(rectIs(cx, 24, 10, 1, kMenuHiAttr));
+        ASSERT_EQ(m.right, 639);
+        ASSERT_EQ(m.bottom, 335);
+        const int cx = m.left / 8, cw = 80 - cx;
+        runFrames(1);                                  // to a frame's start: moveTo's two frames then hold two polls
+        EXPECT_TRUE(rectIs(cx, 1, cw, 20, kMenuAttr));
+        moveTo(639, 335);                              // the bottom-right pixel: inside
+        EXPECT_TRUE(rectIs(cx, 20, cw, 1, kMenuHiAttr)) << "the bottom-right pixel is inside";
+        EXPECT_TRUE(rectIs(cx, 1, cw, 19, kMenuAttr));
+        moveTo(639, 336);                              // one pixel below it: outside
+        EXPECT_TRUE(rectIs(cx, 1, cw, 20, kMenuAttr));
+        moveTo(m.left, 335);                           // the bottom-left pixel: inside
+        EXPECT_TRUE(rectIs(cx, 20, cw, 1, kMenuHiAttr));
+        moveTo(m.left - 1, 335);                       // one pixel left of the menu: outside
+        EXPECT_TRUE(rectIs(cx, 1, cw, 20, kMenuAttr));
+        moveTo(m.left, 16);                            // the top-left pixel: inside
+        EXPECT_TRUE(rectIs(cx, 1, cw, 1, kMenuHiAttr));
+        moveTo(m.left, 15);                            // one pixel above it: outside
+        EXPECT_TRUE(rectIs(cx, 1, cw, 20, kMenuAttr));
         callAX(labels_.at("GUI_CLOSE_MENU"), 0, 0);
     }
 
-    // ---- the bar and the drop-downs drawn from their tables (bd_6502kern-og4) ----
+    // ---- the toolkit's layout (bd_6502kern-3oo) ----------------------------------
 
-    // GUI_MENUBAR takes its rectangle and orientation from the table it is given: a
-    // horizontal table at cells 10-49 by rows 10-11 (not row 0 by 80 cells) puts the bar's
-    // pixels, titles, slots and colours there, and nowhere else.
-    TEST_F(MenuTest, TheBarIsDrawnFromItsTablesRectangleAndOrientation)
-    {
-        ASSERT_NO_FATAL_FAILURE(bootMenu());
-        constexpr int kTop = 160, kBottom = 191, kLeft = 80, kRight = 399;
-        constexpr int cx0 = kLeft / 8, cy0 = kTop / 16, cw = (kRight + 1) / 8 - cx0, ch = (kBottom + 1) / 16 - cy0;
-        const std::vector<std::string> titles = {"File", "Edit"};
-
-        // A vertical table is not a bar: refused, nothing drawn or recorded.
-        const std::vector<uint8_t> before = planes();
-        const int slot0 = peek(BAR_X);
-        pokeMenu(kTop, kBottom, kLeft, kRight, titles, 0x80);
-        callAX(labels_.at("GUI_MENUBAR"), kTable & 0xFF, kTable >> 8);
-        EXPECT_EQ(planes(), before) << "a vertical table drew a bar";
-        EXPECT_EQ(peek(BAR_X), slot0) << "a vertical table laid out slots";
-
-        pokeMenu(kTop, kBottom, kLeft, kRight, titles, 0x00);
-        callAX(labels_.at("GUI_MENUBAR"), kTable & 0xFF, kTable >> 8);
-        callAX(labels_.at("GUI_BAR_CELLS"), 0, 0);
-
-        // The slots start at the table's left cell, whole cells each.
-        EXPECT_EQ(slotStart(0), kLeft) << "the first title's slot is not at the table's left edge";
-        for (int i = 0; i <= int(titles.size()); ++i) EXPECT_EQ(slotStart(i) % 8, 0);
-        EXPECT_GT(slotStart(1), slotStart(0));
-
-        // Colours: the table's cells are the bar's, glyphs untouched; every other cell as it was.
-        for (int cy = 0; cy < 25; ++cy)
-            for (int cx = 0; cx < 80; ++cx)
-            {
-                const size_t at = size_t(9) * 4096 + (size_t(cy) * 80 + size_t(cx)) * 2;
-                const bool in = cx >= cx0 && cx < cx0 + cw && cy >= cy0 && cy < cy0 + ch;
-                EXPECT_EQ(colour(cx, cy), in ? int(kBarAttr) : int(before[at + 1])) << "colour of cell " << cx << "," << cy;
-                EXPECT_EQ(box_.getVideoChip()->getCharacterAt(uint16_t(cx), uint16_t(cy)), before[at])
-                    << "glyph of cell " << cx << "," << cy;
-            }
-
-        // Pixels: inside the rectangle, the titles on its top cell row a cell into their
-        // slots and background everywhere else; outside it, nothing changed.
-        const std::vector<uint8_t> font = readFont(9);
-        std::vector<uint8_t> want(size_t(cw) * 8 * size_t(ch) * 16, 0);
-        const int w = cw * 8;
-        for (size_t i = 0; i < titles.size(); ++i)
-        {
-            int pen = slotStart(int(i)) + 8 - kLeft;
-            for (char c : titles[i])
-            {
-                const int cols = std::min(font_.width(c), 8);
-                for (int row = 0; row < 16; ++row)
-                    for (int col = 0; col < cols; ++col)
-                        want[size_t(row) * size_t(w) + size_t(pen + col)] = uint8_t(font_.bit(c, col, row));
-                pen += font_.width(c);
-            }
-        }
-        long wrong = 0, ink = 0, strayOutside = 0;
-        for (int y = 0; y < 400; ++y)
-            for (int x = 0; x < 640; ++x)
-            {
-                const int got = planePixel(font, x, y);
-                if (x >= kLeft && x <= kRight && y >= kTop && y <= kBottom)
-                {
-                    ink += got;
-                    if (got != want[size_t(y - kTop) * size_t(w) + size_t(x - kLeft)]) ++wrong;
-                }
-                else if (got != planePixel(before, x, y))
-                    ++strayOutside;
-            }
-        EXPECT_EQ(wrong, 0) << "the bar's pixels differ from background plus its titles";
-        EXPECT_GT(ink, 50) << "no title text in the bar";
-        EXPECT_EQ(strayOutside, 0) << "pixels outside the table's rectangle changed";
-    }
-
-    // A bar not at row 0 (cells 10-49 by rows 10-11) whose first title drops a menu over
-    // the bar's second row (rows 11-14): closing that drop-down leaves every bar cell --
-    // glyph, colour and its sixteen font bytes -- as it was before the drop, and every
-    // other cell back as it was too (bd_6502kern-dny).
-    TEST_F(MenuTest, ClosingADropDownThatOverlapsALowerBarLeavesTheBarAsItWas)
-    {
-        ASSERT_NO_FATAL_FAILURE(bootMenu());
-        constexpr int kTop = 160, kBottom = 191, kLeft = 80, kRight = 399;
-        constexpr int bx = kLeft / 8, by = kTop / 16, bw = (kRight + 1) / 8 - bx, bh = (kBottom + 1) / 16 - by;
-        constexpr uint16_t kDrop = 0x7C00, kDropStrings = 0x7C80;
-        auto w = [&](uint16_t a, int v) { poke(a, uint8_t(v & 0xFF)); poke(uint16_t(a + 1), uint8_t(v >> 8)); };
-
-        // The bar's table: two titles, the first a SUB_MENU dropping the table at kDrop.
-        pokeMenu(kTop, kBottom, kLeft, kRight, {"File", "Edit"}, 0x00);
-        poke(uint16_t(kTable + 9 + 2), 0x80);
-        w(uint16_t(kTable + 9 + 3), kDrop);
-        callAX(labels_.at("GUI_MENUBAR"), kTable & 0xFF, kTable >> 8);
-        callAX(labels_.at("GUI_BAR_CELLS"), 0, 0);
-
-        // The drop-down: rows 11-14 (y 176-239), from the first slot's left cell over 20 cells.
-        constexpr int kDTop = 176, kDBottom = 239, kDLeft = kLeft, kDRight = kLeft + 159;
-        const std::vector<std::string> items = {"One", "Two", "Three", "Four"};
-        w(kDrop, kDTop); w(kDrop + 2, kDBottom); w(kDrop + 4, kDLeft); w(kDrop + 6, kDRight);
-        poke(kDrop + 8, uint8_t(0x80 | int(items.size())));
-        uint16_t s = kDropStrings;
-        for (size_t k = 0; k < items.size(); ++k)
-        {
-            const uint16_t it = uint16_t(kDrop + 9 + 5 * k);
-            w(it, s); poke(uint16_t(it + 2), 0); w(uint16_t(it + 3), 0);
-            for (char c : items[k]) poke(s++, uint8_t(c));
-            poke(s++, 0);
-        }
-        constexpr int dx = kDLeft / 8, dy = kDTop / 16, dw = (kDRight + 1) / 8 - dx;
-        static_assert(dy >= by && dy < by + bh, "the drop-down must overlap the bar's rows");
-
-        const std::vector<uint8_t> before = planes();
-        click(titleX(0), kTop + 8);
-        ASSERT_NE(peek(MENU_OPEN), 0) << "the bar's first title did not drop its menu";
-        // The drop-down really covers bar cells while it is open: on the bar's second row,
-        // past the lit first title's slot, its cells are the menu's colour, not the bar's.
-        const int lit = slotStart(1) / 8;
-        ASSERT_LT(lit, dx + dw);
-        EXPECT_TRUE(rectIs(lit, dy, dx + dw - lit, 1, kMenuAttr)) << "the drop-down did not cover the bar's second row";
-
-        click(600, 380);                                       // away: closes it
-        ASSERT_EQ(peek(MENU_OPEN), 0);
-        const std::vector<uint8_t> after = planes();
-        ASSERT_EQ(after.size(), before.size());
-
-        // Cell (cx, cy) is glyph (cy mod 3) * 80 + cx of font set cy / 3 (BAND_SET is the
-        // identity on the desktop), and its glyph and colour follow the nine font sets.
-        auto cellDiffers = [&](int cx, int cy) {
-            const size_t font = size_t(cy / 3) * 4096 + size_t((cy % 3) * 80 + cx) * 16;
-            for (size_t i = 0; i < 16; ++i)
-                if (after[font + i] != before[font + i]) return true;
-            const size_t at = size_t(9) * 4096 + (size_t(cy) * 80 + size_t(cx)) * 2;
-            return after[at] != before[at] || after[at + 1] != before[at + 1];
-        };
-        int barWrong = 0, otherWrong = 0;
-        for (int cy = 0; cy < 25; ++cy)
-            for (int cx = 0; cx < 80; ++cx)
-            {
-                const bool inBar = cx >= bx && cx < bx + bw && cy >= by && cy < by + bh;
-                if (!cellDiffers(cx, cy)) continue;
-                if (inBar)
-                {
-                    if (barWrong++ < 4) ADD_FAILURE() << "bar cell " << cx << "," << cy << " changed by the drop and close";
-                }
-                else if (otherWrong++ < 4)
-                    ADD_FAILURE() << "cell " << cx << "," << cy << " not restored by the close";
-            }
-        EXPECT_EQ(barWrong, 0) << "bar cells changed (glyph, colour or pixels)";
-        EXPECT_EQ(otherWrong, 0) << "cells outside the bar not restored";
-        EXPECT_EQ(after, before) << "the planes differ after the close";
-    }
-
-    // Every drop-down in MENU_TAB, dropped by a click on its title, covers exactly its
-    // table's rectangle: left edge at its title's slot, right and bottom edges (and top)
-    // the table's, all four on the 8x16 cell grid.
-    TEST_F(MenuTest, EveryDropDownHangsFromItsTitleSlotAndEndsAtItsTablesEdges)
+    // Every drop-down in MENU_TAB, dropped by a click on its title: left edge at its title's
+    // slot, top at row 1, a cell row an item, and as wide as its widest item with a cell each
+    // side, rounded up -- worked out from the font's glyph widths, not read from the module.
+    TEST_F(MenuTest, EveryDropDownHangsFromItsTitleSlotAndIsAsWideAsItsWidestItem)
     {
         ASSERT_NO_FATAL_FAILURE(bootMenu());
         const std::vector<uint8_t> rom = readFile(GUI_ROM_PATH);
-        const int barRows = (bar_.bottom + 1) / 16;           // the bar's cell rows end here
         ASSERT_GE(bar_.count, 1);
+        const std::vector<uint8_t> closed = readFont(9);
         for (int i = 0; i < bar_.count; ++i)
         {
             SCOPED_TRACE("title " + bar_.items[size_t(i)].text);
             ASSERT_EQ(bar_.items[size_t(i)].type, 0x80) << "not a SUB_MENU";
-            const Menu m = readMenu(rom, size_t(bar_.items[size_t(i)].target));
+            const Menu m = dropOf(rom, bar_, i);
             EXPECT_EQ(m.orient, 0x80);
-            // The table's edges on the grid.
-            EXPECT_EQ(m.left % 8, 0);
-            EXPECT_EQ((m.right + 1) % 8, 0);
-            EXPECT_EQ(m.top % 16, 0);
-            EXPECT_EQ((m.bottom + 1) % 16, 0);
-
-            click(titleX(i), bar_.top + 8);
+            int widest = 0;
+            for (const MenuItem &it : m.items)
+            {
+                int px = 0;
+                for (char c : it.text) px += font_.width(c);
+                widest = std::max(widest, px);
+            }
+            click(titleX(i), 8);
             ASSERT_NE(peek(MENU_OPEN), 0) << "the title did not drop its menu";
             // The drawn drop-down: the cells below the bar in the menu's colours.
             int minx = 80, maxx = -1, miny = 25, maxy = -1, cells = 0;
-            for (int cy = barRows; cy < 25; ++cy)
+            for (int cy = 1; cy < 25; ++cy)
                 for (int cx = 0; cx < 80; ++cx)
                     if (colour(cx, cy) == kMenuAttr)
                     {
@@ -1585,18 +1502,103 @@ namespace
                     }
             ASSERT_GE(maxx, 0) << "no menu cells drawn";
             EXPECT_EQ(cells, (maxx - minx + 1) * (maxy - miny + 1)) << "the drop-down is not a solid rectangle";
-            const int left = minx * 8, right = (maxx + 1) * 8 - 1, top = miny * 16, bottom = (maxy + 1) * 16 - 1;
-            EXPECT_EQ(left, slotStart(i)) << "left edge is not its title's slot";
-            EXPECT_EQ(right, m.right) << "right edge is not its table's";
-            EXPECT_EQ(bottom, m.bottom) << "bottom edge is not its table's";
-            EXPECT_EQ(top, m.top) << "top edge is not its table's";
-            EXPECT_EQ(left % 8, 0);
-            EXPECT_EQ((right + 1) % 8, 0);
-            EXPECT_EQ(top % 16, 0);
-            EXPECT_EQ((bottom + 1) % 16, 0);
+            EXPECT_EQ(minx * 8, slotStart(i)) << "left edge is not its title's slot";
+            EXPECT_EQ(miny, 1) << "top is not row 1";
+            EXPECT_EQ(maxy - miny + 1, m.count) << "not one cell row an item";
+            EXPECT_EQ(maxx - minx + 1, (8 + widest + 8 + 7) / 8) << "width is not the widest item's";
+            expectMenuPixels(m, minx, miny, maxx - minx + 1, maxy - miny + 1);
+            // The bar's pixels are as they were: a drop-down never covers a bar cell.
+            const std::vector<uint8_t> open = readFont(9);
+            EXPECT_TRUE(std::equal(open.begin(), open.begin() + 80 * 16, closed.begin())) << "bar pixels changed";
             click(600, 380);                                   // away: closes it
             ASSERT_EQ(peek(MENU_OPEN), 0);
         }
+    }
+
+    // A drop-down that would pass column 79 moves left until it ends there, as wide as it
+    // would be anywhere, and the item under the pointer is still the one that lights and
+    // runs -- here at a cell left of the title's slot, inside the menu only once it moved.
+    TEST_F(MenuTest, ADropDownThatWouldPassTheLastColumnMovesLeftToEndThere)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootMenu());
+        const std::vector<std::string> titles(8, "MMMMMMMM");          // 10 cells each
+        const int slot = slotCell(titles, 7);
+        ASSERT_EQ(slot, 70);
+        const std::vector<std::string> items = {"One", "A rather wide item", "Three"};
+        const Menu m = placed(pokeMenu(items, 0x80, 0, labels_.at("GUI_NOP"), kDrop, kDropStrings), slot);
+        poke(uint16_t(kDrop + 1 + 5 + 3), uint8_t(labels_.at("GUI_TEST_ITEM") & 0xFF));     // item 1 counts its calls
+        poke(uint16_t(kDrop + 1 + 5 + 4), uint8_t(labels_.at("GUI_TEST_ITEM") >> 8));
+        pokeMenu(titles, 0x00, 0x80, kDrop);
+        const int cx = m.left / 8, cw = textCells(items[1]);
+        ASSERT_GT(cw, 10) << "the menu fits right of its title: nothing to move";
+        ASSERT_LT(cx, slot);
+        callAX(labels_.at("GUI_MENUBAR"), kTable & 0xFF, kTable >> 8);
+        callAX(labels_.at("GUI_BAR_CELLS"), 0, 0);
+        const std::vector<uint8_t> before = planes();
+
+        click(slot * 8 + 40, 8);
+        ASSERT_NE(peek(MENU_OPEN), 0) << "the title did not drop its menu";
+        int minx = 80, maxx = -1;
+        for (int x = 0; x < 80; ++x)
+            if (colour(x, 1) == kMenuAttr) { minx = std::min(minx, x); maxx = std::max(maxx, x); }
+        EXPECT_EQ(maxx, 79) << "the last column";
+        EXPECT_EQ(maxx - minx + 1, cw) << "the width changed";
+        EXPECT_TRUE(rectIs(cx, 1, cw, 3, kMenuAttr));
+        expectMenuPixels(m, cx, 1, cw, 3);
+        for (int k = 0; k < 3; ++k)
+        {
+            moveTo(cx * 8 + 2, 16 * (k + 1) + 8);
+            for (int j = 0; j < 3; ++j)
+                EXPECT_TRUE(rectIs(cx, 1 + j, cw, 1, j == k ? kMenuHiAttr : kMenuAttr)) << "item " << j << ", pointer on " << k;
+        }
+        ASSERT_EQ(peek(TEST_COUNT), 0);
+        click(cx * 8 + 2, 16 * 2 + 8);
+        EXPECT_EQ(peek(TEST_COUNT), 1) << "the item under the pointer did not run";
+        EXPECT_EQ(peek(MENU_OPEN), 0);
+        EXPECT_EQ(planes(), before);
+    }
+
+    // Fifteen titles, the most BAR_X holds: all drawn, the sentinel in its last byte and the
+    // table's address intact in the two bytes after it.
+    TEST_F(MenuTest, ABarOfFifteenTitlesDrawsWithItsSentinelBelowTheTableAddress)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootMenu());
+        const std::vector<std::string> titles = {"A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O"};
+        pokeMenu(titles, 0x00);
+        callAX(labels_.at("GUI_MENUBAR"), kTable & 0xFF, kTable >> 8);
+        EXPECT_EQ(box_.getCpu()->reg.P & 0x01, 0) << "refused";
+        callAX(labels_.at("GUI_BAR_CELLS"), 0, 0);
+        for (int i = 0; i <= 15; ++i) EXPECT_EQ(slotStart(i), slotCell(titles, i) * 8) << "slot " << i;
+        EXPECT_EQ(peek(uint16_t(BAR_X + 15)), slotCell(titles, 15)) << "the sentinel";
+        EXPECT_EQ(peek(BAR_TBL) | (peek(BAR_TBL + 1) << 8), int(kTable)) << "the bar's table address";
+        expectBarPixels(titles);
+        EXPECT_TRUE(rectIs(0, 0, 80, 1, kBarAttr));
+    }
+
+    // Titles whose slots total exactly 80 cells draw, and the last cell is the last title's:
+    // a click on pixel 639 drops its menu.
+    TEST_F(MenuTest, TitlesThatFillAllEightyCellsDrawAndTheLastCellIsTheLastTitles)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootMenu());
+        const std::vector<std::string> titles(8, "MMMMMMMM");
+        ASSERT_EQ(slotCell(titles, 8), 80);
+        pokeMenu({"One", "Two"}, 0x80, 0, labels_.at("GUI_NOP"), kDrop, kDropStrings);
+        pokeMenu(titles, 0x00, 0x80, kDrop);
+        const std::vector<uint8_t> desk = planes();
+        callAX(labels_.at("GUI_MENUBAR"), kTable & 0xFF, kTable >> 8);
+        EXPECT_EQ(box_.getCpu()->reg.P & 0x01, 0) << "refused";
+        callAX(labels_.at("GUI_BAR_CELLS"), 0, 0);
+        EXPECT_EQ(peek(uint16_t(BAR_X + 8)), 80);
+        expectBarPixels(titles);
+        // Below the bar (glyph 80 of set 0 on) nothing changed, in pixels or colours.
+        const std::vector<uint8_t> now = planes();
+        EXPECT_TRUE(std::equal(now.begin() + 80 * 16, now.begin() + 9 * 4096, desk.begin() + 80 * 16));
+        EXPECT_TRUE(std::equal(now.begin() + 9 * 4096 + 160, now.end(), desk.begin() + 9 * 4096 + 160));
+        click(639, 8);
+        ASSERT_NE(peek(MENU_OPEN), 0) << "the last cell is no title's";
+        EXPECT_EQ(peek(BAR_SEL), 8);
+        EXPECT_TRUE(rectIs(70, 0, 10, 1, kMenuHiAttr));
+        EXPECT_TRUE(rectIs(0, 0, 70, 1, kBarAttr));
     }
 
     // The 160x112 drop's budget ("Slice 0 pass criteria": 100 ms, 400,000 cycles at 4 MHz),
@@ -1606,7 +1608,9 @@ namespace
     {
         ASSERT_NO_FATAL_FAILURE(bootMenu());
         const std::vector<uint8_t> before = planes();
-        pokeMenu(16, 127, 0, 159, {"Item one", "Item two", "Item three", "Item four", "Item five", "Item six", "Item seven"});
+        const Menu m = pokeMenu(sevenItems());
+        ASSERT_EQ(m.right, 159);
+        ASSERT_EQ(m.bottom, 127);
         constexpr uint16_t kSpin = 0x7D00;                    // user RAM: JMP to itself
         poke(kSpin, 0x4C); poke(kSpin + 1, kSpin & 0xFF); poke(kSpin + 2, kSpin >> 8);
         constexpr int kPhases = 10;
@@ -1630,6 +1634,7 @@ namespace
             cpu->reg.PC = labels_.at("GUI_OPEN_MENU");
             cpu->reg.A = kTable & 0xFF;
             cpu->reg.X = kTable >> 8;
+            cpu->reg.Y = 0;                                    // hung from column 0
             const uint64_t t0 = cpu->getCycles();
             for (long n = 0; cpu->reg.PC != idle_; ++n)
             {
@@ -1903,7 +1908,7 @@ namespace
             ASSERT_NO_FATAL_FAILURE(runToIdle());
         }
 
-        // Inject JSR addr (A/X set) into the main line `phase` cycles into a frame, at
+        // Inject JSR addr (A/X set, Y 0) into the main line `phase` cycles into a frame, at
         // whatever instruction it has reached there with interrupts enabled; step to the
         // return and put the registers back. Returns the cycles from the call to the
         // return, and in *switchAt the cycles from the call to the first BAND_SET change.
@@ -1927,6 +1932,7 @@ namespace
             cpu->reg.PC = addr;
             cpu->reg.A = a;
             cpu->reg.X = x;
+            cpu->reg.Y = 0;
             const uint64_t t0 = cpu->getCycles();
             bool switched = false;
             for (long n = 0; !(cpu->reg.PC == saved.PC && cpu->reg.SP == saved.SP); ++n)
@@ -2272,7 +2278,11 @@ namespace
     {
         ASSERT_NO_FATAL_FAILURE(bootDialog());
         runToIdle();
-        auto pattern = [](uint32_t a) { return uint8_t(((a * 7) ^ (a >> 8)) | 0x01); };   // never 0
+        // A pattern in every byte but the loaded font's, which the menu layout measures with.
+        const std::vector<uint8_t> &fnt = font_.raw;
+        auto pattern = [&fnt](uint32_t a) {
+            return a >= 0x7000 && a < 0x7000 + fnt.size() ? fnt[a - 0x7000] : uint8_t(((a * 7) ^ (a >> 8)) | 0x01);
+        };
         for (uint32_t a = 0x0800; a <= 0x87FF; ++a) poke(uint16_t(a), pattern(a));
         auto check = [&](const char *when)
         {
@@ -3230,7 +3240,7 @@ namespace
         for (int i = 0; i < bar_.count; ++i)
         {
             SCOPED_TRACE("title " + bar_.items[size_t(i)].text);
-            const Menu m = readMenu(rom, size_t(bar_.items[size_t(i)].target));
+            const Menu m = dropOf(rom, bar_, i);
             const Cells c = cellsOf(m);
             paint(c);
             const std::vector<uint8_t> before = planes();
@@ -3247,46 +3257,216 @@ namespace
         }
     }
 
-    // Criterion 3: a drop-down over a bar not at row 0 (bd_6502kern-dny's layout). Its cells
-    // off the bar get the pattern back; the bar's cells are the bar again (the redraw path).
-    TEST_F(MenuSaveTest, ADropDownOverALowerBarPutsBackItsCellsAndTheBar)
+    // The largest menu: twenty items, the widest 80 cells, so all of rows 1-20 in bands 0-6
+    // and all seven spare sets. It opens wherever it is hung from, and its close puts every
+    // pixel and colour back. So does a narrow one of twenty items.
+    TEST_F(MenuSaveTest, TwentyItemsOpenAndCloseWithEveryPixelAndColourRestored)
     {
         ASSERT_NO_FATAL_FAILURE(bootDialog());
-        constexpr int kTop = 160, kBottom = 191, kLeft = 80, kRight = 399;
-        constexpr uint16_t kDrop = 0x7C00, kDropStrings = 0x7C80;
-        auto w = [&](uint16_t a, int v) { poke(a, uint8_t(v & 0xFF)); poke(uint16_t(a + 1), uint8_t(v >> 8)); };
-        pokeMenu(kTop, kBottom, kLeft, kRight, {"File", "Edit"}, 0x00);
-        poke(uint16_t(kTable + 9 + 2), 0x80);
-        w(uint16_t(kTable + 9 + 3), kDrop);
+        ASSERT_EQ(textCells(std::string(78, 'M')), 80) << "the wide case is not the widest that fits";
+        paint(Cells{0, 1, 80, 24});
+        const std::vector<uint8_t> before = planes();
+        for (const std::string &widest : {std::string(78, 'M'), std::string("Narrow")})
+        {
+            SCOPED_TRACE(widest);
+            std::vector<std::string> items;
+            for (int k = 0; k < 20; ++k) items.push_back("Item " + std::to_string(k));
+            items[11] = widest;
+            const Menu m = placed(pokeMenu(items), 5);
+            const Cells c = cellsOf(m);
+            ASSERT_EQ(c.cw, textCells(widest));
+            ASSERT_EQ(c.ch, 20);
+            callAX(labels_.at("GUI_OPEN_MENU"), kTable & 0xFF, kTable >> 8, 5);
+            ASSERT_EQ(box_.getCpu()->reg.P & 0x01, 0) << "refused";
+            ASSERT_NE(peek(MENU_OPEN), 0);
+            EXPECT_TRUE(rectIs(c.cx, 1, c.cw, 20, kMenuAttr));
+            expectMenuPixels(m, c.cx, 1, c.cw, 20);
+            ASSERT_NO_FATAL_FAILURE(expectSaved(c));
+            callAX(labels_.at("GUI_CLOSE_MENU"), 0, 0);
+            ASSERT_EQ(peek(MENU_OPEN), 0);
+            EXPECT_EQ(paintedWrong(readFont(9), Cells{0, 1, 80, 24}), 0) << "covered cells not restored";
+            EXPECT_EQ(planes(), before);
+        }
+    }
+
+    // ---- refusals (bd_6502kern-3oo): carry set, a reason of its own in A, nothing changed ----
+
+    class MenuRefusalTest : public MenuSaveTest
+    {
+    protected:
+        // The reasons, as docs/gui_os_design.md lists them (Question 3, "Menus").
+        static constexpr int kETitles = 0x10, kEBarWide = 0x11, kEDropSize = 0x12, kEItems = 0x13, kEOrient = 0x14;
+
+        // Everything a refusal may not touch: the state page, the 16 font sets, the glyph and
+        // colour planes. Read without running an instruction.
+        std::vector<uint8_t> everything()
+        {
+            std::vector<uint8_t> s;
+            for (uint16_t a = 0x0400; a <= 0x07FF; ++a) s.push_back(peek(a));
+            const std::vector<uint8_t> font = readFont(16);
+            s.insert(s.end(), font.begin(), font.end());
+            const std::vector<uint8_t> cells = planes();
+            s.insert(s.end(), cells.begin() + 9 * 4096, cells.end());
+            return s;
+        }
+        static std::string where(size_t i)
+        {
+            char buf[64];
+            if (i < 0x400) std::snprintf(buf, sizeof buf, "state page $%04X", unsigned(0x400 + i));
+            else if (i < 0x400 + 0x10000) std::snprintf(buf, sizeof buf, "font byte $%04X", unsigned(i - 0x400));
+            else std::snprintf(buf, sizeof buf, "plane byte %zu", i - 0x400 - 0x10000);
+            return buf;
+        }
+
+        // Boot, and put something under the bar and the menus that no draw or save would leave.
+        void bootRefusals()
+        {
+            ASSERT_NO_FATAL_FAILURE(bootDialog());
+            scramble();
+            // The menus' and the layout's scratch, all free while no menu is open, to a value
+            // none of them would write: WTMP, MENU_TBL, MENU_CX..MENU_N, RC_*, BAR_I, ITEM_Y,
+            // ITEM_K, DLG_CX..DLG_NB, WIN_W.
+            for (int a : {0x043E, 0x043F, 0x0458, 0x0459, 0x045C, 0x045D, 0x045E, 0x045F, 0x0460, 0x0463, 0x0464,
+                          0x0465, 0x0466, 0x0467, 0x0468, 0x046A, 0x046B, 0x0470, 0x0492, 0x0493, 0x0494, 0x0495,
+                          0x0496, 0x0497, 0x04F6, 0x04F7})
+                poke(uint16_t(a), 0xE7);
+        }
+
+        // Call `entry` with the table at kTable; it must refuse it with exactly `code`. The
+        // call runs with interrupts held, as the band handler writes the state page (BAND_IDX,
+        // EVT_*); the two snapshots have only the call between them.
+        void expectRefused(const char *entry, int code)
+        {
+            runToIdle();
+            auto *cpu = box_.getCpu();
+            const std::vector<uint8_t> before = everything();
+            cpu->reg.P |= 0x04;
+            callAX(labels_.at(entry), kTable & 0xFF, kTable >> 8);
+            const int a = cpu->reg.A;
+            const bool carry = (cpu->reg.P & 0x01) != 0;
+            const std::vector<uint8_t> after = everything();
+            cpu->reg.P &= uint8_t(~0x04);
+            ASSERT_TRUE(carry) << entry << " took the table";
+            EXPECT_EQ(a, code) << "the reason code";
+            ASSERT_EQ(after.size(), before.size());
+            const auto diff = std::mismatch(after.begin(), after.end(), before.begin());
+            EXPECT_TRUE(diff.first == after.end())
+                << "a refusal changed " << where(size_t(diff.first - after.begin()));
+        }
+    };
+
+    // The codes: exported equates with the documented values, each its own, none a dialog's.
+    TEST_F(MenuRefusalTest, TheReasonCodesAreDistinctAndNoneIsADialogResult)
+    {
+        const std::map<std::string, uint16_t> labels = readLabels(GUI_LBL_PATH);
+        const std::map<std::string, int> want = {{"MENU_E_TITLES", kETitles}, {"MENU_E_BAR_WIDE", kEBarWide},
+                                                 {"MENU_E_DROP_SIZE", kEDropSize}, {"MENU_E_ITEMS", kEItems},
+                                                 {"MENU_E_ORIENT", kEOrient}};
+        std::vector<int> seen = {kROk, kRCancel, kRRefused};
+        for (const auto &w : want)
+        {
+            ASSERT_TRUE(labels.count(w.first)) << w.first;
+            EXPECT_EQ(labels.at(w.first), w.second) << w.first;
+            EXPECT_EQ(std::count(seen.begin(), seen.end(), w.second), 0) << w.first << " is not distinct";
+            seen.push_back(w.second);
+        }
+    }
+
+    TEST_F(MenuRefusalTest, ABarOfMoreThanFifteenTitlesIsRefusedUntouched)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootRefusals());
+        const std::vector<std::string> titles(16, "A");
+        ASSERT_LE(slotCell(titles, 16), 80) << "the width would refuse it too";
+        pokeMenu(titles, 0x00);
+        ASSERT_NO_FATAL_FAILURE(expectRefused("GUI_MENUBAR", kETitles));
+        // Every larger count too, those that are small in their low bits included.
+        for (int count : {17, 31, 32, 33, 64, 65, 127})
+        {
+            SCOPED_TRACE("count " + std::to_string(count));
+            poke(kTable, uint8_t(count));
+            ASSERT_NO_FATAL_FAILURE(expectRefused("GUI_MENUBAR", kETitles));
+        }
+    }
+
+    TEST_F(MenuRefusalTest, ABarWhoseTitlesPassTheLastCellIsRefusedUntouched)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootRefusals());
+        std::vector<std::string> titles(8, "MMMMMMMM");
+        titles[7] += ".";
+        ASSERT_EQ(slotCell(titles, 8), 81);
+        pokeMenu(titles, 0x00);
+        ASSERT_NO_FATAL_FAILURE(expectRefused("GUI_MENUBAR", kEBarWide));
+        // One title too wide by itself: 257 cells, which a byte would read as 1, and one of
+        // more characters than a byte counts.
+        ASSERT_EQ(textCells(std::string(254, 'M') + "."), 257);
+        for (const std::string &title : {std::string(254, 'M') + ".", std::string(300, '.')})
+        {
+            SCOPED_TRACE(std::to_string(title.size()) + " characters");
+            pokeMenu({"File", title}, 0x00);
+            ASSERT_NO_FATAL_FAILURE(expectRefused("GUI_MENUBAR", kEBarWide));
+        }
+    }
+
+    TEST_F(MenuRefusalTest, ADropDownWithNoItemsIsRefusedUntouched)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootRefusals());
+        // What follows the count byte reads as items with empty texts (each pointer is $7D7D,
+        // or $7D80 or $807D across the count byte), so nothing but the count can refuse it.
+        for (int i = 1; i < 512; ++i) poke(uint16_t(kTable + i), 0x7D);
+        for (int a = 0x7D00; a < 0x7E00; ++a) poke(uint16_t(a), 0);
+        poke(0x807D, 0);
+        poke(kTable, 0x80);
+        ASSERT_NO_FATAL_FAILURE(expectRefused("GUI_OPEN_MENU", kEDropSize));
+    }
+
+    TEST_F(MenuRefusalTest, ADropDownWiderThanTheScreenIsRefusedUntouched)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootRefusals());
+        const std::string just = std::string(78, 'M') + ".";
+        ASSERT_EQ(textCells(just), 81);
+        for (const std::string &item : {just, std::string(254, 'M') + ".", std::string(300, '.')})
+        {
+            SCOPED_TRACE(std::to_string(item.size()) + " characters");
+            pokeMenu({"One", item, "Three"});
+            ASSERT_NO_FATAL_FAILURE(expectRefused("GUI_OPEN_MENU", kEDropSize));
+        }
+    }
+
+    TEST_F(MenuRefusalTest, ADropDownOfMoreThanTwentyItemsIsRefusedUntouched)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootRefusals());
+        pokeMenu(std::vector<std::string>(21, "Item"));
+        ASSERT_NO_FATAL_FAILURE(expectRefused("GUI_OPEN_MENU", kEItems));
+        for (int count : {22, 32, 33, 64, 127})
+        {
+            SCOPED_TRACE("count " + std::to_string(count));
+            poke(kTable, uint8_t(0x80 | count));
+            ASSERT_NO_FATAL_FAILURE(expectRefused("GUI_OPEN_MENU", kEItems));
+        }
+    }
+
+    TEST_F(MenuRefusalTest, ATableOfTheWrongOrientationIsRefusedUntouched)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootRefusals());
+        pokeMenu({"File", "Edit"}, 0x80);
+        ASSERT_NO_FATAL_FAILURE(expectRefused("GUI_MENUBAR", kEOrient));
+        pokeMenu({"One", "Two"}, 0x00);
+        ASSERT_NO_FATAL_FAILURE(expectRefused("GUI_OPEN_MENU", kEOrient));
+    }
+
+    // A title whose drop-down is refused: the click opens nothing and lights nothing.
+    TEST_F(MenuRefusalTest, ATitleWhoseDropDownIsRefusedStaysUnlit)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootDialog());
+        pokeMenu(std::vector<std::string>(21, "x"), 0x80, 0, labels_.at("GUI_NOP"), kDrop, kDropStrings);
+        pokeMenu({"File", "Edit"}, 0x00, 0x80, kDrop);
         callAX(labels_.at("GUI_MENUBAR"), kTable & 0xFF, kTable >> 8);
         callAX(labels_.at("GUI_BAR_CELLS"), 0, 0);
-        Menu d{};
-        d.top = 176; d.bottom = 239; d.left = kLeft; d.right = kLeft + 159;
-        const std::vector<std::string> items = {"One", "Two", "Three", "Four"};
-        w(kDrop, d.top); w(kDrop + 2, d.bottom); w(kDrop + 4, d.left); w(kDrop + 6, d.right);
-        poke(kDrop + 8, uint8_t(0x80 | int(items.size())));
-        uint16_t s = kDropStrings;
-        for (size_t k = 0; k < items.size(); ++k)
-        {
-            const uint16_t it = uint16_t(kDrop + 9 + 5 * k);
-            w(it, s); poke(uint16_t(it + 2), 0); w(uint16_t(it + 3), 0);
-            for (char ch : items[k]) poke(s++, uint8_t(ch));
-            poke(s++, 0);
-        }
-        const Cells c = cellsOf(d);
-        const Cells bar{kLeft / 8, kTop / 16, (kRight + 1) / 8 - kLeft / 8, (kBottom + 1) / 16 - kTop / 16};
-        auto onBar = [&](int x, int y) { return inside(bar, x, y); };
-        ASSERT_TRUE(onBar(c.cx, c.cy)) << "the drop-down must overlap the bar";
-        paint(c, onBar);
         const std::vector<uint8_t> before = planes();
-        click(titleX(0), kTop + 8);
-        ASSERT_NE(peek(MENU_OPEN), 0);
-        ASSERT_NO_FATAL_FAILURE(expectSaved(c, onBar));
-        click(600, 380);
-        ASSERT_EQ(peek(MENU_OPEN), 0);
-        runToIdle();
-        EXPECT_EQ(paintedWrong(readFont(9), c, onBar), 0) << "covered cells off the bar not restored";
-        EXPECT_EQ(planes(), before) << "the plane (bar included) differs after the close";
+        click(titleX(0), 8);
+        EXPECT_EQ(peek(MENU_OPEN), 0);
+        EXPECT_EQ(peek(BAR_SEL), 0);
+        EXPECT_EQ(planes(), before);
     }
 
     // Criterion 4: the 160x112 drop and its close, each under 100 ms (400,000 cycles at 4 MHz),
@@ -3294,7 +3474,9 @@ namespace
     TEST_F(MenuSaveTest, A160By112DropAndCloseFitTheirBudgetsFromEightFramePhases)
     {
         ASSERT_NO_FATAL_FAILURE(bootDialog());
-        pokeMenu(16, 127, 0, 159, {"Item one", "Item two", "Item three", "Item four", "Item five", "Item six", "Item seven"});
+        const Menu m = pokeMenu(sevenItems());
+        ASSERT_EQ(m.right, 159);
+        ASSERT_EQ(m.bottom, 127);
         const Cells c{0, 1, 20, 7};
         paint(c);
         const std::vector<uint8_t> before = planes();
@@ -3334,7 +3516,11 @@ namespace
     {
         ASSERT_NO_FATAL_FAILURE(bootDialog());
         runToIdle();
-        auto pattern = [](uint32_t a) { return uint8_t(((a * 11) ^ (a >> 8)) | 0x01); };
+        // A pattern in every byte but the loaded font's, which the menu layout measures with.
+        const std::vector<uint8_t> &fnt = font_.raw;
+        auto pattern = [&fnt](uint32_t a) {
+            return a >= 0x7000 && a < 0x7000 + fnt.size() ? fnt[a - 0x7000] : uint8_t(((a * 11) ^ (a >> 8)) | 0x01);
+        };
         for (uint32_t a = 0x0800; a <= 0x87FF; ++a) poke(uint16_t(a), pattern(a));
         auto check = [&](const char *when)
         {
@@ -3439,8 +3625,8 @@ namespace
             runFrames(3);
             const std::vector<uint8_t> rom = readFile(GUI_ROM_PATH);
             bar_ = readMenu(rom, labels_.at("MENU_TAB"));
-            file_ = readMenu(rom, labels_.at("FILE_MENU"));
-            edit_ = readMenu(rom, labels_.at("EDIT_MENU"));
+            file_ = dropOf(rom, bar_, 0);
+            edit_ = dropOf(rom, bar_, 1);
             ASSERT_TRUE(font_.load());
             dlgIdle_ = labels_.at("GUI_DLG_IDLE");
         }
@@ -3707,7 +3893,7 @@ namespace
         runFrames(3);
         const std::vector<uint8_t> rom = readFile(GUI_ROM_PATH);
         bar_ = readMenu(rom, labels_.at("MENU_TAB"));
-        file_ = readMenu(rom, labels_.at("FILE_MENU"));
+        file_ = dropOf(rom, bar_, 0);
         ASSERT_TRUE(font_.load());
         long changed = 0;
         for (const auto &r : ranges)
@@ -3735,7 +3921,7 @@ namespace
         for (int i = 0; i < bar_.count; ++i)
         {
             SCOPED_TRACE("title " + bar_.items[size_t(i)].text);
-            const Menu m = readMenu(rom, size_t(bar_.items[size_t(i)].target));
+            const Menu m = dropOf(rom, bar_, i);
             ASSERT_LT(m.top / 16, kWinCy + kWinCh);
             ASSERT_GE(m.bottom / 16, kWinCy) << "the drop-down does not cover the window";
             runToIdle();
