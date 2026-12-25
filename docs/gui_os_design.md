@@ -731,8 +731,8 @@ bottom, left, right` words are gone. The toolkit lays a menu out as follows:
   reason code in A, with no byte of the state page, font set or cell changed. (The checks use only zero
   page.) The author sees the refusal the first time the program runs.
 
-Each refusal has a code of its own (ruling 157), named in `gui.asm` and distinct from the dialog results
-`DLG_R_OK` (1), `DLG_R_CANCEL` (2) and `DLG_R_REFUSED` (`$FF`):
+Each refusal has a code of its own (ruling 157), named in `gui.asm` and distinct from the dialogs' codes
+below and the dialog results `DLG_R_OK` (1) and `DLG_R_CANCEL` (2):
 
 | Name | Value | Returned by | Meaning |
 |---|---|---|---|
@@ -742,39 +742,77 @@ Each refusal has a code of its own (ruling 157), named in `gui.asm` and distinct
 | `MENU_E_ITEMS` | `$13` | `GUI_OPEN_MENU` | too many items: more than 20 |
 | `MENU_E_ORIENT` | `$14` | both | wrong orientation: a bar that is not `HORIZONTAL`, or a drop-down that is not `VERTICAL` |
 
-**Dialogs.** A dialog table is a form byte, then commands with **no coordinates**, ending in `0`:
-`DB_TITLE` (string), `DBTXTSTR` (string, one line each, in order), and `DB_OK`, `DB_CANCEL` (buttons).
-The toolkit sizes and places it:
+**Dialogs.** A dialog table is a 3-byte header, then 3-byte commands with **no coordinates**, then a `0`
+byte. Every part has a fixed size, so a C program can write a table as structs.
+
+| Offset | Bytes | Contents |
+|---|---|---|
+| 0 | 1 | form: `DEF_DB_POS` (`$80`), centred, or `SET_DB_POS` (`$00`), at the cell that follows (only bit 7 is read) |
+| 1 | 1 | column of the top-left cell, read only for `SET_DB_POS` |
+| 2 | 1 | row of the top-left cell, read only for `SET_DB_POS` |
+| 3, 6, ... | 3 each | a command: a command byte, then a word |
+| last | 1 | `0` |
+
+| Command | Value | Word | Meaning |
+|---|---|---|---|
+| `DB_OK` | 1 | 0 (not read) | an OK button |
+| `DB_CANCEL` | 2 | 0 (not read) | a Cancel button |
+| `DBTXTSTR` | 11 | string address | a line of text; the lines go down in table order |
+| `DB_TITLE` | `$20` | string address | the title, on the top row |
+
+A button does not run a routine: the dialog returns which button was clicked (`GUI_DIALOG`: `DLG_R_OK` or
+`DLG_R_CANCEL` in A, carry clear). `GUI_DLG_OPEN` sizes and places the dialog:
 
 - *Size from content.* The title row, a blank row, one row per text line, a blank row, the button row
-  and a blank row. As wide as the widest of the title, the text lines and the button row, plus two
-  cells each side, rounded up to whole cells.
-- *Buttons* go in one row, side by side, centred, in table order, each `DLG_BUTTON_W` cells.
-- *Position.* Centred on the screen, rounded to the cell grid (the form byte's `DEF_DB_POS`). A program
-  that wants a place gives a top-left cell instead (`SET_DB_POS` followed by a column and a row byte).
-  The toolkit still computes the size, and moves the dialog up or left if it would pass the screen's edge.
-- *Limits, checked before anything is written.* At most 7 bands (the spare font sets), and a size whose
-  colour writes fit the blanking lines: 80 columns by 9 rows at full width, up to 12 rows at 60
-  columns and 17 at 40 ("The largest dialog whose colour writes fit the blanking lines", under the
-  slice 0 measurements). Over any of them, it is refused the same way as a menu, with nothing changed.
+  and a blank row: 5 rows and one for each text line. The title's row and the blank one under it are there
+  with no `DB_TITLE` too. As wide as the widest of the title, the text lines and the button row, plus two
+  cells each side, rounded up to whole cells. The title and the text start two cells in, left aligned.
+- *Buttons* go in one row, in table order, each `DLG_BUTTON_W` (8) cells and `DLG_BUTTON_GAP` (2) cells
+  apart, because two adjacent buttons in the same colours would look like one. The group is centred in the
+  dialog, rounded down to a cell. There is one button of each kind: a repeated `DB_OK` or `DB_CANCEL` adds
+  nothing.
+- *Position.* `DEF_DB_POS` centres it on the screen, rounded down to the cell grid. `SET_DB_POS` puts its
+  top-left cell at the column and row given. One that would pass column 79 or row 24 moves left or up until
+  it ends there.
+- *Limits, checked before anything is written.* At most 80 columns. At most 17 rows at up to 40 columns, 12 at
+  41 to 60 and 9 at 61 to 80 (`DLG_ROWS_40`, `DLG_ROWS_60`, `DLG_ROWS_80`): the sizes whose colour writes fit
+  the blanking lines ("The largest dialog whose colour writes fit the blanking lines", under the slice 0
+  measurements). 17 rows never touch more than 7 bands, so these also keep a dialog to the 7 spare font sets.
+  At least one button, no command byte but the four above, and the `0` within the table's first 256 bytes,
+  as far as its 8-bit offset reads. Over any of them, or with a dialog already open, it is refused the same
+  way as a menu: carry set and a reason code in A, with no byte of the state page, font set or cell changed.
   Since the toolkit computes the size, it checks the size it computed, so a program finds out from the
   refusal rather than from a corrupted screen.
+
+Each refusal has its own code here too (ruling 157), named in `gui.asm`. `GUI_DLG_OPEN` and `GUI_DIALOG`
+both return them. A table with more than one fault gets the first of: already open; the first bad command
+or the missing end; no button; too wide; too tall.
+
+| Name | Value | Meaning |
+|---|---|---|
+| `DLG_E_TALL` | `$20` | too tall for its width: more than 17, 12 or 9 rows |
+| `DLG_E_NOBUTTON` | `$21` | no button: neither `DB_OK` nor `DB_CANCEL` |
+| `DLG_E_COMMAND` | `$22` | an unknown command byte |
+| `DLG_E_NOEND` | `$23` | no end byte: no `0` within the table's first 256 bytes |
+| `DLG_E_WIDE` | `$24` | wider than 80 columns |
+| `DLG_E_OPEN` | `$25` | a dialog is already open |
 
 Later controls (a text field, a list, a user routine) join as more commands that take part in the same
 row layout. None of them carries coordinates.
 
 **What changes in DESK.** The first five slices followed the GEOS format, with geometry in the tables.
-Slice 6 begins by moving DESK to the content tables. The menus are done (`bd_6502kern-3oo`):
+Slice 6 begins by moving DESK to the content tables. For the menus (`bd_6502kern-3oo`),
 `MENU_TAB`, `FILE_MENU` and `EDIT_MENU` hold content only, and `GUI_MENUBAR` and `GUI_OPEN_MENU` compute
 the layout. Its drop-downs are now as wide as their text, 8 and 7 cells instead of 20 and 16.
-`DEMO_DLG` still carries geometry until the dialog bead. Under this design:
+For the dialogs (`bd_6502kern-rnt`), `DEMO_DLG` holds content only and `GUI_DLG_OPEN` computes the
+layout; the demo is now 6 rows, as wide as its line of text, instead of 40 cells by 10. This slice covers
+four earlier beads:
 
 - `bd_6502kern-eou` (titles past the bar) cannot occur: the bar is always all 80 cells, and titles that
   total more are refused.
 - `bd_6502kern-vfm` (title count) is the 15-title limit above.
-- `bd_6502kern-amm` (left past right, in a dialog) cannot occur, and closes, once dialogs move.
-- `bd_6502kern-zgb` (a refused dialog writes state) becomes "every limit is checked before anything is
-  written".
+- `bd_6502kern-amm` (left past right, or top below bottom, in a dialog) cannot occur: a table holds no edges.
+- `bd_6502kern-zgb` (a refused dialog writes state): every limit is checked before anything is written.
 
 *Rewrite.* The layout is adopted as a convention. The code is not reusable: `DoMenu` and `DoDlgBox`
 pass state in `r0-r15` and call the bitmap rectangle routines. The dialog command routines
@@ -1395,7 +1433,8 @@ blanking lines, switches the bands back and restores the colours from the set ta
 which is most of the spread in both rows (the close's own work is about 10,000 cycles). The open is about 3.6 times
 the slice 0 save-to-RAM figure and uses 94% of its budget. By Question 3's arithmetic the whole-band copies are about 418,000 cycles of it
 (4 x 104,520; not measured apart), so copying only the cells the dialog does not cover is the tuning left if a
-later dialog needs the room.
+later dialog needs the room. (Since bd_6502kern-rnt the demo dialog is sized from its text and is smaller; the test
+opens a 320x160 one from a content table of its own.)
 
 **After bd_6502kern-417.** That tuning is done, before slice 4 adds windows under menus and dialogs. The open now
 copies only the glyphs of each touched band that lie outside the dialog's cells: the cells under it are cleared and
@@ -1431,8 +1470,9 @@ each, fitted to the emulator on 17 shapes from 16x1 to 80x10 at the top and the 
 every measured figure, is in `src/kernel/gui/gui.asm` ("The colour writes in the blanking lines"); the close is the
 larger from two rows up, and both grow toward the bottom of the screen. **The largest is 80 columns by 9 rows** (full
 width), anywhere on the screen; a narrower dialog may be taller, at most 12 rows at 60 columns and 17 at 40. 80 by 10
-does not fit at the bottom (its close measured 13,119 cycles, ending on line 499). The demo is 40 by 10. Assembly
-fails if the model stops agreeing with those figures, or if the demo grows past them.
+does not fit at the bottom (its close measured 13,119 cycles, ending on line 499). `GUI_DLG_OPEN`
+holds every table to those rows in three steps by width: 17 up to 40 columns, 12 up to 60, 9 up to 80. Assembly
+fails if the model stops agreeing with those figures.
 
 **The late-switch rows.** Every frame, `VIC::frameBands()` gives the lines on which the eight font switches
 landed. Band k should begin on its compare line, 48 k, and a switch is late if its band begins on a later
