@@ -1,7 +1,7 @@
 ; ================================================================
 ; gui.asm - the MFC desktop (DESK), as module bank 2
 ; ================================================================
-; Version:      0.7 (slice 6: menus from content-only tables, laid out here)
+; Version:      0.8 (slice 6: menus and dialogs from content-only tables, laid out here)
 ; Bank:         2 (MODULE_BANK), entry at $B000
 ;
 ; Reached from DESK.PRG (programs/desk), a 21-byte stub that maps bank 2 and jumps to
@@ -100,7 +100,7 @@ SCREEN_CELLS     = 80           ; the screen's width in cells, and so the most a
 MENU_MAX_TITLES  = 15           ; titles in a bar: BAR_X holds their slots and an end sentinel
 MENU_MAX_ITEMS   = 20           ; items in a drop-down: rows 1-20 are bands 0-6, one spare set each
 ; Why a table was refused: GUI_MENUBAR and GUI_OPEN_MENU return one of these in A, carry
-; set, having changed nothing but zero page. Distinct from each other and from DLG_R_*.
+; set, having changed nothing but zero page. Distinct from each other, DLG_E_* and DLG_R_*.
 MENU_E_TITLES    = $10          ; a bar of more than MENU_MAX_TITLES titles
 MENU_E_BAR_WIDE  = $11          ; a bar whose title slots total more than 80 cells
 MENU_E_DROP_SIZE = $12          ; a drop-down with no items, or wider than 80 cells
@@ -108,40 +108,61 @@ MENU_E_ITEMS     = $13          ; a drop-down of more than MENU_MAX_ITEMS items
 MENU_E_ORIENT    = $14          ; a bar that is not HORIZONTAL, a drop-down that is not VERTICAL
 
 ; ---- dialog tables (the same section of the design; GEOS _DoDlgBox, dlgbox1a.s) ----
-; GEOS's layout, widened for 640x400 as the menus are: a form byte, then top, bottom,
-; left and right as words (pixels, inclusive), then command bytes, each followed by its
-; operands, ending in 0. GEOS's const.inc has OFF_DB_FORM 0, OFF_DB_TOP 1 (a byte there,
-; a word here), and so on; the first command here is at DLG_HDR. The rectangle is
-; rounded outward to the cell grid. Command numbers are const.inc's where GEOS has the
-; command (OK = 1, CANCEL = 2, DBTXTSTR = 11), with the operands widened to words:
-;   DB_OK       1   x, y (words: pixels from the dialog's left and top, rounded down to a
-;                   cell): an 8x1-cell (64x16) button labelled OK, in colours of its own
-;   DB_CANCEL   2   as DB_OK: a Cancel button, drawn the same, labelled Cancel
-;   DBTXTSTR    11  x, y, string (words): proportional text with its pen there (y rounded
-;                   down to a cell row, as GUI_TEXT needs)
-;   DB_TITLE    $20 string (word): a title in the dialog's top cell row, which takes
-;                   colours of its own. GEOS has no title command, so $20 is MFC's own,
-;                   clear of const.inc's numbers (OK 1 ... DB_USR_ROUT 19)
-SET_DB_POS       = $00          ; form byte: the position is the table's (const.inc). DEF_DB_POS
-                                ;   ($80, centred) is not built; the form byte is not read
+; Content only, as the menus are: a table says what a dialog holds, and GUI_DLG_OPEN works
+; out its size, its place and where each part goes. A 3-byte header, then 3-byte commands
+; (a command byte and a word), then a 0 byte:
+;   +0 form   DEF_DB_POS: centred on the screen, rounded down to a cell; SET_DB_POS: its
+;             top-left cell is at the column and row that follow, moved left or up as far as
+;             it needs to end on the screen. Only bit 7 is read.
+;   +1 column, +2 row   cells; read only for SET_DB_POS
+;   +3 the commands. Command numbers are const.inc's where GEOS has the command:
+;   DB_OK       1   0: an OK button (the word is not read)
+;   DB_CANCEL   2   0: a Cancel button, drawn the same (the word is not read)
+;   DBTXTSTR    11  string: a line of proportional text, on the next text row
+;   DB_TITLE    $20 string: the title, in the dialog's top cell row, which takes colours of
+;                   its own. GEOS has no title command, so $20 is MFC's own, clear of
+;                   const.inc's numbers (OK 1 ... DB_USR_ROUT 19)
+; The layout, in cell rows: the title's, a blank one, one for each DBTXTSTR in table order, a
+; blank one, the buttons', a blank one (the first two are there with no title too). The width
+; is the widest of the title, the text lines and the button row, plus DLG_MARGIN cells each
+; side, rounded up to whole cells. Title and text start DLG_MARGIN cells in. The buttons are
+; DLG_BUTTON_W cells each, DLG_BUTTON_GAP apart, in table order, the group centred (rounded
+; down to a cell). There is one button of each kind: a repeated DB_OK or DB_CANCEL adds
+; nothing. A repeated title draws over the first.
+; The limits: 80 columns, and by width the rows of DLG_ROWS_40 / _60 / _80 (the largest whose
+; colours fit the blanking lines); at least one button; no other command byte; the 0 within
+; the table's first 256 bytes, which is as far as the 8-bit offset reads.
+SET_DB_POS       = $00          ; form byte (const.inc): the position is the table's
+DEF_DB_POS       = $80          ;   centred
 DB_OK            = 1            ; GEOS const.inc: OK = 1
 DB_CANCEL        = 2            ; GEOS const.inc: CANCEL = 2
 DBTXTSTR         = 11           ; GEOS const.inc: DBTXTSTR = 11
 DB_TITLE         = $20          ; MFC's own (GEOS has none)
-DLG_HDR          = 9            ; header bytes: form 1 + four words
+DLG_HDR          = 3            ; header bytes: form, column, row
+DLG_CMD_SIZE     = 3            ; bytes a command: the command, a word
 DLG_ATTR         = $70          ; the dialog's colours: foreground 0 on background 7
 DLG_TITLE_ATTR   = $1F          ; its title row: foreground 15 (white) on background 1
 DLG_BUTTON_ATTR  = $0F          ; a button: foreground 15 on background 0
 DLG_BUTTON_W     = 8            ; a button's width in cells (64 pixels; one cell row tall)
-; What the dialog entry (GUI_DIALOG / GUI_DLG_OPEN) returns in A: which button closed the
-; dialog, or that it was refused (a dialog already open, cells in more than
-; DLG_MAX_BANDS bands: there are seven spare sets, or a table whose right edge passes
-; pixel 639 or bottom edge passes pixel 399). A refusal returns with the carry set
-; from GUI_DLG_OPEN and draws, copies and switches nothing.
+DLG_BUTTON_GAP   = 2            ; cells between two buttons: adjacent, they would look like one
+DLG_MARGIN       = 2            ; cells between the widest part and the dialog's edge, each side
+DLG_FIXED_ROWS   = 5            ; the rows that are not text: title, blank, blank, buttons, blank
+SCREEN_ROWS      = 25           ; the screen's height in cells
+DLG_ROWS_40      = 17           ; the most rows of a dialog of up to 40 columns,
+DLG_ROWS_60      = 12           ;   of 41 to 60,
+DLG_ROWS_80      = 9            ;   and of 61 to 80 (see "The colour writes in the blanking lines")
+; What the dialog entry returns in A: from GUI_DIALOG, which button closed the dialog
+; (DLG_R_*); from GUI_DIALOG and GUI_DLG_OPEN, carry set, why the table was refused
+; (DLG_E_*), having changed nothing but zero page. All distinct, MENU_E_* included.
 DLG_R_OK         = 1
 DLG_R_CANCEL     = 2
-DLG_R_REFUSED    = $FF
-DLG_MAX_BANDS    = 7
+DLG_E_TALL       = $20          ; more rows than its width allows
+DLG_E_NOBUTTON   = $21          ; neither DB_OK nor DB_CANCEL
+DLG_E_COMMAND    = $22          ; an unknown command byte
+DLG_E_NOEND      = $23          ; no 0 byte within the 8-bit table offset
+DLG_E_WIDE       = $24          ; wider than 80 columns
+DLG_E_OPEN       = $25          ; a dialog is already open
+DLG_MAX_BANDS    = 7            ; there are seven spare sets
 SPARE_FIRST      = 9            ; the spare font sets are 9-15 (sets 0-8 hold the plane)
 
 ; ---- the directory window (slice 4; see "The directory window" below) ----
@@ -217,6 +238,17 @@ CHK_ITEM         = MAP_X+1      ;    offset of the item being measured
 CHK_N            = MAP_Y        ;    items still to measure
 CHK_W            = MAP_Y+1      ;    cells so far: the bar's total, or the widest item
 STR_W            = TXT_ROWP     ; 2  GUI_STR_WIDTH out: the string's width in pixels
+; The dialog check's scratch and its result, in the same bytes for the same reason. DCK_CX to
+; DCK_CH are in DLG_CX's order.
+DCK_W            = MAP_X        ; 2  DLG_CHECK: the widest string, in pixels
+DCK_BTNS         = MAP_Y        ;    the buttons the table has: bit 0 OK, bit 1 Cancel
+DCK_FIRST        = MAP_Y+1      ;    the left one: 0 OK, 1 Cancel
+DCK_CX           = MAP_SET      ;    the dialog's rectangle in cells
+DCK_CY           = MAP_GLYPH
+DCK_CW           = MAP_ROW
+DCK_CH           = MAP_BIT      ;    (while the table is read: its text lines)
+DCK_CMD          = MAP_FONT     ;    offset of the command being read
+DCK_GROUP        = MAP_FONT+1   ;    the button row's width in cells
 
 ; ---- state page $0400-$07FF ----
 BAND_SET         = $0400        ; 16 B: font set of each band, indexed by band (9 used)
@@ -288,7 +320,7 @@ GLYPH_RAMP      = $0500        ; 240 B: 0, 1, 2 ... 239, the glyph codes of one 
 ; The open dialog, $0490-$04CF (GUI_DLG_OPEN and GUI_DLG_CLOSE; see "Dialogs" below).
 DLG_FIRST        = $0490        ; (the first byte of the block, for the asserts)
 DLG_TBL          = $0490        ; 2  the open dialog's table
-DLG_CX           = $0492        ; its rectangle in cells (rounded outward): column, row,
+DLG_CX           = $0492        ; its rectangle in cells (GUI_DLG_OPEN's layout): column, row,
 DLG_CY           = $0493        ;   width, height -- in this order, matching RC_*
 DLG_CW           = $0494
 DLG_CH           = $0495
@@ -304,7 +336,7 @@ DLG_LEFT         = $04A1        ;   DLG_COPY_TO: glyphs of the run still to copy
 DLG_HASTTL       = $04A2        ; non-zero: the table had a title
 DLG_CMD          = $04A3        ; offset of the next command byte in the table
 DLG_MODE         = $04A4        ; DLG_COLOURS: 0 save, bit 7 restore
-DLG_ROW          = $04A5        ; loop counters (DLG_COPY_BAND: the row in the band)
+DLG_ROW          = $04A5        ; loop counters (DLG_COPY_BAND: the row in the band; DLG_COMMANDS: the next text row)
 DLG_N            = $04A6
 DLG_LASTB        = $04A7        ; DLG_COLOURS: the band of the previous row
 DLG_TAIL         = $04A8        ;   and the next byte's offset in that band's set tail
@@ -354,6 +386,7 @@ WIN_RECSZ        = 16
 .assert BAR_X + 16 = BAR_TBL && BAR_TBL + 2 <= DLG_FIRST, error, "dialog state overlaps the menu state"
 .assert BAR_X + MENU_MAX_TITLES + 1 = BAR_TBL, error, "the title limit's end sentinel is not BAR_X's last byte"
 .assert MENU_MAX_ITEMS / 3 + 1 <= DLG_MAX_BANDS, error, "a full drop-down touches more bands than there are spare sets"
+.assert (DLG_ROWS_40 + 4) / 3 <= DLG_MAX_BANDS, error, "the tallest dialog can touch more bands than there are spare sets"
 .assert DLG_PREV + 16 = DLG_BTNX && DLG_RESULT = DLG_LAST, error, "dialog state block mis-sized"
 .assert DLG_LAST < GLYPH_RAMP, error, "dialog state overlaps GLYPH_RAMP"
 .assert GLYPH_RAMP + BAND_GLYPHS <= DLG_BUF, error, "the copy buffer overlaps GLYPH_RAMP"
@@ -1333,20 +1366,6 @@ GUI_PEN_AT:
         ROL MAP_Y+1
         RTS
 
-; GUI_WORDSHR - A = the table word at offset Y, shifted right X times (a pixel to a cell).
-GUI_WORDSHR:
-        LDA (MENU_PTR),Y
-        STA WTMP
-        INY
-        LDA (MENU_PTR),Y
-        STA WTMP+1
-@l:     LSR WTMP+1
-        ROR WTMP
-        DEX
-        BNE @l
-        LDA WTMP
-        RTS
-
 ; ----------------------------------------------------------------
 ; GUI_RECT_PIXELS - the pixels of the cell rectangle RC_X..RC_H: A = 0 clears them to
 ; background, anything else sets the current pattern (PAT_BUF). A cell row is contiguous in its
@@ -1968,12 +1987,12 @@ GUI_DEMO_DIALOG:
         LDA #<DEMO_DLG
         LDX #>DEMO_DLG
         JSR GUI_DIALOG
-        STA DLG_RESULT          ; DLG_R_OK, DLG_R_CANCEL or DLG_R_REFUSED
+        STA DLG_RESULT          ; DLG_R_OK or DLG_R_CANCEL (or a DLG_E_*)
         RTS
 ; ----------------------------------------------------------------
 ; GUI_DIALOG - open the dialog at table A/X, run its modal loop until a button is
 ; clicked (or Return, the default button, OK) and close it. Returns A = DLG_R_OK or
-; DLG_R_CANCEL; a refused dialog returns A = DLG_R_REFUSED at once, no loop. ESC does
+; DLG_R_CANCEL, carry clear; a refused dialog returns A = its DLG_E_* at once, carry set, no loop. ESC does
 ; nothing (no key but Return acts). Its own loop in GUI_IDLE's shape, with VEC_MOUSE and VEC_MAIN swapped
 ; for its life: a press anywhere but OK or Cancel does nothing, other keys are drained,
 ; nothing runs per pass. Run from an item's routine, so the menu is already closed.
@@ -1981,7 +2000,7 @@ GUI_DEMO_DIALOG:
 GUI_DIALOG:
         JSR GUI_DLG_OPEN
         BCC @go
-        RTS                     ; refused: A = DLG_R_REFUSED, nothing touched
+        RTS                     ; refused: A = why, carry set, nothing touched
 @go:
         LDX #3
 @save:  LDA VEC_MOUSE,X         ; VEC_MOUSE and VEC_MAIN, 4 bytes
@@ -2025,6 +2044,7 @@ GUI_DLG_IDLE:
         BPL @rest
         JSR GUI_DLG_CLOSE
         LDA DLG_DONE            ; which button closed it
+        CLC
         RTS
 
 ; GUI_DLG_CLICK - the dialog's mouse vector: a press inside OK or Cancel ends the loop
@@ -2061,93 +2081,69 @@ GUI_DLG_CLICK:
 
 ; ----------------------------------------------------------------
 ; GUI_DLG_OPEN - show the dialog at table A/X over the plane (see above). Returns once
-; it shows, carry clear. Refused (carry set, A = DLG_R_REFUSED) when a dialog is already
-; open, its right/bottom edge is past pixel 639/399 (column 79 / row 24), or its cells
-; touch more than DLG_MAX_BANDS bands: the refusals come before anything is written that
-; the open dialog owns, and before any copy or BAND_SET write. The range check borrows
-; MENU_PTR and puts it back, so a range refusal changes no state byte.
+; it shows, carry clear. Refused: carry set, A = why (DLG_E_*). Every check (DLG_CHECK)
+; comes before the first write to anything but zero page, so a refusal leaves the state
+; page, the font sets and the planes as they were, and MENU_PTR too.
 ; ----------------------------------------------------------------
 GUI_DLG_OPEN:
         BIT DLG_OPEN
         BPL @free
-        LDA #DLG_R_REFUSED      ; one dialog at a time: its state and saved colours
+        LDA #DLG_E_OPEN         ; one dialog at a time: its state and saved colours
         SEC                     ;   belong to the open one
         RTS
-@free:  PHA                     ; the table address, and MENU_PTR, are kept for the range check
-        PHX
-        LDA MENU_PTR
-        PHA
-        LDA MENU_PTR+1
-        PHA
-        TSX
-        LDA $0104,X
-        STA MENU_PTR
-        LDA $0103,X
-        STA MENU_PTR+1
-        LDY #8                  ; right edge (word at +7) must be <= 639 = $027F
-        LDA (MENU_PTR),Y
-        CMP #3
-        BCS @bad
-        CMP #2
-        BCC @rok
-        DEY
-        LDA (MENU_PTR),Y
-        CMP #$80
-        BCS @bad
-@rok:   LDY #4                  ; bottom edge (word at +3) must be <= 399 = $018F
-        LDA (MENU_PTR),Y
-        CMP #2
-        BCS @bad
-        CMP #1
-        BCC @inr
-        DEY
-        LDA (MENU_PTR),Y
-        CMP #$90
-        BCS @bad
-@inr:   PLA
-        STA MENU_PTR+1
-        PLA
-        STA MENU_PTR
-        PLX
-        PLA
-        BRA @go
-@bad:   PLA
-        STA MENU_PTR+1
-        PLA
-        STA MENU_PTR
-        PLX
-        PLA
-        LDA #DLG_R_REFUSED
-        SEC
-        RTS
-@go:    STA MENU_PTR            ; the table is read through MENU_PTR: no menu is open
+@free:  LDY MENU_PTR            ; kept, for a refusal
+        PHY
+        LDY MENU_PTR+1
+        PHY
+        STA MENU_PTR            ; the table is read through MENU_PTR: no menu is open
         STX MENU_PTR+1
+        JSR DLG_CHECK
+        PLX
+        PLY
+        BCC @go
+        STX MENU_PTR+1          ; refused: carry set, A = why
+        STY MENU_PTR
+        RTS
+@go:    LDA MENU_PTR            ; accepted: the first writes are here
         STA DLG_TBL
-        STX DLG_TBL+1
-        LDY #5
+        LDA MENU_PTR+1
+        STA DLG_TBL+1
         LDX #3
-        JSR GUI_WORDSHR
-        STA DLG_CX              ; left / 8
-        LDY #7
-        LDX #3
-        JSR GUI_WORDSHR
+@rect:  LDA DCK_CX,X            ; DLG_CX, DLG_CY, DLG_CW, DLG_CH
+        STA DLG_CX,X
+        DEX
+        BPL @rect
+        LDA DCK_BTNS            ; the buttons: which there are,
+        AND #1
+        STA DLG_BTNH
+        LDA DCK_BTNS
+        AND #2
+        STA DLG_BTNH+1
+        LDA DLG_CW              ;   the group centred, the table's first on the left
         SEC
-        SBC DLG_CX
-        INC A
-        STA DLG_CW              ; right / 8 - left / 8 + 1
-        LDY #1
-        LDX #4
-        JSR GUI_WORDSHR
-        STA DLG_CY              ; top / 16
-        LDY #3
-        LDX #4
-        JSR GUI_WORDSHR
+        SBC DCK_GROUP
+        LSR
+        CLC
+        ADC DLG_CX
+        LDX DCK_FIRST
+        STA DLG_BTNX,X
+        CLC
+        ADC #DLG_BUTTON_W + DLG_BUTTON_GAP
+        TAY
+        TXA
+        EOR #1
+        TAX
+        TYA
+        STA DLG_BTNX,X          ;   (and the other, if the table has it)
+        LDA DLG_CY              ;   on the last row but one
+        CLC
+        ADC DLG_CH
         SEC
-        SBC DLG_CY
-        INC A
-        STA DLG_CH              ; bottom / 16 - top / 16 + 1
+        SBC #2
+        STA DLG_BTNY
+        STA DLG_BTNY+1
         LDA DLG_CY              ; the bands it touches: top row / 3 to bottom row / 3
-        JSR GUI_DIV3
+        JSR GUI_DIV3            ;   (at most DLG_MAX_BANDS: the row limits, asserted above)
         STX DLG_B0
         LDA DLG_CY
         CLC
@@ -2159,12 +2155,7 @@ GUI_DLG_OPEN:
         SBC DLG_B0
         INC A
         STA DLG_NB
-        CMP #DLG_MAX_BANDS + 1  ; more bands than spare sets: nothing is drawn
-        BCC @fits
-        LDA #DLG_R_REFUSED
-        SEC
-        RTS
-@fits:  LDX #0                  ; the sets to draw into: each band's own, but the
+        LDX #0                  ; the sets to draw into: each band's own, but the
 @sets:  LDA BAND_SET,X          ;   touched ones' copies
         STA DLG_PREV,X
         STA DLG_SPARE,X
@@ -2196,11 +2187,7 @@ GUI_DLG_OPEN:
         JSR DLG_RC
         LDA #0
         JSR GUI_RECT_PIXELS     ; the dialog's cells cleared to background
-        STZ DLG_BTNH
-        STZ DLG_BTNH+1
         STZ DLG_HASTTL
-        LDA #DLG_HDR
-        STA DLG_CMD
         JSR DLG_COMMANDS
         STZ DLG_DRAW
         JSR DLG_WAIT_BLANK      ; show it: in the blanking lines, all at once
@@ -2243,6 +2230,154 @@ GUI_DLG_OPEN:
         BPL @bc
         LDA #$FF
         STA DLG_OPEN
+        CLC
+        RTS
+
+; ----------------------------------------------------------------
+; DLG_CHECK - check the dialog table at MENU_PTR against every limit and lay it out (the
+; rules are with the table's format, at the top of this file). Carry clear: DCK_CX..DCK_CH
+; its rectangle, DCK_BTNS, DCK_FIRST and DCK_GROUP its buttons. Carry set: A = why it is
+; refused (DLG_E_*). Writes only zero page. The checks go in table order (a command, the end
+; byte), then the buttons, the width, the height.
+; ----------------------------------------------------------------
+DLG_CHECK:
+        STZ DCK_W
+        STZ DCK_W+1
+        STZ DCK_BTNS
+        STZ DCK_CH              ; counts the text lines
+        LDY #DLG_HDR
+@cmd:   LDA (MENU_PTR),Y
+        BEQ @end
+        CPY #256 - DLG_CMD_SIZE + 1     ; a command here would run past the offset, and the
+        BCS @noend                      ;   next would wrap to the table's start
+        STY DCK_CMD
+        LDX #1                  ; the button's bit: OK 1, Cancel 2
+        CMP #DB_OK
+        BEQ @btn
+        INX
+        CMP #DB_CANCEL
+        BEQ @btn
+        CMP #DB_TITLE
+        BEQ @str
+        CMP #DBTXTSTR
+        BEQ @line
+        LDA #DLG_E_COMMAND
+        SEC
+        RTS
+@noend: LDA #DLG_E_NOEND
+        SEC
+        RTS
+@btn:   LDA DCK_BTNS
+        BNE @more
+        STX DCK_FIRST           ; the first: its index is its bit less 1
+        DEC DCK_FIRST
+@more:  TXA
+        TSB DCK_BTNS
+        BRA @next
+@line:  INC DCK_CH
+@str:   INY
+        JSR MENU_TEXT           ; TXT_PTR = the command's word
+        JSR GUI_STR_WIDTH
+        LDA DCK_W               ; the widest so far?
+        CMP STR_W
+        LDA DCK_W+1
+        SBC STR_W+1
+        BCS @next
+        LDA STR_W
+        STA DCK_W
+        LDA STR_W+1
+        STA DCK_W+1
+@next:  LDA DCK_CMD
+        CLC
+        ADC #DLG_CMD_SIZE
+        TAY
+        BRA @cmd
+
+@end:   LDA DCK_BTNS
+        BNE @some
+        LDA #DLG_E_NOBUTTON
+        SEC
+        RTS
+@some:  LDX #DLG_BUTTON_W
+        CMP #3
+        BNE @group
+        LDX #2 * DLG_BUTTON_W + DLG_BUTTON_GAP
+@group: STX DCK_GROUP
+        LDA DCK_W               ; the strings' width and the margins, up to whole cells
+        CLC
+        ADC #2 * 8 * DLG_MARGIN + 7
+        STA DCK_W
+        LDA DCK_W+1
+        ADC #0
+        LSR
+        ROR DCK_W
+        LSR
+        ROR DCK_W
+        LSR
+        ROR DCK_W
+        TAX
+        BNE @wide               ; 256 cells or more
+        TXA
+        CLC                     ; the button row's
+        ADC DCK_GROUP
+        ADC #2 * DLG_MARGIN
+        CMP DCK_W
+        BCS @width
+        LDA DCK_W
+@width: CMP #SCREEN_CELLS + 1
+        BCS @wide
+        STA DCK_CW
+        LDX #DLG_ROWS_40        ; the most rows at that width
+        CMP #40 + 1
+        BCC @rows
+        LDX #DLG_ROWS_60
+        CMP #60 + 1
+        BCC @rows
+        LDX #DLG_ROWS_80
+@rows:  LDA DCK_CH
+        CLC
+        ADC #DLG_FIXED_ROWS
+        STA DCK_CH
+        CPX DCK_CH
+        BCS @place
+        LDA #DLG_E_TALL
+        SEC
+        RTS
+@wide:  LDA #DLG_E_WIDE
+        SEC
+        RTS
+
+@place: LDA #SCREEN_CELLS       ; the last column it can start at,
+        SEC
+        SBC DCK_CW
+        TAX
+        LDA #SCREEN_ROWS        ;   and the last row
+        SEC
+        SBC DCK_CH
+        TAY
+        LDA (MENU_PTR)
+        BPL @set
+        TXA                     ; DEF_DB_POS: half of each
+        LSR
+        STA DCK_CX
+        TYA
+        LSR
+        STA DCK_CY
+        CLC
+        RTS
+@set:   STY DCK_CY              ; SET_DB_POS: the table's, or the last if that is past it
+        TXA
+        LDY #1
+        CMP (MENU_PTR),Y
+        BCC @col                ; (moved left)
+        LDA (MENU_PTR),Y
+@col:   STA DCK_CX
+        LDA DCK_CY
+        INY
+        CMP (MENU_PTR),Y
+        BCC @row                ; (moved up)
+        LDA (MENU_PTR),Y
+@row:   STA DCK_CY
         CLC
         RTS
 
@@ -2356,7 +2491,7 @@ DLG_SEEK_CELL:
 ; start of the band, or the end of the dialog's cells in one row, to the dialog's first
 ; cell in the next row it covers, or the band's end (240 glyphs; 80 for the last band).
 ; The tail (glyphs 240-255) is not copied either: it holds the saved colours.
-; The demo dialog's 4 bands are 960 glyphs, of which it covers 400: 560 are copied.
+; A 320x160 dialog at rows 7-16 has 4 bands, 960 glyphs, and covers 400: 560 are copied.
 ; ----------------------------------------------------------------
 DLG_COPY_BAND:
         STX DLG_BAND
@@ -2609,14 +2744,14 @@ DLG_COLOURS:
 ; 80 by 10 does not: at the bottom its close is 13,166 cycles by the model, over the
 ; 13,033; measured, 13,119, ending on line 499, with nothing left for band 0's
 ; interrupt should it land after the switch. A narrower dialog may be taller: at most
-; 12 rows at 60 columns, 17 at 40. The asserts below hold the model to those figures,
-; each at the bottom of the screen (both costs grow with the top row, so a size that
-; fits there fits anywhere), and the demo (40 x 10) is held to them after its table.
+; 12 rows at 60 columns, 17 at 40. DLG_CHECK holds every table to those rows, in three
+; steps by width (DLG_ROWS_80, _60, _40), and the asserts below hold the three to the
+; model, each at its step's widest and at the bottom of the screen (both costs grow with
+; the width and the top row, so a size that fits there fits anywhere).
 ; ----------------------------------------------------------------
 DLG_BLANK_CYCLES = 100 * 66666 / 500    ; 13,333: lines 400-499
 DLG_BLANK_SPARE  = 300
 DLG_BLANK_BUDGET = DLG_BLANK_CYCLES - DLG_BLANK_SPARE   ; 13,033
-DLG_MAX_FULL_ROWS = 9           ; the largest dialog: 80 columns by this many rows
 
 ; DLG_COLOUR_CYCLES cw, ch, cy - set DLG_OPEN_CYC and DLG_CLOSE_CYC to the model's cycles
 ; for a dialog of cw x ch cells whose top row is cy.
@@ -2638,12 +2773,12 @@ DLG_MAX_FULL_ROWS = 9           ; the largest dialog: 80 columns by this many ro
         DLG_COLOUR_CYCLES cw, ch, cy
 .assert DLG_OPEN_CYC > DLG_BLANK_BUDGET || DLG_CLOSE_CYC > DLG_BLANK_BUDGET, error, text
 .endmacro
-        DLG_FITS  80, DLG_MAX_FULL_ROWS, 25 - DLG_MAX_FULL_ROWS, "80 x DLG_MAX_FULL_ROWS does not fit the blanking lines"
-        DLG_NOFIT 80, DLG_MAX_FULL_ROWS + 1, 24 - DLG_MAX_FULL_ROWS, "80 x DLG_MAX_FULL_ROWS + 1 fits: the stated limit is stale"
-        DLG_FITS  60, 12, 13, "60 x 12 does not fit the blanking lines"
-        DLG_NOFIT 60, 13, 12, "60 x 13 fits: the stated limit is stale"
-        DLG_FITS  40, 17, 8, "40 x 17 does not fit the blanking lines"
-        DLG_NOFIT 40, 18, 7, "40 x 18 fits: the stated limit is stale"
+        DLG_FITS  80, DLG_ROWS_80, SCREEN_ROWS - DLG_ROWS_80, "80 x DLG_ROWS_80 does not fit the blanking lines"
+        DLG_NOFIT 80, DLG_ROWS_80 + 1, SCREEN_ROWS - 1 - DLG_ROWS_80, "80 x DLG_ROWS_80 + 1 fits: the stated limit is stale"
+        DLG_FITS  60, DLG_ROWS_60, SCREEN_ROWS - DLG_ROWS_60, "60 x DLG_ROWS_60 does not fit the blanking lines"
+        DLG_NOFIT 60, DLG_ROWS_60 + 1, SCREEN_ROWS - 1 - DLG_ROWS_60, "60 x DLG_ROWS_60 + 1 fits: the stated limit is stale"
+        DLG_FITS  40, DLG_ROWS_40, SCREEN_ROWS - DLG_ROWS_40, "40 x DLG_ROWS_40 does not fit the blanking lines"
+        DLG_NOFIT 40, DLG_ROWS_40 + 1, SCREEN_ROWS - 1 - DLG_ROWS_40, "40 x DLG_ROWS_40 + 1 fits: the stated limit is stale"
 
 ; DLG_FILL_COLOURS - the cell rectangle RC_X..RC_H to attribute A, through VREG_COLOR
 ; (the glyphs are left alone).
@@ -2666,64 +2801,54 @@ DLG_FILL_COLOURS:
         RTS
 
 ; ----------------------------------------------------------------
-; DLG_COMMANDS - run the table's commands from DLG_CMD to the 0, drawing (into the
-; copies) as they go. An unknown command ends the list.
+; DLG_COMMANDS - draw the table's commands (into the copies), each where the layout puts it:
+; DLG_CX..DLG_CH and DLG_BTNX/Y are set, and DLG_CHECK has passed every command byte.
 ; ----------------------------------------------------------------
 DLG_COMMANDS:
+        LDA #DLG_HDR
+        STA DLG_CMD
+        LDA DLG_CY              ; the first text line: under the title row and a blank one
+        CLC
+        ADC #2
+        STA DLG_ROW             ; (no band copy is running: DLG_ROW is free here)
 @cmd:   LDY DLG_CMD
         LDA (MENU_PTR),Y
         BEQ @end
-        INY
-        STY DLG_CMD
         LDX #0                  ; the button index: OK 0, Cancel 1
         CMP #DB_OK
-        BEQ @ok
+        BEQ @btn
         INX
         CMP #DB_CANCEL
-        BEQ @ok
-        CMP #DBTXTSTR
-        BEQ @text
+        BEQ @btn
         CMP #DB_TITLE
         BEQ @title
-@end:   RTS
-@title: LDA #$FF
-        STA DLG_HASTTL
-        LDA DLG_CX              ; the pen a cell in, on the top row
-        INC A
-        LDX DLG_CY
-        JSR GUI_PEN_AT
-        JSR DLG_STRING
-        BRA @cmd
-@text:  JSR DLG_PEN
-        JSR DLG_STRING
-        BRA @cmd
-@ok:    STX DLG_N               ; (no fill is running: DLG_N is free here)
-        JSR DLG_PEN
-        LDA MAP_X
-        AND #$F8                ; the button on whole cells
-        STA MAP_X
-        LDA MAP_X+1
-        STA WTMP
-        LDA MAP_X
-        LSR WTMP
-        ROR
-        LSR WTMP
-        ROR
-        LSR WTMP
-        ROR
-        LDX DLG_N
-        STA DLG_BTNX,X
-        LDA MAP_Y+1
-        LSR
-        LDA MAP_Y
-        ROR
-        LSR
-        LSR
-        LSR
-        LDX DLG_N
-        STA DLG_BTNY,X
+        LDX DLG_ROW             ; DBTXTSTR: the next text row
+        INC DLG_ROW
+        BRA @str
+@title: LDX DLG_CY              ; the top row
         LDA #$FF
-        STA DLG_BTNH,X
+        STA DLG_HASTTL
+@str:   LDA DLG_CX
+        CLC
+        ADC #DLG_MARGIN
+        JSR GUI_PEN_AT
+        LDY DLG_CMD
+        INY
+        JSR MENU_TEXT           ; TXT_PTR = the command's word
+@draw:  JSR GUI_TEXT
+        LDA DLG_CMD
+        CLC
+        ADC #DLG_CMD_SIZE
+        STA DLG_CMD
+        BRA @cmd
+@end:   RTS
+@btn:   STX DLG_N               ; (no fill is running: DLG_N is free here)
+        LDY DLG_BTNX,X
+        LDA DLG_BTNY,X
+        TAX
+        TYA
+        JSR GUI_PEN_AT
+        LDX DLG_N
         LDA MAP_X               ; the label: part-way in, about the middle of 64
         CLC
         ADC BTN_LABEL_X,X
@@ -2734,53 +2859,11 @@ DLG_COMMANDS:
         STA TXT_PTR
         LDA BTN_LABEL_HI,X
         STA TXT_PTR+1
-        JSR GUI_TEXT
-        JMP @cmd
+        BRA @draw
 
 BTN_LABEL_X:    .byte   24, 16
 BTN_LABEL_LO:   .byte   <STR_OK, <STR_CANCEL
 BTN_LABEL_HI:   .byte   >STR_OK, >STR_CANCEL
-
-; DLG_PEN - the pen at the dialog's top-left cell plus the x and y words at DLG_CMD
-; (y rounded down to a cell row); DLG_CMD moves past them.
-DLG_PEN:
-        LDA DLG_CX
-        LDX DLG_CY
-        JSR GUI_PEN_AT
-        LDY DLG_CMD
-        LDA MAP_X
-        CLC
-        ADC (MENU_PTR),Y
-        STA MAP_X
-        INY
-        LDA MAP_X+1
-        ADC (MENU_PTR),Y
-        STA MAP_X+1
-        INY
-        LDA MAP_Y
-        CLC
-        ADC (MENU_PTR),Y
-        AND #$F0                ; (AND leaves the carry alone)
-        STA MAP_Y
-        INY
-        LDA MAP_Y+1
-        ADC (MENU_PTR),Y
-        STA MAP_Y+1
-        INY
-        STY DLG_CMD
-        RTS
-
-; DLG_STRING - draw the string whose pointer is the word at DLG_CMD; DLG_CMD moves past it.
-DLG_STRING:
-        LDY DLG_CMD
-        LDA (MENU_PTR),Y
-        STA TXT_PTR
-        INY
-        LDA (MENU_PTR),Y
-        STA TXT_PTR+1
-        INY
-        STY DLG_CMD
-        JMP GUI_TEXT
 
 ; ================================================================
 ; The directory window (slice 4): one window, below the bar, that shows the current
@@ -3378,31 +3461,19 @@ EDIT_MENU:
         .byte   MENU_ACTION
         .word   GUI_NOP
 
-; The File menu's demo dialog: 320x160 on the cell grid (cells 20-59 by rows 7-16, so
-; bands 2-5), a title, one line of text, and OK and Cancel side by side near the bottom.
-DEMO_TOP         = 112          ; the demo's rectangle, pixels inclusive: 320x160,
-DEMO_BOTTOM      = 271          ;   cells 20-59 by rows 7-16
-DEMO_LEFT        = 160
-DEMO_RIGHT       = 479
+; The File menu's demo dialog, centred: a title, one line of text, and OK and Cancel. Six
+; rows high and as wide as its text needs.
 DEMO_DLG:
-        .byte   SET_DB_POS
-        .word   DEMO_TOP, DEMO_BOTTOM, DEMO_LEFT, DEMO_RIGHT
+        .byte   DEF_DB_POS, 0, 0
         .byte   DB_TITLE
         .word   STR_DLG_TITLE
         .byte   DBTXTSTR
-        .word   16, 48, STR_DLG_TEXT
+        .word   STR_DLG_TEXT
         .byte   DB_OK
-        .word   64, 128                 ; 64 across, the ninth row down
+        .word   0
         .byte   DB_CANCEL
-        .word   192, 128                ; 192 across: 64 pixels between the buttons
+        .word   0
         .byte   0
-
-; The demo is within the largest dialog (see "The colour writes in the blanking lines"
-; above): its cells, rounded outward as GUI_DLG_OPEN rounds them, fit the blanking lines
-; at the worst place for their size, the bottom of the screen, by the same model.
-DEMO_CW          = DEMO_RIGHT / 8 - DEMO_LEFT / 8 + 1        ; 40
-DEMO_CH          = DEMO_BOTTOM / 16 - DEMO_TOP / 16 + 1      ; 10
-        DLG_FITS DEMO_CW, DEMO_CH, 25 - DEMO_CH, "the demo dialog is larger than the largest whose colour writes fit the blanking lines"
 
 STR_DLG_TITLE:  .byte   "Dialog", 0
 STR_DLG_TEXT:   .byte   "This box was drawn from a data table.", 0
@@ -3493,6 +3564,7 @@ BAND_LINE_HI:
 .export GUI_OPEN_MENU, GUI_CLOSE_MENU, GUI_INREGION, GUI_PEN_OK, GUI_QUIT, GUI_TEST_ITEM, GUI_NOP
 .export GUI_DIALOG, GUI_DLG_IDLE, GUI_DLG_OPEN, GUI_DLG_CLOSE, GUI_DEMO_DIALOG, DEMO_DLG
 .export GUI_RECT_PIXELS, GUI_RECT_COLOURS
+.export DLG_E_TALL, DLG_E_NOBUTTON, DLG_E_COMMAND, DLG_E_NOEND, DLG_E_WIDE, DLG_E_OPEN
 .export MENU_E_TITLES, MENU_E_BAR_WIDE, MENU_E_DROP_SIZE, MENU_E_ITEMS, MENU_E_ORIENT
 .export GUI_BAR_CELLS           ; for the tests: the bar's colours
 .export DLG_COPY_BAND           ; for the tests: the band copy, called alone (bd_6502kern-417)
