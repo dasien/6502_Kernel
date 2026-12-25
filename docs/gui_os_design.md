@@ -579,7 +579,7 @@ question 4 are instruction-by-instruction byte counts, with the arithmetic shown
 **Findings against the reference documents.** Four facts from `src/` and the linker maps differ from
 `architecture.md` or from part 1, and they shape the design. Addresses in this list come from the
 source or a build, so `architecture.md` now carries the DOS jump table and the corrected zero-page rows
-(`$3A-$3F`, `$40-$44`, `$45-$5A`). The two build-derived figures, `$F946` and `$AA11`, are labelled
+(`$3A-$3F`, `$40-$44`, `$45-$5A`). The two build-derived figures, `$F946` and `$AA72`, are labelled
 (map): they change with every build, appear in no reference document, and are not proposals.
 
 1. *Kernel free space.* `architecture.md` ("ROM Layout") says `CODE` is `$F000-$F61C` with about
@@ -1067,8 +1067,8 @@ and its state fits the 23 free bytes. The pointer, cell and font routines pass. 
 
 Two additions to the DOS ROM, both shipped; neither touches the kernel ROM.
 
-- The `DOS_WARM` hook (question 5), shipped in DOS 1.28: 30 bytes (20 of code and the 10-byte `"/DESK.PRG"` string), plus the 3-byte `STZ MODULE_BANK` that DOS 1.26 already carries on `DOS_WARM` entry. `dos.map` (map) gives `CODE` `$8800-$AA11`
-  (`$2212`) and `DOSJUMP` sits at `$AF00`, so `$AF00 - $AA12 = $04EE` = **1,262 bytes** free.
+- The `DOS_WARM` hook (question 5), shipped in DOS 1.28: 30 bytes (20 of code and the 10-byte `"/DESK.PRG"` string), plus the 3-byte `STZ MODULE_BANK` that DOS 1.26 already carries on `DOS_WARM` entry. `dos.map` (map) gives `CODE` `$8800-$AA72`
+  (`$2273`) and `DOSJUMP` sits at `$AF00`, so `$AF00 - $AA73 = $048D` = **1,165 bytes** free.
 - `FS_CHDIR`, shipped in DOS 1.27, appended to the DOS ABI at `$AF24` (the table ended at `$AF23`): about
   30 bytes (`_DOS_DO_OPEN` less its shell argument parsing). Shipped with it: `mfc.inc` exports
   `DOS_CWD_NAME` and the `DOS_ENTRY` field offsets.
