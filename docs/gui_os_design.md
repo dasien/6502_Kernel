@@ -761,7 +761,8 @@ byte. Every part has a fixed size, so a C program can write a table as structs.
 | `DB_TITLE` | `$20` | string address | the title, on the top row |
 
 A button does not run a routine: the dialog returns which button was clicked (`GUI_DIALOG`: `DLG_R_OK` or
-`DLG_R_CANCEL` in A, carry clear). `GUI_DLG_OPEN` sizes and places the dialog:
+`DLG_R_CANCEL` in A, carry clear). Return stands for OK, or for Cancel when there is no OK button.
+`GUI_DLG_OPEN` sizes and places the dialog:
 
 - *Size from content.* The title row, a blank row, one row per text line, a blank row, the button row
   and a blank row: 5 rows and one for each text line. The title's row and the blank one under it are there
@@ -936,7 +937,7 @@ RAM expansion or swap area, so **drop** desk accessories. `time/time1.s` reads t
 
 | GEOS (`README.md`; the addresses from `inc/geossym.inc`, lines 121-124, and `OS_VARS_LGH` from `inc/const.inc`) | MFC (`architecture.md`) |
 |---|---|
-| `$0400-$5FFF` application RAM (`APP_RAM`) | `$0800-$87FF`, 32 KB, all of it the application's |
+| `$0400-$5FFF` application RAM (`APP_RAM`) | `$0800-$87FF`, 32 KB, the application's but for the font at `$7000-$77FF` while the toolkit is open (question 6) |
 | `$6000` second bitmap, 8,000 bytes (`BACK_SCR_BASE`) | none: the spare font sets are the back store (above) |
 | `$7900` print buffer (`PRINTBASE`) | out of scope (no printing) |
 | `$8000-$84FF` OS variables and disk buffers (`OS_VARS`, `OS_VARS_LGH` = `$0500`) | state in `$0400-$07FF` (1,024 B); the DOS keeps its own state in page 3 and up |
@@ -1228,15 +1229,64 @@ separate record and MFC's FAT16 has no such record. A file with no `"GUI"` at of
 
 ### Entering and leaving the toolkit
 
-The toolkit's entry table is at the start of bank 2, `$B000` (part 1 already puts the GUI's entry there;
-the table of 3-byte `JMP`s is **proposed**). The library's `gui_open` maps bank 2 if the desktop is not
-running, checks the module's identity block (`"MFC"` plus the name, at the end of the window per
-`architecture.md`) and calls the init entry. A **standalone** application (flag bit 2) can therefore be
-started from `]` without the desktop, which is how it is developed. The library restores the previous bank
-when it closes (`MODULE_BANK` reads back what was written, per `Memory.cpp`); under the desktop it does
-not remap, since the desktop did. `mfc.inc` defines no `MODULE_BANK` (`$FE23`), so `libmfcgui` carries
-that equate itself (**proposed**: or `mfc.inc` gains it, with the drift check in
-`tests/scripts/check_io_equates.cmake` covering it).
+The toolkit's entry table is the first bytes of module bank 2: 3-byte `JMP`s from `$B000`, built in slice 6
+(bd_6502kern-wgh). The addresses are the contract, and new entries go at the end. `programs/common/mfc.inc`
+names the slots, every reason code and `MODULE_BANK`; the `gui_abi` test
+(`tests/scripts/check_gui_abi.cmake`) fails if any of them differs from the built module.
+
+| Address | Name | In | Out |
+|---|---|---|---|
+| `$B000` | `GUI_DESKTOP` | none | The desktop itself, as `DESK.PRG` starts it. It does not return |
+| `$B003` | `GUI_OPEN` | none | Carry clear: the plain desktop shows (no menu bar, window or icons), with the pointer on it and the nine bands running. Carry set: `SYSTEM/DESK.FNT` is missing or not a font, and the text screen, the bands and the font sets are as they were |
+| `$B006` | `GUI_CLOSE` | none | The raster interrupt off, the pointer hidden and the mouse released, CP437 in every font set, and the text screen cleared in the default colours with the cursor home |
+| `$B009` | `GUI_DIALOG` | A/X = the address (low/high) of a dialog table (question 3, "Dialogs") in RAM | Carry clear: A = `DLG_R_OK` or `DLG_R_CANCEL`, the button clicked. Return is OK, or Cancel in a dialog with no OK button. Carry set: A = the reason it was refused (`DLG_E_*`), with nothing changed |
+
+| Entry | Registers | Zero page written |
+|---|---|---|
+| `GUI_OPEN` | A, X, Y | `$18-$1D`, `$33-$34` (`RASTER_VEC`), `$3A-$3F` (the DOS, reading the font), `$45-$5A` |
+| `GUI_CLOSE` | A, X, Y | `$1A-$1D`, `$33-$34` |
+| `GUI_DIALOG` | A, X, Y | `$45-$5A`; `$1F` and `$21-$22` (the kernel's pager bytes, which reading a Return clears) |
+
+A program uses it like this. The bank it found matters: from `]` that is 0, but under the desktop it is 2, and
+a program that returns there with 0 mapped returns into RAM.
+
+```
+        LDA MODULE_BANK
+        PHA                     ; the bank it found
+        LDA #2
+        STA MODULE_BANK         ; the toolkit
+        JSR GUI_OPEN
+        BCS @out                ; no font file: still the text screen
+        LDA #<table
+        LDX #>table
+        JSR GUI_DIALOG          ; A = the button
+        JSR GUI_CLOSE
+@out:   PLA
+        STA MODULE_BANK         ; the caller's to restore: bank 2 cannot unmap itself
+```
+
+What a program must keep to:
+
+- **It leaves `$7000-$77FF` alone while the toolkit is open.** The toolkit keeps its font there (`FONT_RAM`),
+  and it is the only part of `$0800-$87FF` that open, dialog and close write. A program loaded at `$0800` has
+  about 26 KB below it.
+- **It leaves the state page, `$0400-$07FF`, alone while the toolkit is open**, and does not expect its own
+  data there to survive: open overwrites it.
+- **Bank 2 stays mapped from open to close**, because the band handler is in it and runs every frame. For the
+  same reason interrupts stay on: the bands, the pointer and the dialog's loop need them.
+- `GUI_DIALOG` is called only between an open that returned carry clear and the close.
+- Open reads a file, so the program has none open when it calls it. It also takes all sixteen font sets,
+  sprite 16 and sprite pattern slot 0, and close does not put a program's own back.
+
+Open and close do not touch `START_NAME` or `GUI_RETURN`. Those are the desktop's: they bring it back, on its
+drawer, when a program it launched ends, by RTS or by `JMP DOS_WARM`. STOP while the toolkit is open lands in a
+readable monitor, as it does from the desktop, because open shows the pointer before it installs the band
+handler.
+
+The library's `gui_open` (**proposed**) wraps this: it maps bank 2, checks the module's identity block
+(`"MFC"` plus the name, at the end of the window per `architecture.md`) and calls `GUI_OPEN`; its `gui_close`
+calls `GUI_CLOSE` and restores the bank it found. A **standalone** application (flag bit 2) can therefore be
+started from `]` without the desktop, which is how it is developed.
 
 ### A minimal "hello window"
 

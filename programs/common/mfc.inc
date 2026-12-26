@@ -5,9 +5,11 @@
 ; carried its own copy of these equates, 189 lines across ten files, and a
 ; register that moved had to be corrected in every one of them.
 ;
-; Three things live here:
+; Four things live here:
 ;   - the kernel ABI jump table at $FF00 (src/kernel/kernel.asm, JUMPS segment)
 ;   - the DOS ABI jump table at $AF00  (src/kernel/dos/dos.asm, DOSJUMP segment)
+;   - the GUI toolkit's entry table at $B000, module bank 2 (src/kernel/gui/gui.asm),
+;     and its reason codes
 ;   - the I/O registers a .PRG drives directly
 ;
 ; The I/O page is also described in src/kernel/kernel_vars.inc, for the ROM
@@ -95,6 +97,37 @@ DIR_NAME           = $00        ; 11 bytes: 8.3 name, space padded
 DIR_ATTR           = $0B        ; attribute byte
 DIR_SIZE           = $1C        ; 4 bytes: file size, little-endian
 ATTR_DIRECTORY     = $10        ; DIR_ATTR bit: a drawer
+
+; ---- the GUI toolkit, $B000-$B00B in module bank 2 -------------------------
+; Map bank 2 first (read MODULE_BANK, keep it, write 2), and write back what was
+; there after GUI_CLOSE. docs/gui_os_design.md, Question 6, "Entering and leaving
+; the toolkit", says what each entry takes, returns and uses. A program must leave
+; $7000-$77FF (the font) and $0400-$07FF (the toolkit's state) alone while it is open.
+; tests/scripts/check_gui_abi.cmake holds every value here to the built module.
+GUI_DESKTOP        = $B000      ; the desktop itself (DESK.PRG); does not return
+GUI_OPEN           = $B003      ; show the plain desktop and pointer. C set = no font file
+GUI_CLOSE          = $B006      ; back to a cleared text screen
+GUI_DIALOG         = $B009      ; A/X = dialog table -> A = DLG_R_*; C set + A = DLG_E_*
+
+; What GUI_DIALOG returns in A: the button (carry clear),
+DLG_R_OK           = 1
+DLG_R_CANCEL       = 2
+; or why it refused the table (carry set).
+DLG_E_TALL         = $20        ; more rows than its width allows
+DLG_E_NOBUTTON     = $21        ; no OK and no Cancel button
+DLG_E_COMMAND      = $22        ; an unknown command byte
+DLG_E_NOEND        = $23        ; no 0 byte ends the table
+DLG_E_WIDE         = $24        ; wider than 80 columns
+DLG_E_OPEN         = $25        ; a dialog is already open
+; Why a menu table is refused.
+MENU_E_TITLES      = $10        ; too many titles in a bar
+MENU_E_BAR_WIDE    = $11        ; a bar's titles take more than 80 cells
+MENU_E_DROP_SIZE   = $12        ; a drop-down with no items, or wider than 80 cells
+MENU_E_ITEMS       = $13        ; too many items in a drop-down
+MENU_E_ORIENT      = $14        ; the wrong orientation bit for a bar or a drop-down
+
+; The bank-select register for $B000-$EFFF. Reads back what was written.
+MODULE_BANK        = $FE23
 
 ; ---- PIA -------------------------------------------------------------------
 ; Which control keys are held RIGHT NOW. Distinct from the keystroke buffer at
