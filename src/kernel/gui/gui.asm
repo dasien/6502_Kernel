@@ -349,7 +349,7 @@ DLG_PREV         = $04C0        ; 16 B: BAND_SET as it was before the open
 DLG_BTNX         = $04D0        ; 2  the buttons' cells (8x1 cells from here), index 0 OK, 1 Cancel
 DLG_BTNY         = $04D2        ; 2
 DLG_BTNH         = $04D4        ; 2  non-zero: the table had that button
-DLG_RESULT       = $04D6        ; the Dialog item's result: what GUI_DEMO_DIALOG got (DLG_R_*)
+DLG_RESULT       = $04D6        ; the Dialog item's result: what GUI_DEMO_DIALOG got (DLG_R_* or DLG_E_*)
 DLG_LAST         = $04D6        ; (the last byte of the block)
 DLG_BUF          = $0600        ; 128 B: the band copy's bounce buffer
 DLG_BUF_SIZE     = 128
@@ -1966,8 +1966,8 @@ GUI_LAUNCH:
 
 ; ================================================================
 ; Dialogs: a table interpreter over the spare-font-set overlay (docs/gui_os_design.md,
-; Question 3, "Back screen and RecoverRectangle"). No GEOS code: the table layout
-; follows _DoDlgBox (dlgbox1a.s) as a convention, the code is new.
+; Question 3, "Back screen and RecoverRectangle"). No GEOS code: the tables hold content
+; only and the layout is MFC's own (see "dialog tables" above); the code is new.
 ;
 ; Opening: each band the dialog's cells touch is copied into a spare font set (the k-th
 ; touched band into set 9 + k) through DLG_BUF, all but the glyphs under the dialog,
@@ -3374,7 +3374,8 @@ WIN_LABEL:
 @end:   STZ WIN_STR,X
         RTS
 
-; WIN_WIDTH - WIN_W = WIN_STR's width in pixels (GUI_STR_WIDTH).
+; WIN_WIDTH - WIN_W = WIN_STR's width in pixels (GUI_STR_WIDTH). Overwrites TXT_PTR (it
+; points it at WIN_STR) and TXT_ROWP (GUI_STR_WIDTH's STR_W); no other zero page changes.
 WIN_WIDTH:
         LDA #<WIN_STR
         STA TXT_PTR
