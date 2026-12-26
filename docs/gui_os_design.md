@@ -733,15 +733,15 @@ bottom, left, right` words are gone. The toolkit lays a menu out as follows:
   page.) The author sees the refusal the first time the program runs.
 
 Each refusal has a code of its own (ruling 157), named in `gui.asm` and distinct from the dialogs' codes
-below and the dialog results `DLG_R_OK` (1) and `DLG_R_CANCEL` (2):
+below and the dialog results `DLG_R_OK` (1, `GUI_OK` in C) and `DLG_R_CANCEL` (2, `GUI_CANCEL`):
 
-| Name | Value | Returned by | Meaning |
-|---|---|---|---|
-| `MENU_E_TITLES` | `$10` | `GUI_MENUBAR` | too many titles: more than 15 |
-| `MENU_E_BAR_WIDE` | `$11` | `GUI_MENUBAR` | bar too wide: the title slots total more than 80 cells |
-| `MENU_E_DROP_SIZE` | `$12` | `GUI_OPEN_MENU` | drop-down empty (no items) or too wide (more than 80 cells) |
-| `MENU_E_ITEMS` | `$13` | `GUI_OPEN_MENU` | too many items: more than 20 |
-| `MENU_E_ORIENT` | `$14` | both | wrong orientation: a bar that is not `HORIZONTAL`, or a drop-down that is not `VERTICAL` |
+| Name | C name (`mfcgui.h`) | Value | Returned by | Meaning |
+|---|---|---|---|---|
+| `MENU_E_TITLES` | `GUI_E_TITLES` | `$10` | `GUI_MENUBAR` | too many titles: more than 15 |
+| `MENU_E_BAR_WIDE` | `GUI_E_BAR_WIDE` | `$11` | `GUI_MENUBAR` | bar too wide: the title slots total more than 80 cells |
+| `MENU_E_DROP_SIZE` | `GUI_E_DROP_SIZE` | `$12` | `GUI_OPEN_MENU` | drop-down empty (no items) or too wide (more than 80 cells) |
+| `MENU_E_ITEMS` | `GUI_E_ITEMS` | `$13` | `GUI_OPEN_MENU` | too many items: more than 20 |
+| `MENU_E_ORIENT` | `GUI_E_ORIENT` | `$14` | both | wrong orientation: a bar that is not `HORIZONTAL`, or a drop-down that is not `VERTICAL` |
 
 **Dialogs.** A dialog table is a 3-byte header, then 3-byte commands with **no coordinates**, then a `0`
 byte. Every part has a fixed size, so a C program can write a table as structs.
@@ -790,14 +790,14 @@ Each refusal has its own code here too (ruling 157), named in `gui.asm`. `GUI_DL
 both return them. A table with more than one fault gets the first of: already open; the first bad command
 or the missing end; no button; too wide; too tall.
 
-| Name | Value | Meaning |
-|---|---|---|
-| `DLG_E_TALL` | `$20` | too tall for its width: more than 17, 12 or 9 rows |
-| `DLG_E_NOBUTTON` | `$21` | no button: neither `DB_OK` nor `DB_CANCEL` |
-| `DLG_E_COMMAND` | `$22` | an unknown command byte |
-| `DLG_E_NOEND` | `$23` | no end byte: no `0` within the table's first 256 bytes |
-| `DLG_E_WIDE` | `$24` | wider than 80 columns |
-| `DLG_E_OPEN` | `$25` | a dialog is already open |
+| Name | C name (`mfcgui.h`) | Value | Meaning |
+|---|---|---|---|
+| `DLG_E_TALL` | `GUI_E_TALL` | `$20` | too tall for its width: more than 17, 12 or 9 rows |
+| `DLG_E_NOBUTTON` | `GUI_E_NOBUTTON` | `$21` | no button: neither `DB_OK` nor `DB_CANCEL` |
+| `DLG_E_COMMAND` | `GUI_E_COMMAND` | `$22` | an unknown command byte |
+| `DLG_E_NOEND` | `GUI_E_NOEND` | `$23` | no end byte: no `0` within the table's first 256 bytes |
+| `DLG_E_WIDE` | `GUI_E_WIDE` | `$24` | wider than 80 columns |
+| `DLG_E_OPEN` | `GUI_E_OPEN` | `$25` | a dialog is already open |
 
 Later controls (a text field, a list, a user routine) join as more commands that take part in the same
 row layout. None of them carries coordinates.
@@ -1075,7 +1075,7 @@ Two additions to the DOS ROM, both shipped; neither touches the kernel ROM.
   30 bytes (`_DOS_DO_OPEN` less its shell argument parsing). Shipped with it: `mfc.inc` exports
   `DOS_CWD_NAME` and the `DOS_ENTRY` field offsets.
 
-Both together are under 4% of the DOS free space.
+Both together are 63 of the 1,165 bytes of DOS free space, about 5.4%.
 
 ## Question 5: Filesystem integration
 
@@ -1201,8 +1201,9 @@ a format the DOS cannot read back, so a disk edited on the desktop mounts on the
 
 - *The header* is data in the file. The desktop reads it, without running the program, to draw the icon
   and decide how to launch it.
-- *The library*, `libmfcgui`, is the application-side call layer: a C wrapper for each toolkit entry,
-  built on the pattern of `libmfcglue` (`docs/cc65_to_prg.md`).
+- *The library*, `libmfcgui`, is the application-side call layer: C wrappers to open the toolkit, show a
+  dialog and close it (`programs/common/mfcgui.h`), built on the pattern of `libmfcglue`
+  (`docs/cc65_to_prg.md`).
 
 Rejected: **a header alone**, because every application would hand-write the call sequence into bank 2;
 **a library alone**, because the desktop could not show an icon or tell a GUI program from a text one
@@ -1239,7 +1240,8 @@ separate record and MFC's FAT16 has no such record. A file with no `"GUI"` at of
 The toolkit's entry table is the first bytes of module bank 2: 3-byte `JMP`s from `$B000`, built in slice 6
 (bd_6502kern-wgh). The addresses are the contract, and new entries go at the end. `programs/common/mfc.inc`
 names the slots, every reason code and `MODULE_BANK`; the `gui_abi` test
-(`tests/scripts/check_gui_abi.cmake`) fails if any of them differs from the built module.
+(`tests/scripts/check_gui_abi.cmake`) fails if any of them differs from the built module, or if a code's
+C name in `programs/common/mfcgui.h` differs from `mfc.inc`.
 
 | Address | Name | In | Out |
 |---|---|---|---|
@@ -1275,10 +1277,14 @@ a program that returns there with 0 mapped returns into RAM.
 What a program must keep to:
 
 - **It leaves `$7000-$77FF` alone while the toolkit is open.** The toolkit keeps its font there (`FONT_RAM`),
-  and it is the only part of `$0800-$87FF` that open, dialog and close write. A program loaded at `$0800` has
-  about 26 KB below it.
-- **It leaves the state page, `$0400-$07FF`, alone while the toolkit is open**, and does not expect its own
-  data there to survive: open overwrites it.
+  and it is the only part of `$0800-$87FF` that open, dialog and close write. A GUI program therefore has
+  **26 KB, `$0800-$6FFF`** (26,624 bytes), for its header, code, data and BSS. The shared linker config,
+  `programs/common/gui/mfcgui.cfg`, ends `MAIN` at `$6FFF`, so a program that passes it fails to link
+  instead of having its end overwritten by the font when it opens the toolkit.
+- **`$0400-$07FF` belongs to the toolkit while it is open**, so the program must not use that page, and
+  does not expect its own data there to survive: open overwrites it.
+- **It calls close (`gui_close`) before it exits.** Otherwise the bands and the raster handler are left
+  running.
 - **Bank 2 stays mapped from open to close**, because the band handler is in it and runs every frame. For the
   same reason interrupts stay on: the bands, the pointer and the dialog's loop need them.
 - `GUI_DIALOG` is called only between an open that returned carry clear and the close.
@@ -1290,52 +1296,58 @@ drawer, when a program it launched ends, by RTS or by `JMP DOS_WARM`. STOP while
 readable monitor, as it does from the desktop, because open shows the pointer before it installs the band
 handler.
 
-The library's `gui_open` (**proposed**) wraps this: it maps bank 2, checks the module's identity block
-(`"MFC"` plus the name, at the end of the window per `architecture.md`) and calls `GUI_OPEN`; its `gui_close`
-calls `GUI_CLOSE` and restores the bank it found. A **standalone** application (flag bit 2) can therefore be
-started from `]` without the desktop, which is how it is developed.
+The library's `gui_open` wraps this: it maps bank 2, checks the module's identity block at `$EFF0`
+(`"MFC"` plus the name) and calls `GUI_OPEN`. It returns 0, or non-zero when there is no GUI ROM or no
+font, with `MODULE_BANK` as it was. Its `gui_close` calls `GUI_CLOSE` and restores the bank it found, and is
+called only after a `gui_open` that returned 0. `gui_dialog` returns the button clicked, `GUI_OK` or
+`GUI_CANCEL`, or the `GUI_E_*` reason the table was refused; a button runs no routine. A **standalone**
+application (flag bit 2) can therefore be started from `]` without the desktop, which is how it is
+developed.
 
 ### A minimal "hello window"
 
 A dialog described as a data table, the shape of GEOS's `DoDlgBox` description but with no coordinates:
 the program says what the dialog contains, and the toolkit sizes, centres and lays it out (question 3,
-"Menus and dialog boxes as data tables"). The `gui_*` and `GUI_*` names are **proposed** and not final.
+"Menus and dialog boxes as data tables"). This is `programs/hello/hello.c`, which builds `HELLO.PRG`:
 
 ```c
-/* hello.c: a window with a line of text and an OK button. cc65, linked with libmfcgui. */
 #include "mfcgui.h"
-
-static void on_ok(void) { gui_quit(); }          /* leave the event loop */
 
 static const GuiDialog hello = {
     GUI_CENTRE,                          /* or GUI_AT(column, row) */
     {
-        GUI_TITLE ("Hello"),             /* the title row */
-        GUI_TEXT  ("Hello, window"),     /* one line, under the title */
-        GUI_BUTTON(GUI_OK, on_ok),       /* the button row, centred */
+        GUI_TITLE("Hello"),              /* the title row */
+        GUI_TEXT("Hello, window"),       /* one line, under the title */
+        GUI_BUTTON(GUI_OK),              /* the button row, centred */
         GUI_END
     }
 };
 
-void main(void) {
-    if (gui_open() != 0) return;   /* no GUI ROM */
-    gui_dialog(&hello);            /* draws it, saves what is under it, runs the loop */
-    gui_close();                   /* restore the screen, restore the bank if we mapped it */
+void main(void)
+{
+    if (gui_open() != 0) return;         /* no GUI ROM, or no font */
+    gui_dialog(&hello);                  /* returns the button clicked */
+    gui_close();                         /* text screen, and the bank as found */
 }
 ```
 
-and the header it ships under (`hello_hdr.s`, linked first; `mkprg` adds the load address):
+and the header it ships under, `programs/hello/hello_hdr.s` (`mkprg` adds the load address, which makes the
+first 96 bytes of the file):
 
 ```
-        .segment "GUIHDR"                ; first in the image (hello.cfg, below)
-        .import __STARTUP_RUN__          ; crt0's entry: STARTUP is define = yes
+.import __STARTUP_RUN__                 ; crt0's entry
+
+.segment "GUIHDR"
         jmp     __STARTUP_RUN__
-        .byte   "GUI", 1, %00000100      ; magic, version, flags: standalone
-        .byte   2, 2                     ; icon: 2 x 2 cells
-        .byte   $0F, $0F, $0F, $0F       ; attributes
-        .res    64                       ; icon glyphs (art)
-        .byte   "HELLO", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
-        ; the STARTUP segment (cc65's crt0) follows
+        .byte   "GUI", 1, %00000100     ; magic, version, flags: standalone
+        .byte   2, 2                    ; icon: 2 x 2 cells
+        .byte   $0F, $0F, $0F, $0F      ; attributes
+        ; The icon, a window saying "Hi": four 8x16 cells, row-major.
+        .byte   $00,$00,$00,$00,$7F,$7F,$7F,$7F,$7F,$40,$40,$40,$40,$40,$40,$59
+        .byte   $00,$00,$00,$00,$FE,$FE,$FE,$FE,$FE,$02,$02,$02,$02,$02,$02,$9A
+        .byte   $59,$59,$59,$5F,$5F,$59,$59,$59,$40,$40,$40,$7F,$00,$00,$00,$00
+        .byte   $82,$9A,$9A,$9A,$9A,$9A,$9A,$9A,$02,$02,$02,$FE,$00,$00,$00,$00
+        .byte   "HELLO", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0    ; display name, 16
 ```
 
 ![The hello window, centred (mockup drawn before the 2026-12-13 revision, at 26 cells by 7 rows)](images/gui/4-hello-window.png)
@@ -1346,14 +1358,14 @@ blank row, the button row and a blank row make 6 rows. The width is the wider of
 Everything lands on the grid (question 1) because the toolkit, not the program, chose it. The mockup
 shows the same parts at an earlier, hand-picked size.
 
-The build is a catalog entry (`programs/catalog.txt`: `sources`, `config`, `program`), with the
-standard `$0800` start and the C stack at `$8700`, but it **needs its own `.cfg`**. The header has
-to be the first bytes of the image, and the standard configs (`programs/edit/edit.cfg` and the
-rest, based on cc65's `none.cfg`) start `MAIN` with the `STARTUP` segment, where crt0 puts its
-entry. `hello.cfg` adds a `GUIHDR` segment ahead of it (`GUIHDR: load = MAIN, type = ro;` as the
-first line of `SEGMENTS`) and marks `STARTUP` `define = yes`, so the header's `JMP` can name
-`__STARTUP_RUN__`, crt0's entry. Every GUI application shares that `.cfg`, so `libmfcgui` ships it. Slice 6 builds
-this program.
+The build is a catalog entry (`programs/catalog.txt`: `sources`, `config`, `include`, `program`), with the
+standard `$0800` start and the C stack at `$8700`, but with **the GUI `.cfg`**,
+`programs/common/gui/mfcgui.cfg`, which `libmfcgui` ships and every GUI application shares. The header has
+to be the first bytes of the image, and the standard configs (`programs/edit/edit.cfg` and the rest, based
+on cc65's `none.cfg`) start `MAIN` with the `STARTUP` segment, where crt0 puts its entry. The GUI config
+puts a `GUIHDR` segment ahead of it and marks `STARTUP` `define = yes`, so the header's `JMP` can name
+`__STARTUP_RUN__`, crt0's entry. It also ends `MAIN` at `$6FFF`, for the 26 KB limit above.
+`cc65_to_prg.md`, "Writing a GUI program", is the how-to.
 
 ## Question 7: Phasing
 
@@ -1368,7 +1380,7 @@ ROM. Slice 0 is the measurement part 1 asked for, and its code does not merge.
 | 3 | **Dialog box** | An OK/Cancel dialog from a data table, drawn over the desktop and removed with the screen intact (the spare-font-set overlay, measured against slice 0) | module about 1.4 KB |
 | 4 | **Desktop lists a directory** | A window shows the disk's files and drawers as icons with names. Opening a drawer shows its files, and quitting restores the previous drawer | module about 2.5 KB; `FS_CHDIR` (DOS) about 30 B; `K_DEC_STR` 51 B |
 | 5 | **Launch and return** | Double-click a `.PRG`: the screen goes to text, the program runs, and quitting brings the desktop back | loader about 40 B plus teardown, and the 3 B `STZ GUI_RETURN` on quit and on cold start; `GUI_RETURN`, the NMI additions and the RESET line (kernel 18 B); the DOS hook 30 B (after the `STZ MODULE_BANK` that `DOS_WARM` now does on entry, DOS 1.26, so both paths return with the window unmapped) |
-| 6 | **Application model** | First, DESK moves to content-only menu and dialog tables, with the toolkit computing layout and refusing tables over its limits (question 3). Then `HELLO.PRG` with the GUI header shows its icon on the desktop and opens its dialog, from the desktop and standalone | layout routines about 600 B (**estimate**), less the geometry they replace; `libmfcgui` about 400 lines of C and assembly; the entry table |
+| 6 | **Application model** | First, DESK moves to content-only menu and dialog tables, with the toolkit computing layout and refusing tables over its limits (question 3). Then `HELLO.PRG` with the GUI header shows its icon on the desktop and opens its dialog, from the desktop and standalone. **Shipped:** the content-only tables, the entry table at `$B000`, the header's icon and name in the directory window, `libmfcgui` (`gui_open`, `gui_close`, `gui_dialog`; no menus from a program yet) with its linker config and 26 KB limit, and `HELLO.PRG` | layout routines about 600 B (**estimate**), less the geometry they replace; `libmfcgui` about 400 lines of C and assembly (**estimate**); the entry table |
 | 7 | **Processes** | The desktop shows a clock and a blinking caret from the timer table | about 300 B (adapted from `process1.s`, `process2.s`) |
 
 Slices 0 to 2 are the minimum that shows a GUI. The kernel set is **one set**: the brief says a promoted

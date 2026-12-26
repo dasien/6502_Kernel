@@ -52,6 +52,14 @@ program = DESK.PRG -> DESK.PRG
 data    = DESK.FNT -> SYSTEM/DESK.FNT
 desc    = the desktop: a 21-byte stub that maps the GUI ROM (module bank 2); DESK.FNT is its proportional font
 
+[hello]
+dir     = programs/hello
+sources = hello.c hello_hdr.s
+config  = ../common/gui/mfcgui.cfg
+include = ../common
+program = HELLO.PRG -> HELLO.PRG
+desc    = the GUI sample: an icon on the desktop and a dialog, from there or the prompt
+
 [edit]
 dir     = programs/edit
 sources = edit.c

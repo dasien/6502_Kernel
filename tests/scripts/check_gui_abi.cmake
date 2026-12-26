@@ -6,12 +6,14 @@
 #     linker's label file, gui.lbl), and no two slots share an address;
 #   - each reason code (DLG_R_*, DLG_E_*, MENU_E_*): the same names in gui.asm and mfc.inc,
 #     with the same values;
+#   - each reason code again in C: programs/common/mfcgui.h names every one (GUI_OK and
+#     GUI_CANCEL for DLG_R_*, GUI_E_* for DLG_E_* and MENU_E_*), with mfc.inc's value;
 #   - MODULE_BANK: the same address as in kernel_vars.inc.
 
 # As in check_io_equates.cmake: `cmake -P` starts with no policies set.
 cmake_minimum_required(VERSION 3.20)
 
-foreach(_var MFC_INC GUI_ASM KERNEL_VARS GUI_ROM GUI_LBL)
+foreach(_var MFC_INC MFCGUI_H GUI_ASM KERNEL_VARS GUI_ROM GUI_LBL)
     if(NOT ${_var})
         message(FATAL_ERROR "${_var} must be specified")
     endif()
@@ -131,6 +133,41 @@ foreach(_n IN LISTS _mi)
     endif()
 endforeach()
 
+# ---- the C names ----
+file(STRINGS "${MFCGUI_H}" _lines REGEX "^#define[ \t]+GUI_(OK|CANCEL|E_[A-Z_]+)[ \t]")
+set(_named "")
+foreach(_line IN LISTS _lines)
+    if(NOT _line MATCHES "^#define[ \t]+(GUI_[A-Z_]+)[ \t]+(0x[0-9A-Fa-f]+|[0-9]+)([ \t]|$)")
+        list(APPEND _bad "mfcgui.h: not a plain number: ${_line}")
+        continue()
+    endif()
+    set(_c "${CMAKE_MATCH_1}")
+    math(EXPR _v "${CMAKE_MATCH_2}")
+    if(_c MATCHES "^GUI_E_(.+)$")
+        set(_n "DLG_E_${CMAKE_MATCH_1}")
+        if(NOT DEFINED MI_${_n})
+            set(_n "MENU_E_${CMAKE_MATCH_1}")
+        endif()
+    else()
+        string(REPLACE "GUI_" "DLG_R_" _n "${_c}")
+    endif()
+    hex(${_v} 2 _h)
+    if(NOT DEFINED MI_${_n})
+        list(APPEND _bad "${_c}: in mfcgui.h, with no code of that name in mfc.inc")
+        continue()
+    endif()
+    list(APPEND _named "${_n}")
+    if(NOT _v EQUAL MI_${_n})
+        hex(${MI_${_n}} 2 _m)
+        list(APPEND _bad "${_c}: mfcgui.h says ${_h}, mfc.inc says ${_n} = ${_m}")
+    endif()
+endforeach()
+foreach(_n IN LISTS _mi)
+    if(NOT _n IN_LIST _named)
+        list(APPEND _bad "${_n}: in mfc.inc, not named by mfcgui.h")
+    endif()
+endforeach()
+
 # ---- the bank register ----
 if(NOT DEFINED MI_MODULE_BANK OR NOT DEFINED KV_MODULE_BANK)
     list(APPEND _bad "MODULE_BANK: not named by both mfc.inc and kernel_vars.inc")
@@ -144,4 +181,4 @@ if(_bad)
     string(REPLACE ";" "\n  " _report "${_bad}")
     message(FATAL_ERROR "mfc.inc disagrees with the GUI toolkit it describes:\n  ${_report}")
 endif()
-message(STATUS "GUI toolkit: 4 slots, ${_count} reason codes and MODULE_BANK agree")
+message(STATUS "GUI toolkit: 4 slots, ${_count} reason codes (asm and C) and MODULE_BANK agree")

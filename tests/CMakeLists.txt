@@ -1129,6 +1129,7 @@ target_compile_definitions(gui_desk_tests PRIVATE
     ${MFC_DOS_DEFINITIONS}
     DESK_PRG_PATH="${CMAKE_BINARY_DIR}/programs/desk/desk/DESK.PRG"
     DESK_FNT_PATH="${CMAKE_SOURCE_DIR}/programs/desk/DESK.FNT"
+    HELLO_PRG_PATH="${CMAKE_BINARY_DIR}/programs/hello/hello/HELLO.PRG"
     GUI_ROM_PATH="${CMAKE_BINARY_DIR}/kernel/gui.rom"
     GUI_LBL_PATH="${CMAKE_BINARY_DIR}/kernel/gui.lbl")
 
@@ -1204,10 +1205,12 @@ add_test(NAME io_equates_agree
     -P ${CMAKE_SOURCE_DIR}/tests/scripts/check_io_equates.cmake)
 
 # Drift guard: the GUI toolkit's entry table and reason codes, as programs see them in
-# mfc.inc, against the built module.
+# mfc.inc, against the built module; and the reason codes' C names in mfcgui.h against
+# mfc.inc.
 add_test(NAME gui_abi
     COMMAND ${CMAKE_COMMAND}
     -DMFC_INC=${CMAKE_SOURCE_DIR}/programs/common/mfc.inc
+    -DMFCGUI_H=${CMAKE_SOURCE_DIR}/programs/common/mfcgui.h
     -DGUI_ASM=${CMAKE_SOURCE_DIR}/src/kernel/gui/gui.asm
     -DKERNEL_VARS=${CMAKE_SOURCE_DIR}/src/kernel/kernel_vars.inc
     -DGUI_ROM=${CMAKE_BINARY_DIR}/kernel/gui.rom

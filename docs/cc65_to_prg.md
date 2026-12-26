@@ -210,6 +210,75 @@ A heap is needed only if the program calls `malloc`. Neither current port does. 
 uses fixed arrays, and Scott Adams links its data in, as described below, so no heap
 is configured.
 
+## Writing a GUI program
+
+A GUI program is a `.PRG` with a GUI header, linked with `libmfcgui`: the desktop shows its icon and
+name, and it can open dialogs, started from the desktop or from the `]` prompt. `programs/hello` is the
+whole of a small one, `HELLO.PRG`. `docs/gui_os_design.md`, question 6, has the design.
+
+Two rules:
+
+- **Call `gui_close` before the program exits.** Otherwise the bands and the raster handler are left
+  running.
+- **`$0400-$07FF` belongs to the toolkit while it is open**, so the program must not use that page.
+
+### The header
+
+A second source file, such as `hello_hdr.s`, holds a `GUIHDR` segment. With the two-byte load address
+`mkprg` adds, it is the first 96 bytes of the file:
+
+```
+.import __STARTUP_RUN__                 ; crt0's entry
+.segment "GUIHDR"
+        jmp     __STARTUP_RUN__
+        .byte   "GUI", 1, %00000100     ; magic, version, flags: standalone
+        .byte   2, 2                    ; icon: 2 x 2 cells
+        .byte   $0F, $0F, $0F, $0F      ; attributes, one a cell
+        .res    64                      ; icon glyphs: four 8x16 cells, row-major
+        .byte   "HELLO", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0    ; display name, 16 bytes
+```
+
+### The linker config
+
+Use the shared `programs/common/gui/mfcgui.cfg` rather than a `.cfg` of the program's own. It puts the
+header ahead of the cc65 start-up code, keeps the C stack at `$8700` and ends `MAIN` at `$6FFF`. The
+catalog entry:
+
+```
+[hello]
+dir     = programs/hello
+sources = hello.c hello_hdr.s
+config  = ../common/gui/mfcgui.cfg
+include = ../common
+program = HELLO.PRG -> HELLO.PRG
+```
+
+### The calls
+
+`#include "mfcgui.h"`. Every program links `libmfcgui.lib`, and one that names none of these links none
+of it.
+
+| Call | Does |
+|---|---|
+| `gui_open()` | maps the toolkit (bank 2) and shows the plain desktop and pointer. Returns 0, or non-zero when there is no GUI ROM or no `SYSTEM/DESK.FNT`, with `MODULE_BANK` as it was. Have no file open |
+| `gui_dialog(&table)` | shows a dialog and waits. Returns `GUI_OK` or `GUI_CANCEL`, or a `GUI_E_*` reason it was refused |
+| `gui_close()` | a cleared text screen, and `MODULE_BANK` as `gui_open` found it. Only after a `gui_open` that returned 0 |
+
+A dialog is a constant table of content, with no coordinates but the optional one in `GUI_AT`:
+
+```c
+static const GuiDialog hello = {
+    GUI_CENTRE,                 /* or GUI_AT(column, row) */
+    { GUI_TITLE("Hello"), GUI_TEXT("Hello, window"), GUI_BUTTON(GUI_OK), GUI_END }
+};
+```
+
+### The 26 KB limit
+
+A GUI program has `$0800-$6FFF`, 26,624 bytes, for its header, code, data and BSS. The toolkit loads
+its font at `$7000` while it is open, so the config ends `MAIN` there and a larger program fails to
+link.
+
 ## Two data patterns
 
 ### Self-contained (chess)
