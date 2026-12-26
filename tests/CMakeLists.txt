@@ -1203,6 +1203,17 @@ add_test(NAME io_equates_agree
     -DDOS_ASM=${CMAKE_SOURCE_DIR}/src/kernel/dos/dos.asm
     -P ${CMAKE_SOURCE_DIR}/tests/scripts/check_io_equates.cmake)
 
+# Drift guard: the GUI toolkit's entry table and reason codes, as programs see them in
+# mfc.inc, against the built module.
+add_test(NAME gui_abi
+    COMMAND ${CMAKE_COMMAND}
+    -DMFC_INC=${CMAKE_SOURCE_DIR}/programs/common/mfc.inc
+    -DGUI_ASM=${CMAKE_SOURCE_DIR}/src/kernel/gui/gui.asm
+    -DKERNEL_VARS=${CMAKE_SOURCE_DIR}/src/kernel/kernel_vars.inc
+    -DGUI_ROM=${CMAKE_BINARY_DIR}/kernel/gui.rom
+    -DGUI_LBL=${CMAKE_BINARY_DIR}/kernel/gui.lbl
+    -P ${CMAKE_SOURCE_DIR}/tests/scripts/check_gui_abi.cmake)
+
 # Drift guard: no two names may claim one I/O register or ABI entry. The name
 # comparison above cannot see two different names landing on one address, which is
 # how the frame counter and the palette both took $FECB on different branches.

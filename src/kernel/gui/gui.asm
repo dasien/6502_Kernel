@@ -1,8 +1,8 @@
 ; ================================================================
 ; gui.asm - the MFC desktop (DESK), as module bank 2
 ; ================================================================
-; Version:      0.8 (slice 6: menus and dialogs from content-only tables, laid out here)
-; Bank:         2 (MODULE_BANK), entry at $B000
+; Version:      0.9 (slice 6: an entry table, so a program can open the toolkit)
+; Bank:         2 (MODULE_BANK), entry table at $B000 (GUI_ENTRY)
 ;
 ; Reached from DESK.PRG (programs/desk), a 21-byte stub that maps bank 2 and jumps to
 ; $B000. A module's window is ROM, so this keeps no writable state in $B000-$EFFF;
@@ -10,6 +10,9 @@
 ; Question 3), and START_NAME is in page 2 ($02F5-$02FD, kernel_vars.inc), where a
 ; program DESK launches cannot overwrite it. It leaves through K_RETURN_MODULE, as
 ; BASIC and FORTH do.
+;
+; A program uses the toolkit through the slots after the desktop's: open, close, dialog
+; (docs/gui_os_design.md, Question 6, "Entering and leaving the toolkit").
 ;
 ; The display is the glyph-tiled framebuffer of Question 1, option A: a 640x400
 ; 1-bit plane held in nine font sets, one per raster band (8 bands of 3 cell rows
@@ -229,7 +232,7 @@ TXT_T            = $58          ;    GUI_GLYPH: the row's bits, high byte
 TXT_R            = $59          ;    GUI_GLYPH: the row's bits, low byte
 TXT_N            = $5A          ;    (free: GUI_GLYPH counts its rows in X)
 MENU_PTR         = $52          ; 2  the menu table being read. Shares PAINT_BAND:
-                                ;   GUI_PAINT_DESKTOP runs only at start-up, never with a
+                                ;   GUI_PAINT_DESKTOP runs only in GUI_OPEN, never with a
                                 ;   menu table in hand (the 22-byte budget has no spare)
 ; The menu checks' scratch, shared with the mapper's and GUI_GLYPH's: a refusal may write
 ; no byte of the state page, and nothing is mapped or drawn while a table is checked.
@@ -409,7 +412,18 @@ WIN_RECSZ        = 16
 
 .segment "CODE"
 
+; ----------------------------------------------------------------
+; GUI_ENTRY - the entry table, the bank's first bytes. The addresses are the contract:
+; programs/common/mfc.inc names them, and the gui_abi test holds the two together. New
+; entries go at the end.
+; ----------------------------------------------------------------
 GUI_ENTRY:
+        JMP GUI_DESKTOP         ; $B000: the desktop (DESK.PRG). Does not return
+        JMP GUI_OPEN            ; $B003: the display, for a program. C set: no font file
+        JMP GUI_CLOSE           ; $B006: back to a cleared text screen
+        JMP GUI_DIALOG          ; $B009: A/X = a dialog table; A = DLG_R_*, or C set and why
+
+GUI_DESKTOP:
         JSR GUI_INIT
 ; The main loop (GEOS's _MainLoop, without processes): consume the flags, drain the
 ; keyboard (keys are not events here, and a lone ESC is never an action), run the
@@ -431,8 +445,9 @@ GUI_CALL_MAIN:
         JMP (VEC_MAIN)
 
 ; ----------------------------------------------------------------
-; GUI_INIT - set up the display once: band table, the desktop painted into the
-; nine font sets, the cell plane, the hardware cursor hidden, and the band handler.
+; GUI_INIT - the desktop's start-up: the drawer to restore on Quit, then the display (the
+; steps GUI_OPEN shares: GUI_SETUP, GUI_PRESENT, GUI_POINTER, GUI_BANDS_ON) with the menu
+; bar and the directory window on it.
 ; ----------------------------------------------------------------
 GUI_INIT:
         LDA GUI_RETURN          ; 2: back from a program DESK launched (either return
@@ -444,12 +459,64 @@ GUI_INIT:
         DEX
         BPL @cwd
 @kept:  STZ GUI_RETURN          ; the flag is spent: a later DOS_WARM lands at ]
+        JSR GUI_SETUP
+        BCC @font
+        JMP GUI_QUIT            ; no font file: nothing was changed but this, so the
+                                ;   ordinary quit puts everything back and lands at ]
+@font:  JSR GUI_PAINT_AROUND    ; the fonts first, while the screen is still text: the
+                                ;   desktop but under the window, which is drawn below
+        LDA #<MENU_TAB
+        LDX #>MENU_TAB
+        JSR GUI_MENUBAR         ; the bar's pixels over the desktop, on row 0
+        JSR GUI_PRESENT
+        JSR GUI_BAR_CELLS       ; the bar's colours over its cells
+        JSR GUI_POINTER         ; the arrow, shown BEFORE the handler exists (ruling 73):
+                                ;   from here a STOP takes the kernel's clearing path
+        JSR GUI_BANDS_ON
+        JMP GUI_DIR_WINDOW      ; the window, drawn over the running bands (font load done:
+                                ;   the listing's FS_DIR_* never meets an open file)
+
+; ----------------------------------------------------------------
+; GUI_OPEN - the toolkit's display for a program: the plain desktop, no menu bar, window or
+; icons, with the pointer shown and the bands running. Entry table slot $B003.
+; Out: C clear = open; C set = SYSTEM/DESK.FNT is missing or not a font, and the text screen,
+; the bands and the font sets are as they were. Clobbers A, X, Y.
+; START_NAME and GUI_RETURN are the desktop's, and are not touched: they bring it back, on
+; its drawer, when a program it launched ends.
+; ----------------------------------------------------------------
+GUI_OPEN:
+        JSR GUI_SETUP
+        BCS @r
+        STZ BAR_N               ; no bar, no icons and no close box for GUI_ON_CLICK to
+        STZ WIN_N               ;   find: the state page may hold anything
+        STZ WIN_FLAGS
+        JSR GUI_PAINT_DESKTOP
+        JSR GUI_PRESENT
+        JSR GUI_POINTER         ; before the handler, as in GUI_INIT
+        JSR GUI_BANDS_ON
+        CLC
+@r:     RTS
+
+; ----------------------------------------------------------------
+; GUI_CLOSE - let the display go: GUI_TEARDOWN, then a cleared text screen in the default
+; colours with the cursor home. Entry table slot $B006. Clobbers A, X, Y. The caller puts
+; MODULE_BANK back: this code cannot unmap the bank it runs in.
+; ----------------------------------------------------------------
+GUI_CLOSE:
+        JSR GUI_TEARDOWN
+        JMP K_CLEAR_SCREEN
+
+; ----------------------------------------------------------------
+; GUI_SETUP - load the font, then set the event, menu, dialog and band state for a display
+; not yet shown, with the desktop pattern current. C set: no font, nothing changed but the
+; state page and zero page.
+; ----------------------------------------------------------------
+GUI_SETUP:
         LDA #$FF
         STA DC_SLOT             ; no press yet
         JSR GUI_LOAD_FONT       ; first, while a failure can still leave cleanly
         BCC @font
-        JMP GUI_QUIT            ; no font file: nothing was changed but this, so the
-                                ;   ordinary quit puts everything back and lands at ]
+        RTS
 @font:  LDA #$80
         STA VREG_CURSOR_HI      ; hide the hardware cursor
         STZ EVT_FLAGS           ; the event layer and menu state, before the IRQ exists
@@ -483,29 +550,28 @@ GUI_INIT:
         BNE @ramp
         LDA #PAT_GREY
         JSR GUI_SETPATTERN
-        JSR GUI_PAINT_AROUND    ; the fonts first, while the screen is still text: the
-                                ;   desktop but under the window, which is drawn below
-        LDA #<MENU_TAB
-        LDX #>MENU_TAB
-        JSR GUI_MENUBAR         ; the bar's pixels over the desktop, on row 0
+        CLC
+        RTS
+
+; GUI_PRESENT - show the painted plane: render from font RAM, set 0 for the top band, and
+; the cell plane in the desktop's colours.
+GUI_PRESENT:
         LDA #kCmdFontRam
         STA VREG_CMD            ; (takes no parameter) render from font RAM
         LDA #0
         JSR GUI_FONT_SET        ; set 0 for the top band
-        JSR GUI_CELLS
-        JSR GUI_BAR_CELLS       ; the bar's colours over its cells
-        JSR GUI_POINTER         ; the arrow, shown BEFORE the handler exists (ruling 73):
-                                ;   from here a STOP takes the kernel's clearing path
+        JMP GUI_CELLS
+
+; GUI_BANDS_ON - start the band split: the first compare line, then the handler.
+GUI_BANDS_ON:
         LDA #1
-        STA BAND_IDX           ; the first interrupt starts band 1, on line 48
+        STA BAND_IDX            ; the first interrupt starts band 1, on line 48
         LDA #48
         STA VREG_RASTER_LO      ; the compare line first,
         STZ VREG_RASTER_HI
         LDA #<GUI_BAND_IRQ
         LDX #>GUI_BAND_IRQ
-        JSR K_RASTER_IRQ        ;   then the handler, which enables the interrupt
-        JMP GUI_DIR_WINDOW      ; the window, drawn over the running bands (font load done:
-                                ;   the listing's FS_DIR_* never meets an open file)
+        JMP K_RASTER_IRQ        ;   then the handler, which enables the interrupt
 
 ; ----------------------------------------------------------------
 ; GUI_POINTER - load the arrow into pattern slot 0, make sprite 16 a bitmap sprite
@@ -1864,7 +1930,7 @@ GUI_QUIT:
         JMP K_RETURN_MODULE     ; unmaps bank 2, clears the screen (which shows the
                                 ;   hardware cursor again), enters DOS_WARM
 
-; GUI_TEARDOWN - the desktop's hold on the machine let go, as Quit and a launch both need.
+; GUI_TEARDOWN - the display's hold on the machine let go, as Quit, a launch and GUI_CLOSE need.
 GUI_TEARDOWN:
         LDA #$00                ; pointer hidden, capture released, PTR_SHOWN clear:
         JSR K_PTR_SHOW          ;   a later program's STOP must not clear its screen
@@ -1991,8 +2057,9 @@ GUI_DEMO_DIALOG:
         RTS
 ; ----------------------------------------------------------------
 ; GUI_DIALOG - open the dialog at table A/X, run its modal loop until a button is
-; clicked (or Return, the default button, OK) and close it. Returns A = DLG_R_OK or
-; DLG_R_CANCEL, carry clear; a refused dialog returns A = its DLG_E_* at once, carry set, no loop. ESC does
+; clicked (or Return: OK, or Cancel in a dialog with no OK button) and close it. Entry
+; table slot $B009. Returns A = DLG_R_OK or DLG_R_CANCEL, carry clear; a refused dialog
+; returns A = its DLG_E_* at once, carry set, no loop. Clobbers X, Y. ESC does
 ; nothing (no key but Return acts). Its own loop in GUI_IDLE's shape, with VEC_MOUSE and VEC_MAIN swapped
 ; for its life: a press anywhere but OK or Cancel does nothing, other keys are drained,
 ; nothing runs per pass. Run from an item's routine, so the menu is already closed.
@@ -2026,10 +2093,13 @@ GUI_DLG_IDLE:
         JSR GUI_CALL_MOUSE
 @keys:  JSR K_GET_KEYSTROKE
         BCC @main
-        CMP #$0D                ; Return: the default button, OK. Every other key
+        CMP #$0D                ; Return: the default button. Every other key
         BNE @keys               ;   (ESC included) is drained and does nothing
         LDA #DLG_R_OK
-        STA DLG_DONE
+        LDX DLG_BTNH
+        BNE @ret
+        LDA #DLG_R_CANCEL       ; no OK button: Cancel is the only one there is
+@ret:   STA DLG_DONE
         BRA @keys
 @main:
         JSR GUI_CALL_MAIN
@@ -3561,6 +3631,7 @@ BAND_LINE_HI:
         .byte   >((I + 1) * 48)
         .endrepeat
 
+.export GUI_DESKTOP, GUI_OPEN, GUI_CLOSE      ; and GUI_DIALOG, below: the entry table's
 .export GUI_IDLE, GUI_GLYPH, GUI_TEXT, GUI_MENUBAR, GUI_LOAD_FONT, MENU_TAB, FILE_MENU, EDIT_MENU, GUI_MAP, GUI_SEEK, GUI_SETPATTERN, GUI_PAINT_DESKTOP, GUI_BAND_IRQ
 .export GUI_OPEN_MENU, GUI_CLOSE_MENU, GUI_INREGION, GUI_PEN_OK, GUI_QUIT, GUI_TEST_ITEM, GUI_NOP
 .export GUI_DIALOG, GUI_DLG_IDLE, GUI_DLG_OPEN, GUI_DLG_CLOSE, GUI_DEMO_DIALOG, DEMO_DLG

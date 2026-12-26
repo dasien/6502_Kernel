@@ -765,6 +765,27 @@ namespace
                 }
             return out;
         }
+
+        // Everything a refusal may not touch: the state page, the 16 font sets, the glyph and
+        // colour planes. Read without running an instruction.
+        std::vector<uint8_t> everything()
+        {
+            std::vector<uint8_t> s;
+            for (uint16_t a = 0x0400; a <= 0x07FF; ++a) s.push_back(peek(a));
+            const std::vector<uint8_t> font = readFont(16);
+            s.insert(s.end(), font.begin(), font.end());
+            const std::vector<uint8_t> cells = planes();
+            s.insert(s.end(), cells.begin() + 9 * 4096, cells.end());
+            return s;
+        }
+        static std::string where(size_t i)
+        {
+            char buf[64];
+            if (i < 0x400) std::snprintf(buf, sizeof buf, "state page $%04X", unsigned(0x400 + i));
+            else if (i < 0x400 + 0x10000) std::snprintf(buf, sizeof buf, "font byte $%04X", unsigned(i - 0x400));
+            else std::snprintf(buf, sizeof buf, "plane byte %zu", i - 0x400 - 0x10000);
+            return buf;
+        }
     };
 
     TEST_F(PointerTest, StartUploadsTheArrowAndShowsSprite16)
@@ -3341,27 +3362,6 @@ namespace
         // The reasons, as docs/gui_os_design.md lists them (Question 3, "Menus").
         static constexpr int kETitles = 0x10, kEBarWide = 0x11, kEDropSize = 0x12, kEItems = 0x13, kEOrient = 0x14;
 
-        // Everything a refusal may not touch: the state page, the 16 font sets, the glyph and
-        // colour planes. Read without running an instruction.
-        std::vector<uint8_t> everything()
-        {
-            std::vector<uint8_t> s;
-            for (uint16_t a = 0x0400; a <= 0x07FF; ++a) s.push_back(peek(a));
-            const std::vector<uint8_t> font = readFont(16);
-            s.insert(s.end(), font.begin(), font.end());
-            const std::vector<uint8_t> cells = planes();
-            s.insert(s.end(), cells.begin() + 9 * 4096, cells.end());
-            return s;
-        }
-        static std::string where(size_t i)
-        {
-            char buf[64];
-            if (i < 0x400) std::snprintf(buf, sizeof buf, "state page $%04X", unsigned(0x400 + i));
-            else if (i < 0x400 + 0x10000) std::snprintf(buf, sizeof buf, "font byte $%04X", unsigned(i - 0x400));
-            else std::snprintf(buf, sizeof buf, "plane byte %zu", i - 0x400 - 0x10000);
-            return buf;
-        }
-
         // Boot, and put something under the bar and the menus that no draw or save would leave.
         void bootRefusals()
         {
@@ -3797,6 +3797,28 @@ namespace
             EXPECT_EQ(std::count(seen.begin(), seen.end(), w.second), 0) << w.first << " is not distinct";
             seen.push_back(w.second);
         }
+    }
+
+    // bd_6502kern-wgh, criterion 14: Return is the default button, and in a dialog with no OK
+    // button that is Cancel. (With both, DialogTest.ReturnActsAsOkAndRestoresTheScreen.)
+    TEST_F(DialogTableTest, ReturnInACancelOnlyDialogReturnsCancel)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootDialog());
+        pokeDialog({{{kText, "Only one way out"}, {kCancel, ""}}});
+        runToIdle();
+        const std::vector<uint8_t> before = planes();
+        ASSERT_NO_FATAL_FAILURE(start());
+        runFrames(2);
+        ASSERT_NE(peek(DLG_OPEN), 0);
+        box_.getPia()->addKeypress(0x0D);
+        auto *cpu = box_.getCpu();
+        for (const long end = frames_ + 5; frames_ < end && cpu->reg.PC != idle_;) tick();
+        ASSERT_FALSE(box_.getPia()->hasKeypress()) << "the dialog never read Return";
+        ASSERT_EQ(cpu->reg.PC, idle_) << "Return did not close the dialog";
+        EXPECT_EQ(cpu->reg.A, kRCancel) << "Return in a dialog with no OK button";
+        EXPECT_EQ(cpu->reg.P & 0x01, 0) << "carry set, though Return closed it";
+        EXPECT_EQ(peek(DLG_OPEN), 0);
+        EXPECT_EQ(planes(), before);
     }
 
     // Criterion 4: the 160x112 drop and its close, each under 100 ms (400,000 cycles at 4 MHz),
@@ -5223,5 +5245,507 @@ namespace
         ASSERT_NO_FATAL_FAILURE(startDesk("/DESK\r"));
         EXPECT_EQ(startName(), "TOOLS");
         EXPECT_EQ(peek(GUI_RETURN), 0);
+    }
+
+    // ---- the toolkit opened by a program ----------------------------------------------
+    // GUI slice 6, bd_6502kern-wgh: the entry table at $B000 (docs/gui_os_design.md, Question 6,
+    // "Entering and leaving the toolkit"). The program under test is assembled here by hand; it
+    // is a .PRG on the disk, run from ] or by a double-click, and reaches the module only
+    // through the table's addresses.
+    class ToolkitTest : public LaunchTest
+    {
+    protected:
+        using DialogTest::kText;            // the command, not WindowTest's icon kind
+        static constexpr uint16_t kOpenSlot = 0xB003, kCloseSlot = 0xB006, kDialogSlot = 0xB009;
+        static constexpr uint16_t kOrg = 0x0800, kTables = 0x0900, kBodyEnd = 0x0A00;
+        // The program's results: kGo is the test's (see `hold`), the rest are its own.
+        static constexpr uint16_t kGo = 0x0A00, kOpenP = 0x0A01, kResults = 0x0A02, kResultsEnd = 0x0A20;
+        static constexpr uint16_t RASTER_VEC = 0x33, VEC_MOUSE = 0x043A, EVT_X = 0x0432;
+
+        // The program: map bank 2, keeping the bank it found; open; show each dialog; close;
+        // map the bank it found; mark kMark; exit. It waits at hold[k], before dialog k (and at
+        // the last, before the close), until kGo is over k. An open that fails goes straight
+        // to `closed`, as a program with no display would.
+        struct Program
+        {
+            std::vector<uint8_t> body;
+            uint16_t open = 0, opened = 0, closed = 0, exit = 0;    // the JSR; after it; after close; the last instruction
+            std::vector<uint16_t> hold, call, back;                 // per dialog: the wait, the JSR, after it
+        };
+        static Program program(const std::vector<Dialog> &dialogs, bool rts)
+        {
+            Program p;
+            auto &b = p.body;
+            auto at = [&] { return uint16_t(kOrg + b.size()); };
+            auto code = [&](std::initializer_list<int> v) { for (int x : v) b.push_back(uint8_t(x)); };
+            auto abs = [&](int op, uint16_t a) { code({op, a & 0xFF, a >> 8}); };
+            auto hold = [&](size_t k)
+            {
+                p.hold.push_back(at());
+                abs(0xAD, kGo); code({0xC9, int(k) + 1, 0x90, 0xF9});       // LDA kGo / CMP #k+1 / BCC hold
+            };
+            abs(0xAD, MODULE_BANK); code({0x48, 0xA9, 0x02}); abs(0x8D, MODULE_BANK);
+            p.open = at();
+            abs(0x20, kOpenSlot);
+            p.opened = at();
+            code({0x08, 0x68}); abs(0x8D, kOpenP);                          // PHP / PLA / STA
+            code({0x29, 0x01, 0xF0, 0x03});                                 // AND #1 / BEQ over the JMP
+            const size_t fix = b.size() + 1;
+            abs(0x4C, 0);
+            std::vector<uint8_t> tables(kBodyEnd - kTables, 0);
+            uint16_t t = kTables;
+            for (size_t k = 0; k < dialogs.size(); ++k)
+            {
+                hold(k);
+                code({0xA9, t & 0xFF, 0xA2, t >> 8});
+                p.call.push_back(at());
+                abs(0x20, kDialogSlot);
+                p.back.push_back(at());
+                abs(0x8D, uint16_t(kResults + 2 * k));                      // A, then P
+                code({0x08, 0x68}); abs(0x8D, uint16_t(kResults + 2 * k + 1));
+                writeDialog(dialogs[k], t, uint16_t(t + 0x18),
+                            [&](uint16_t a, uint8_t v) { tables.at(size_t(a - kTables)) = v; });
+                t = uint16_t(t + 0x40);
+            }
+            hold(dialogs.size());
+            abs(0x20, kCloseSlot);
+            p.closed = at();
+            b[fix] = uint8_t(p.closed & 0xFF);
+            b[fix + 1] = uint8_t(p.closed >> 8);
+            code({0x68}); abs(0x8D, MODULE_BANK);                           // PLA / STA
+            code({0xA9, 0x77}); abs(0x8D, kMark);
+            p.exit = at();
+            for (uint8_t v : exitBy(rts)) b.push_back(v);
+            EXPECT_LE(b.size(), size_t(kTables - kOrg));
+            b.resize(kTables - kOrg, 0xEA);
+            b.insert(b.end(), tables.begin(), tables.end());
+            return p;
+        }
+        static Dialog okCancel() { return {{{kTitle, "Hello"}, {kText, "From a program"}, {kOk, ""}, {kCancel, ""}}}; }
+
+        Program p_;
+        uint16_t deskIdle_ = 0;
+
+        // Boot to ] with the program as PROG.PRG in root (and TOOLS and GAMES), a mouse attached.
+        void bootProgram(const std::vector<Dialog> &dialogs, bool withFont = true)
+        {
+            p_ = program(dialogs, true);
+            ASSERT_NO_FATAL_FAILURE(bootFiles({{"PROG.PRG", prg(kOrg, p_.body), ""}, {"NOTES.TXT", blob(3), "TOOLS"},
+                                               {"CHESS.PRG", blob(3), "GAMES"}}, withFont));
+            box_.getMouse()->setSourceAttached(true);
+            ASSERT_NO_FATAL_FAILURE(startClock());
+            deskIdle_ = idle_;
+            dlgIdle_ = lbl("GUI_DLG_IDLE");
+            ASSERT_TRUE(font_.load());
+            poke(kGo, 0);
+            poke(kMark, 0);
+        }
+        // Type `cmd` at ] and step to the program's JSR to open.
+        void runToOpen(const std::string &cmd = "PROG\r")
+        {
+            for (char c : cmd) box_.getPia()->addKeypress(uint8_t(c));
+            ASSERT_NO_FATAL_FAILURE(runTo(p_.open));
+            ASSERT_EQ(bank(), 2);
+        }
+        // Step to hold[k]; the harness's calls then run from there, as from GUI_IDLE.
+        void runToHold(size_t k)
+        {
+            ASSERT_NO_FATAL_FAILURE(runTo(p_.hold.at(k)));
+            idle_ = p_.hold.at(k);
+        }
+        void runToOpened()
+        {
+            ASSERT_NO_FATAL_FAILURE(runToHold(0));
+            ASSERT_EQ(peek(kOpenP) & 0x01, 0) << "open returned carry set";
+            runFrames(3);
+        }
+        // Let the program past hold[k].
+        void go(size_t k) { poke(kGo, uint8_t(k + 1)); }
+        // Dialog k to its loop, then click its button (0 OK, 1 Cancel) and step to the next hold.
+        void showDialog(size_t k)
+        {
+            go(k);
+            ASSERT_NO_FATAL_FAILURE(runTo(dlgIdle_));
+            runFrames(1);
+        }
+        void clickButton(size_t k, const Dialog &d, int button)
+        {
+            const Layout l = layoutOf(d);
+            click(l.btn[button] * 8 + 32, (l.cy + l.ch - 2) * 16 + 8);
+            ASSERT_NO_FATAL_FAILURE(runToHold(k + 1));
+        }
+        int result(size_t k) { return peek(uint16_t(kResults + 2 * k)); }
+        bool carry(size_t k) { return (peek(uint16_t(kResults + 2 * k + 1)) & 0x01) != 0; }
+        uint16_t word(uint16_t a) { return uint16_t(peek(a) | (peek(uint16_t(a + 1)) << 8)); }
+
+        // The prompt again after an exit from p_.exit.
+        void finishAtPrompt()
+        {
+            ASSERT_NO_FATAL_FAILURE(runTo(p_.exit));
+            EXPECT_EQ(peek(kMark), 0x77);
+            runFrames(20);
+        }
+    };
+
+    // Criterion 2: what open shows. $0400-$07FF is poisoned first with a bar, a window with a
+    // close box and drawers in every icon slot, so state that open left unset would be acted on.
+    TEST_F(ToolkitTest, OpenShowsThePlainDesktopWithAPointerAndClicksDoNothing)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootProgram({}));
+        type("OPEN TOOLS\r");
+        ASSERT_EQ(cwdName(), "TOOLS");
+        ASSERT_NO_FATAL_FAILURE(runToOpen("/PROG\r"));
+        for (uint16_t a = 0x0400; a < 0x0800; ++a) poke(a, 0xFF);
+        poke(0x0469, 1);                                              // BAR_N: one title, cells 0-9
+        poke(BAR_X, 0);
+        poke(BAR_X + 1, 10);
+        poke(BAR_TBL, uint8_t(lbl("MENU_TAB") & 0xFF));
+        poke(BAR_TBL + 1, uint8_t(lbl("MENU_TAB") >> 8));
+        const uint8_t win[5] = {kWinCx, kWinCy, kWinCw, kWinCh, 0x80};    // WIN_CX.., WIN_FLAGS
+        for (int i = 0; i < 5; ++i) poke(uint16_t(0x04D7 + i), win[i]);
+        poke(WIN_N, 24);
+        for (int k = 0; k < 24; ++k)
+            for (int i = 0; i < 16; ++i)
+                poke(uint16_t(WIN_REC + 16 * k + i), i < 11 ? uint8_t("GAMES      "[i]) : i == 11 ? 0x10 : 0);
+        ASSERT_NO_FATAL_FAILURE(runToOpened());
+
+        // The plane: every cell the desktop's glyph and colours, every pixel the pattern.
+        long cells = 0, pixels = 0;
+        for (int cy = 0; cy < 25; ++cy)
+            for (int cx = 0; cx < 80; ++cx)
+                cells += box_.getVideoChip()->getCharacterAt(uint16_t(cx), uint16_t(cy)) != (cy % 3) * 80 + cx ||
+                         colour(cx, cy) != kDeskAttr;
+        const std::vector<uint8_t> font = readFont(9);
+        for (int y = 0; y < 400; ++y)
+            for (int x = 0; x < 640; ++x) pixels += planePixel(font, x, y) != ((kDeskPattern[y & 7] >> (7 - x % 8)) & 1);
+        EXPECT_EQ(cells, 0) << "cells that are not the plain desktop's";
+        EXPECT_EQ(pixels, 0) << "pixels that differ from the desktop pattern";
+        uint16_t cell = 0;
+        bool hidden = false;
+        box_.getVideoChip()->getCursorCell(cell, hidden);
+        EXPECT_TRUE(hidden) << "hardware cursor still shown";
+
+        // The bands.
+        for (int b = 0; b < 9; ++b) EXPECT_EQ(peek(uint16_t(BAND_SET + b)), b) << "band " << b;
+        long checked = 0, bad = 0;
+        onFrame_ = [&]
+        {
+            const auto &b = box_.getVideoChip()->frameBands();
+            ++checked;
+            bool ok = b.size() == 9;
+            for (size_t k = 0; ok && k < b.size(); ++k)
+                ok = b[k].line == 48 * k && b[k].state.font_set == k && b[k].state.font_ram_active;
+            if (!ok) ++bad;
+        };
+        const uint64_t irqs = bandIrqs_;
+        runFrames(30);
+        onFrame_ = nullptr;
+        EXPECT_EQ(checked, 30);
+        EXPECT_EQ(bad, 0) << "frames without the nine bands on their lines and sets";
+        EXPECT_GE(bandIrqs_ - irqs, 9u * 29u);
+
+        // The pointer.
+        EXPECT_NE(peek(kSpr16YHi) & kSprEnable, 0) << "pointer not enabled";
+        EXPECT_NE(peek(kSpr16YHi) & 0x40, 0) << "not a bitmap sprite";
+        EXPECT_EQ(peek(PTR_FLAGS) & PTR_SHOWN, PTR_SHOWN);
+        EXPECT_TRUE(box_.getMouse()->captured());
+        struct P { int x, y; };
+        for (const P p : {P{320, 200}, P{0, 0}, P{639, 399}, P{17, 301}})
+        {
+            moveTo(p.x, p.y);
+            EXPECT_EQ(sprX(), p.x);
+            EXPECT_EQ(sprY(), p.y);
+        }
+
+        // Clicks: each is flagged by the interrupt, then dispatched through VEC_MOUSE and
+        // VEC_MAIN as the toolkit's loop would. Twice each, for a double-click.
+        const std::vector<uint8_t> before = planes(), cwd = cwdBytes();
+        const uint16_t clus = cwdClus();
+        for (const P p : {P{8, 8}, P{kBoxX, kBoxY}, P{iconX(0), iconY(0)}, P{iconX(23), iconY(23)}, P{320, 200},
+                          P{0, 0}, P{639, 399}, P{639, 0}, P{0, 399}})
+            for (int n = 0; n < 2; ++n)
+            {
+                SCOPED_TRACE("click at " + std::to_string(p.x) + "," + std::to_string(p.y));
+                click(p.x, p.y);
+                ASSERT_EQ(peek(EVT_FLAGS) & 1, 1) << "the press was not flagged";
+                ASSERT_EQ(word(EVT_X), p.x);
+                ASSERT_EQ(word(EVT_X + 2), p.y);
+                poke(EVT_FLAGS, 0);
+                ASSERT_NO_FATAL_FAILURE(call(word(VEC_MOUSE)));
+                ASSERT_NO_FATAL_FAILURE(call(word(VEC_MOUSE + 2)));
+                EXPECT_EQ(peek(MENU_OPEN), 0) << "a menu dropped";
+                ASSERT_TRUE(planes() == before) << "the click changed the screen";
+                ASSERT_EQ(cwdBytes(), cwd) << "the click changed the drawer";
+                ASSERT_EQ(cwdClus(), clus);
+                ASSERT_EQ(bank(), 2);
+            }
+    }
+
+    // Criterion 3: a table in user RAM; each button's result, and two refusals.
+    TEST_F(ToolkitTest, DialogReturnsTheButtonClickedOrTheReasonWithNothingChanged)
+    {
+        const Dialog d = okCancel(), noButton{{{kText, "No way out"}}}, badCommand{{{kOk, ""}, {99, "?"}}};
+        ASSERT_NO_FATAL_FAILURE(bootProgram({d, d, noButton, badCommand}));
+        ASSERT_NO_FATAL_FAILURE(runToOpen());
+        ASSERT_NO_FATAL_FAILURE(runToOpened());
+        const std::vector<uint8_t> before = planes();
+        const std::vector<uint8_t> around = colours(0, 0, 80, 25);
+        for (int button : {0, 1})
+        {
+            SCOPED_TRACE(button == 0 ? "OK" : "Cancel");
+            const size_t k = size_t(button);
+            ASSERT_NO_FATAL_FAILURE(showDialog(k));
+            ASSERT_NO_FATAL_FAILURE(expectShown(d, layoutOf(d), around));
+            ASSERT_NO_FATAL_FAILURE(clickButton(k, d, button));
+            EXPECT_EQ(result(k), button == 0 ? kROk : kRCancel);
+            EXPECT_FALSE(carry(k));
+            EXPECT_TRUE(planes() == before) << "the close did not restore the screen";
+        }
+        for (size_t k : {size_t(2), size_t(3)})
+        {
+            SCOPED_TRACE(k == 2 ? "no button" : "an unknown command");
+            go(k);
+            ASSERT_NO_FATAL_FAILURE(runTo(p_.call[k]));
+            // Interrupts held across the call: the band handler writes the state page.
+            auto *cpu = box_.getCpu();
+            const std::vector<uint8_t> was = everything();
+            cpu->reg.P |= 0x04;
+            ASSERT_NO_FATAL_FAILURE(runTo(p_.back[k]));
+            const std::vector<uint8_t> now = everything();
+            cpu->reg.P &= uint8_t(~0x04);
+            const auto diff = std::mismatch(now.begin(), now.end(), was.begin());
+            EXPECT_TRUE(diff.first == now.end()) << "a refusal changed " << where(size_t(diff.first - now.begin()));
+            ASSERT_NO_FATAL_FAILURE(runToHold(k + 1));
+            EXPECT_EQ(result(k), k == 2 ? kENoButton : kECommand);
+            EXPECT_TRUE(carry(k));
+        }
+    }
+
+    // Criterion 4: the machine at the instruction after the JSR to close, before the program's
+    // exit or the DOS can clear anything. The clear in close itself turns the raster interrupt
+    // off in the VIC, so what shows the handler was removed is RASTER_VEC, back to its value at ].
+    TEST_F(ToolkitTest, ClosePutsTheMachineBackBeforeTheProgramRunsOn)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootProgram({okCancel()}));
+        const uint16_t vec = word(RASTER_VEC);
+        ASSERT_NO_FATAL_FAILURE(runToOpen());
+        ASSERT_NO_FATAL_FAILURE(runToOpened());
+        ASSERT_EQ(word(RASTER_VEC), bandIrq_);
+        ASSERT_NE(vec, bandIrq_);
+        ASSERT_TRUE(box_.getMouse()->captured());
+        ASSERT_FALSE(setAIsCp437(0));
+        ASSERT_NO_FATAL_FAILURE(showDialog(0));
+        ASSERT_NO_FATAL_FAILURE(clickButton(0, okCancel(), 0));
+        go(1);
+        ASSERT_NO_FATAL_FAILURE(runTo(p_.closed));
+
+        EXPECT_EQ(word(RASTER_VEC), vec) << "the band handler is still installed";
+        EXPECT_EQ(peek(VIC::kRegRasterCtl) & VIC::kRasterEnable, 0) << "raster still on";
+        EXPECT_EQ(peek(PTR_FLAGS) & PTR_SHOWN, 0) << "PTR_SHOWN left set";
+        EXPECT_EQ(peek(kSpr16YHi) & kSprEnable, 0) << "pointer sprite still enabled";
+        EXPECT_FALSE(box_.getMouse()->captured()) << "capture still held";
+        const std::vector<uint8_t> font = readFont(16);
+        for (size_t set = 0; set < 16; ++set)
+            EXPECT_EQ(std::memcmp(&font[set * 4096], Computer::kCp437Font, 4096), 0)
+                << "font set " << set << " is not CP437";
+        long cells = 0;
+        for (int cy = 0; cy < 25; ++cy)
+            for (int cx = 0; cx < 80; ++cx)
+                cells += box_.getVideoChip()->getCharacterAt(uint16_t(cx), uint16_t(cy)) != ' ' || colour(cx, cy) != 0x02;
+        EXPECT_EQ(cells, 0) << "cells that are not cleared text in the default colours";
+        uint16_t idx = 0xFFFF;
+        bool hidden = true;
+        box_.getVideoChip()->getCursorCell(idx, hidden);
+        EXPECT_FALSE(hidden) << "hardware cursor still hidden";
+        EXPECT_EQ(idx, 0);
+        EXPECT_EQ(peek(CURSOR_X), 0);
+        EXPECT_EQ(peek(CURSOR_Y), 0);
+        EXPECT_EQ(bank(), 2) << "close cannot unmap its own bank";
+        // The next whole frame is one unsplit band of the ROM font.
+        runFrames(2);
+        const auto &bands = box_.getVideoChip()->frameBands();
+        ASSERT_EQ(bands.size(), 1u) << "bands still split";
+        EXPECT_FALSE(bands[0].state.font_ram_active);
+        EXPECT_EQ(bands[0].state.font_set, 0);
+    }
+
+    // Criterion 5: from ], in a drawer.
+    TEST_F(ToolkitTest, FromThePromptAProgramShowsADialogAndExitsToThePromptInItsDrawer)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootProgram({okCancel()}));
+        type("OPEN TOOLS\r");
+        const std::vector<uint8_t> cwd = cwdBytes();
+        const uint16_t clus = cwdClus();
+        ASSERT_EQ(cwdName(), "TOOLS");
+        ASSERT_EQ(clus, firstCluster("TOOLS"));
+        ASSERT_NO_FATAL_FAILURE(runToOpen("/PROG\r"));
+        ASSERT_NO_FATAL_FAILURE(runToOpened());
+        const std::vector<uint8_t> around = colours(0, 0, 80, 25);
+        ASSERT_NO_FATAL_FAILURE(showDialog(0));
+        ASSERT_NO_FATAL_FAILURE(expectShown(okCancel(), layoutOf(okCancel()), around));
+        ASSERT_NO_FATAL_FAILURE(clickButton(0, okCancel(), 0));
+        EXPECT_EQ(result(0), kROk);
+        go(1);
+        ASSERT_NO_FATAL_FAILURE(runTo(p_.exit));
+        EXPECT_EQ(bank(), 0) << "the bank the program found";
+        ASSERT_NO_FATAL_FAILURE(finishAtPrompt());
+        expectAtPrompt();
+        EXPECT_EQ(cwdBytes(), cwd);
+        EXPECT_EQ(cwdClus(), clus);
+        EXPECT_NE(screen().find("TOOLS]"), std::string::npos) << screen();
+    }
+
+    // Criterion 6: from the desktop, which was started in TOOLS, in the drawer GAMES. What
+    // brings the desktop back (GUI_RETURN) and what Quit restores (START_NAME) are untouched by
+    // open and by close. One test per way out of the program.
+    class ToolkitFromDeskTest : public ToolkitTest
+    {
+    protected:
+        void roundTrip(bool rts)
+        {
+            p_ = program({okCancel()}, rts);
+            ASSERT_NO_FATAL_FAILURE(bootWindow(drawers(prg(kOrg, p_.body)), {"OPEN TOOLS\r"}, "/DESK\r"));
+            deskIdle_ = idle_;
+            ASSERT_EQ(startName(), "TOOLS");
+            click(kBoxX, kBoxY);
+            ASSERT_NO_FATAL_FAILURE(runToIdle());
+            ASSERT_NO_FATAL_FAILURE(doubleClick(kGamesSlot));
+            ASSERT_EQ(cwdName(), "GAMES");
+            poke(kGo, 0);
+            click(iconX(0), iconY(0));
+            click(iconX(0), iconY(0));
+            ASSERT_NO_FATAL_FAILURE(runToHold(0));
+            ASSERT_EQ(peek(kOpenP) & 0x01, 0) << "open returned carry set";
+            EXPECT_EQ(peek(GUI_RETURN), 1) << "GUI_RETURN after open";
+            EXPECT_EQ(startName(), "TOOLS") << "START_NAME after open";
+            runFrames(3);
+            ASSERT_NO_FATAL_FAILURE(showDialog(0));
+            ASSERT_NO_FATAL_FAILURE(clickButton(0, okCancel(), 1));
+            EXPECT_EQ(result(0), kRCancel);
+            go(1);
+            ASSERT_NO_FATAL_FAILURE(runTo(p_.closed));
+            EXPECT_EQ(peek(GUI_RETURN), 1) << "GUI_RETURN after close";
+            EXPECT_EQ(startName(), "TOOLS") << "START_NAME after close";
+            ASSERT_NO_FATAL_FAILURE(runTo(p_.exit));
+            EXPECT_EQ(bank(), 2) << "the bank the program found";
+            EXPECT_EQ(peek(kMark), 0x77);
+
+            idle_ = deskIdle_;
+            ASSERT_NO_FATAL_FAILURE(runToIdle()) << "the desktop did not come back";
+            runFrames(3);
+            EXPECT_EQ(peek(GUI_RETURN), 0);
+            EXPECT_EQ(cwdName(), "GAMES");
+            EXPECT_EQ(startName(), "TOOLS");
+            ASSERT_NO_FATAL_FAILURE(expectWindow(games_, "GAMES", 1, true));
+            ASSERT_NO_FATAL_FAILURE(quitThroughMenu());
+            box_.runInstructions(kRunInstructions);
+            expectAtPrompt();
+            EXPECT_EQ(cwdName(), "TOOLS") << "Quit did not restore the drawer DESK first started in";
+            EXPECT_EQ(cwdClus(), firstCluster("TOOLS"));
+        }
+    };
+
+    TEST_F(ToolkitFromDeskTest, AProgramEndingInRtsBringsTheDesktopBackAndQuitRestoresItsDrawer)
+    {
+        roundTrip(true);
+    }
+    TEST_F(ToolkitFromDeskTest, AProgramEndingInJmpDosWarmBringsTheDesktopBackAndQuitRestoresItsDrawer)
+    {
+        roundTrip(false);
+    }
+
+    // Criterion 7: no font file.
+    TEST_F(ToolkitTest, OpenWithNoFontFileReturnsCarrySetAndChangesNoDisplayState)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootProgram({okCancel()}, false));
+        ASSERT_NO_FATAL_FAILURE(runToOpen());
+        for (uint16_t b = 0; b < 16; ++b) poke(uint16_t(BAND_SET + b), uint8_t(0xA0 + b));
+        auto display = [&]
+        {
+            std::vector<uint8_t> s = readFont(16);
+            const std::vector<uint8_t> cells = planes();
+            s.insert(s.end(), cells.begin() + 9 * 4096, cells.end());
+            for (uint16_t b = 0; b < 16; ++b) s.push_back(peek(uint16_t(BAND_SET + b)));
+            for (uint16_t a : {RASTER_VEC, uint16_t(RASTER_VEC + 1), VIC::kRegRasterCtl, PTR_FLAGS, kSpr16YHi, CURSOR_X, CURSOR_Y})
+                s.push_back(peek(a));
+            uint16_t cell = 0;
+            bool hidden = true;
+            box_.getVideoChip()->getCursorCell(cell, hidden);
+            for (int v : {cell & 0xFF, cell >> 8, int(hidden)}) s.push_back(uint8_t(v));
+            return s;
+        };
+        const std::vector<uint8_t> before = display();
+        const std::string text = screen();
+        ASSERT_NO_FATAL_FAILURE(runTo(p_.opened));
+        EXPECT_EQ(box_.getCpu()->reg.P & 0x01, 1) << "open returned carry clear with no font file";
+        EXPECT_TRUE(display() == before) << "a failed open changed the screen, the bands or a font set";
+        EXPECT_EQ(std::memcmp(box_.getVideoChip()->glyphRows('A'), &Computer::kCp437Font['A' * 16], 16), 0)
+            << "the ROM font is not showing";
+        // The program carries on to its exit, and ] prints another prompt under the old text.
+        ASSERT_NO_FATAL_FAILURE(finishAtPrompt());
+        EXPECT_EQ(bank(), 0);
+        const std::string now = screen();
+        EXPECT_GT(std::count(now.begin(), now.end(), ']'), std::count(text.begin(), text.end(), ']')) << now;
+        EXPECT_NE(now.find("PROG"), std::string::npos) << "the text screen was cleared\n" << now;
+    }
+
+    // Criterion 8: STOP with the toolkit open.
+    TEST_F(ToolkitTest, StopWithTheToolkitOpenReachesAReadableMonitorAndQTheDosPrompt)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootProgram({okCancel()}));
+        const uint16_t vec = word(RASTER_VEC);
+        ASSERT_NO_FATAL_FAILURE(runToOpen());
+        ASSERT_NO_FATAL_FAILURE(runToOpened());
+        box_.getCpu()->requestNmi();
+        runFrames(30);
+        EXPECT_EQ(bank(), 4) << "not in the monitor";
+        EXPECT_EQ(peek(VIC::kRegRasterCtl) & VIC::kRasterEnable, 0) << "raster still on";
+        EXPECT_EQ(word(RASTER_VEC), vec) << "the band handler is still installed";
+        EXPECT_EQ(peek(PTR_FLAGS) & PTR_SHOWN, 0);
+        EXPECT_EQ(peek(kSpr16YHi) & kSprEnable, 0);
+        EXPECT_FALSE(box_.getMouse()->captured());
+        EXPECT_EQ(std::memcmp(box_.getVideoChip()->glyphRows('A'), &Computer::kCp437Font['A' * 16], 16), 0)
+            << "the ROM font is not showing";
+        EXPECT_NE(screen().find("MFC MONITOR"), std::string::npos) << screen();
+        const auto &bands = box_.getVideoChip()->frameBands();
+        ASSERT_EQ(bands.size(), 1u) << "bands still split";
+        EXPECT_FALSE(bands[0].state.font_ram_active);
+        type("Q\r");
+        expectAtPrompt();
+    }
+
+    // Criterion 9: the font's page range is all of user RAM the toolkit writes.
+    TEST_F(ToolkitTest, OpenDialogAndCloseWriteNoUserRamButTheFonts)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootProgram({okCancel()}));
+        ASSERT_NO_FATAL_FAILURE(runToOpen());
+        auto ours = [](uint32_t a) { return a >= kGo && a < kResultsEnd; };          // the test's and the program's
+        std::vector<uint8_t> want;
+        for (uint32_t a = 0x0800; a <= 0x87FF; ++a)
+        {
+            if (a >= kResultsEnd) poke(uint16_t(a), uint8_t(((a * 7) ^ (a >> 8)) | 0x01));
+            want.push_back(peek(uint16_t(a)));
+        }
+        auto check = [&](const char *when)
+        {
+            long changed = 0;
+            for (uint32_t a = 0x0800; a <= 0x87FF; ++a)
+            {
+                if (ours(a) || (a >= 0x7000 && a <= 0x77FF) || peek(uint16_t(a)) == want[a - 0x0800]) continue;
+                if (changed++ == 0) ADD_FAILURE() << "$" << std::hex << a << " changed " << when;
+            }
+            EXPECT_EQ(changed, 0) << "user RAM bytes changed " << when;
+        };
+        ASSERT_NO_FATAL_FAILURE(runToOpened());
+        check("by open");
+        for (size_t i = 0; i < font_.raw.size(); ++i)
+            ASSERT_EQ(peek(uint16_t(0x7000 + i)), font_.raw[i]) << "the font is not at $7000, byte " << i;
+        ASSERT_NO_FATAL_FAILURE(showDialog(0));
+        check("while the dialog is open");
+        ASSERT_NO_FATAL_FAILURE(clickButton(0, okCancel(), 0));
+        check("by the dialog");
+        go(1);
+        ASSERT_NO_FATAL_FAILURE(runTo(p_.closed));
+        check("by close");
     }
 }

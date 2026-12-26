@@ -202,7 +202,7 @@ by the kernel (`kernel.asm`), the BASIC source (`basic.asm`), and the linker con
 | `$0400-$07FF` | 1 KB | `$0400` holds the `T:` and `Z:` page snapshot, and `$0500-$07FF` holds the assembler's identifier buffers and symbol table. A program that uses neither may treat it as scratch |
 | `$0800-$87FF` | 32 KB | Free RAM for user programs. BASIC keeps its program, variables and strings here when it runs, and the assembler reserves `$7800-$87FF` for source, with its symbol table down at `$0520-$07FF` while it builds |
 | `$8800-$AFFF` | 10 KB | The DOS ROM, which is always mapped and holds the FAT16 filesystem and the DOS shell |
-| `$B000-$EFFF` | 16 KB | The module window. Bank 0 is RAM and banks 1 to 255 are ROM modules, of which BASIC is bank 1 and the GUI is bank 2 (mapped by `DESK.PRG`, not in `MODULE_DIR`) |
+| `$B000-$EFFF` | 16 KB | The module window. Bank 0 is RAM and banks 1 to 255 are ROM modules, of which BASIC is bank 1 and the GUI is bank 2 (mapped by `DESK.PRG`, not in `MODULE_DIR`). Bank 2 begins with the GUI toolkit's entry table, `$B000-$B00B` (`GUI_DESKTOP`, `GUI_OPEN`, `GUI_CLOSE`, `GUI_DIALOG`), which a program can also map and call: `gui_os_design.md`, question 6, "Entering and leaving the toolkit" |
 | `$F000-$FFFF` | 4 KB | The kernel BIOS. |
 | `$FE00-$FEDB` | | PIA I/O, the `MODULE_BANK` register at `$FE23`, and the block-device registers at `$FE24-$FE28`. All of it sits within the kernel region |
 
