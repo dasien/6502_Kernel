@@ -213,10 +213,13 @@ endif()
 add_custom_target(programs COMMENT "Building the disk programs")
 add_dependencies(programs ${PROGRAM_TARGETS})
 
-# The DESK test boots from a disk holding the real DESK.PRG, which the catalog build
-# defines after tests/ is read, so the ordering is declared here.
+# The DESK test boots from disks holding the real DESK.PRG and HELLO.PRG, which the
+# catalog build defines after tests/ is read, so the ordering is declared here.
 if(TARGET gui_desk_tests AND TARGET desk_prg)
     add_dependencies(gui_desk_tests desk_prg)
+endif()
+if(TARGET gui_desk_tests AND TARGET hello_prg)
+    add_dependencies(gui_desk_tests hello_prg)
 endif()
 
 # `ninja disk` - build the programs, then assemble disk.img from the catalog.

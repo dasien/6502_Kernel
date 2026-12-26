@@ -6092,4 +6092,240 @@ namespace
         ASSERT_NO_FATAL_FAILURE(runTo(p_.closed));
         check("by close");
     }
+
+    // ---- HELLO.PRG, the C program linked with libmfcgui ------------------------
+    // Every test runs or reads the file the catalog build made, never bytes made here.
+    class HelloTest : public HeaderTest
+    {
+    protected:
+        using DialogTest::kText;            // the command, not WindowTest's icon kind
+        static constexpr uint16_t kOpenSlot = 0xB003, kDialogSlot = 0xB009;
+        static constexpr size_t kStartUp = 96;          // the start-up code's offset in the file
+
+        std::vector<uint8_t> hello_;
+
+        void SetUp() override
+        {
+            HeaderTest::SetUp();
+            hello_ = readFile(HELLO_PRG_PATH);
+            ASSERT_GT(hello_.size(), kStartUp + 17) << "no HELLO.PRG at " << HELLO_PRG_PATH;
+        }
+
+        static Dialog helloDialog() { return {{{kTitle, "Hello"}, {kText, "Hello, window"}, {kOk, ""}}}; }
+
+        // main, as crt0 calls it (LDA, LDX, STA, STX for the C stack, then JSR zerobss,
+        // JSR initlib, JSR main). main's first instruction is the JSR to gui_open.
+        uint16_t mainAt() const { return uint16_t(hello_[kStartUp + 15] | (hello_[kStartUp + 16] << 8)); }
+
+        // What the program did, seen as it ran.
+        struct Seen
+        {
+            int opened = -1;            // what gui_open returned (A | X << 8)
+            int bankOpened = -1;        // MODULE_BANK as it returned
+            int bankAtExit = -1;        // and as its RTS lands in its caller: DOS_WARM, which
+                                        //   unmaps next, or DESK's loader
+            int ret = -1, sp = 0;       // where that RTS lands, and SP when it has
+            bool calledOpen = false;    // the toolkit's open slot was entered
+            int table = -1;             // the address gui_dialog handed the toolkit
+        };
+        Seen seen_;
+        void watch()
+        {
+            seen_ = Seen{};
+            auto *cpu = box_.getCpu();
+            onTick_ = [this, cpu] {
+                const uint16_t pc = cpu->reg.PC;
+                if (pc == kOpenSlot) seen_.calledOpen = true;
+                if (pc == kDialogSlot && seen_.table < 0) seen_.table = cpu->reg.A | (cpu->reg.X << 8);
+                if (seen_.opened < 0 && pc == uint16_t(mainAt() + 3))
+                {
+                    seen_.opened = cpu->reg.A | (cpu->reg.X << 8);
+                    seen_.bankOpened = bank();
+                }
+                if (pc == 0x0800 && seen_.ret < 0)
+                {
+                    seen_.ret = (peek(uint16_t(0x101 + cpu->reg.SP)) | (peek(uint16_t(0x102 + cpu->reg.SP)) << 8)) + 1;
+                    seen_.sp = cpu->reg.SP + 2;
+                }
+                if (seen_.opened >= 0 && seen_.bankAtExit < 0 && pc == seen_.ret && cpu->reg.SP == seen_.sp)
+                    seen_.bankAtExit = bank();
+            };
+        }
+        // Step until `done`; a program that never gets there fails here and does not hang.
+        void runUntil(const std::function<bool()> &done, const char *what)
+        {
+            for (long n = 0; !done(); ++n)
+            {
+                ASSERT_LT(n, 10'000'000L) << what;
+                tick();
+            }
+        }
+
+        // Boot to ] with the built HELLO.PRG in root, a host mouse attached.
+        void bootHello(bool withFont = true)
+        {
+            ASSERT_NO_FATAL_FAILURE(bootFiles({{"HELLO.PRG", hello_, ""}}, withFont));
+            box_.getMouse()->setSourceAttached(true);
+            ASSERT_NO_FATAL_FAILURE(startClock());
+            dlgIdle_ = lbl("GUI_DLG_IDLE");
+            ASSERT_TRUE(font_.load());
+        }
+        void typeHello()
+        {
+            watch();
+            for (char c : std::string("HELLO\r")) box_.getPia()->addKeypress(uint8_t(c));
+        }
+        // The dialog is in its loop: it shows what HELLO says it holds, where the layout
+        // rules put it, over the plain desktop.
+        void expectHelloDialog()
+        {
+            ASSERT_NO_FATAL_FAILURE(runUntil([&] { return box_.getCpu()->reg.PC == dlgIdle_ && bank() == 2; },
+                                             "the dialog never opened"));
+            runFrames(2);
+            const Layout l = layoutOf(helloDialog());
+            expectRect(l);
+            expectShown(helloDialog(), l, std::vector<uint8_t>(2000, kDeskAttr));
+        }
+        void clickHelloOk()
+        {
+            const Layout l = layoutOf(helloDialog());
+            click(l.btn[0] * 8 + 32, (l.cy + l.ch - 2) * 16 + 8);
+        }
+
+        // gui_open refused: the program went straight to its exit with the bank it found.
+        void expectOpenRefused()
+        {
+            ASSERT_NO_FATAL_FAILURE(runUntil([&] { return seen_.bankAtExit >= 0; },
+                                             "the program never returned"));
+            EXPECT_EQ(seen_.ret, DOS_WARM) << "not back to the DOS";
+            runFrames(20);
+            EXPECT_NE(seen_.opened, 0) << "gui_open returned 0";
+            EXPECT_EQ(seen_.bankOpened, 0) << "MODULE_BANK not as it was";
+            EXPECT_EQ(seen_.bankAtExit, 0);
+            EXPECT_EQ(seen_.table, -1) << "a dialog was asked for";
+            EXPECT_EQ(bank(), 0);
+            const std::string s = screen();
+            EXPECT_NE(s.find("HELLO"), std::string::npos) << "the text screen was cleared\n" << s;
+            EXPECT_GT(std::count(s.begin(), s.end(), ']'), 1) << "no new prompt\n" << s;
+        }
+    };
+
+    TEST_F(HelloTest, TheBuiltFileOpensWithTheGuiHeaderAndItsJumpReachesTheStartUpCode)
+    {
+        EXPECT_EQ(hello_[0] | (hello_[1] << 8), 0x0800) << "load address";
+        EXPECT_EQ(std::string(hello_.begin() + 5, hello_.begin() + 8), "GUI") << "magic at offset 5";
+        EXPECT_EQ(hello_[8], 1) << "format version";
+        EXPECT_NE(hello_[9] & 0x04, 0) << "flags: not standalone";
+        EXPECT_EQ(hello_[10], 2) << "icon width";
+        EXPECT_EQ(hello_[11], 2) << "icon height";
+        EXPECT_EQ(std::vector<uint8_t>(hello_.begin() + 12, hello_.begin() + 16), std::vector<uint8_t>(4, 0x0F))
+            << "attributes";
+        EXPECT_TRUE(std::any_of(hello_.begin() + 16, hello_.begin() + 80, [](uint8_t b) { return b != 0; }))
+            << "the 64 glyph bytes are all zero";
+        EXPECT_EQ(std::string(hello_.begin() + 80, hello_.begin() + 96), std::string("HELLO") + std::string(11, '\0'))
+            << "display name";
+        // The header is the file's first 96 bytes, the 2 of the load address among them, so the
+        // byte after it loads at $085E. The JMP lands there, on crt0, which sets
+        // the C stack to $8700 (LDA #$00 / LDX #$87).
+        EXPECT_EQ(hello_[2], 0x4C) << "no JMP";
+        EXPECT_EQ(hello_[3] | (hello_[4] << 8), 0x0800 + 96 - 2) << "the JMP's target";
+        EXPECT_EQ(std::vector<uint8_t>(hello_.begin() + long(kStartUp), hello_.begin() + long(kStartUp) + 4),
+                  (std::vector<uint8_t>{0xA9, 0x00, 0xA2, 0x87})) << "not the start-up code";
+    }
+
+    // The table cc65 emitted, read out of the file at the address gui_dialog passed on.
+    TEST_F(HelloTest, TheDialogTableCc65EmitsIsTheFormatTheToolkitReads)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootHello());
+        typeHello();
+        ASSERT_NO_FATAL_FAILURE(runUntil([&] { return seen_.table >= 0; }, "gui_dialog never reached the toolkit"));
+        auto byte = [&](int a) { return int(hello_.at(size_t(a - 0x0800 + 2))); };
+        auto text = [&](int a) {
+            std::string out;
+            for (; byte(a) != 0; ++a) out.push_back(char(byte(a)));
+            return out;
+        };
+        int at = seen_.table;
+        EXPECT_EQ(byte(at), kDefPos) << "form";
+        EXPECT_EQ(byte(at + 1), 0);
+        EXPECT_EQ(byte(at + 2), 0);
+        at += 3;
+        for (const Cmd &c : helloDialog().cmds)
+        {
+            SCOPED_TRACE("command " + std::to_string(c.op));
+            EXPECT_EQ(byte(at), c.op);
+            const int word = byte(at + 1) | (byte(at + 2) << 8);
+            if (c.op == kOk) EXPECT_EQ(word, 0);
+            else EXPECT_EQ(text(word), c.text);
+            at += 3;
+        }
+        EXPECT_EQ(byte(at), 0) << "no end byte";
+    }
+
+    TEST_F(HelloTest, TheDesktopShowsItsIconAttributesAndDisplayName)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootWindow({{"HELLO.PRG", hello_, ""}}));
+        expectHeader(1, hello_, "HELLO");                   // DESK.PRG, HELLO.PRG, SYSTEM
+    }
+
+    // From the desktop, in a drawer, so that coming back to the same one can be told from
+    // coming back to the root.
+    TEST_F(HelloTest, FromTheDesktopItsDialogOpensAndOkBringsTheDesktopBackOnItsDrawer)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootWindow({{"NOTES.TXT", blob(3), "TOOLS"}, {"HELLO.PRG", hello_, "GAMES"}}));
+        ASSERT_NO_FATAL_FAILURE(doubleClick(kGamesSlot));
+        ASSERT_EQ(cwdName(), "GAMES");
+        watch();
+        click(iconX(0), iconY(0));
+        click(iconX(0), iconY(0));
+        ASSERT_NO_FATAL_FAILURE(expectHelloDialog());
+        EXPECT_EQ(seen_.opened, 0);
+        clickHelloOk();
+        ASSERT_NO_FATAL_FAILURE(runUntil([&] { return seen_.bankAtExit >= 0 && box_.getCpu()->reg.PC == idle_; },
+                                         "the desktop did not come back"));
+        onTick_ = nullptr;
+        runFrames(3);
+        EXPECT_EQ(seen_.bankAtExit, 2) << "started from the desktop, bank 2 stays mapped";
+        EXPECT_EQ(bank(), 2);
+        EXPECT_EQ(cwdName(), "GAMES");
+        EXPECT_EQ(peek(WIN_N), 1);
+        expectHeader(0, hello_, "HELLO");
+    }
+
+    TEST_F(HelloTest, FromThePromptItsDialogOpensAndOkLandsAtTheClearedPrompt)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootHello());
+        typeHello();
+        ASSERT_NO_FATAL_FAILURE(expectHelloDialog());
+        EXPECT_EQ(seen_.opened, 0);
+        EXPECT_EQ(seen_.bankOpened, 2) << "gui_open did not map the toolkit";
+        clickHelloOk();
+        ASSERT_NO_FATAL_FAILURE(runUntil([&] { return seen_.bankAtExit >= 0; },
+                                         "the program never returned to DOS"));
+        EXPECT_EQ(seen_.ret, DOS_WARM) << "not back to the DOS";
+        runFrames(20);
+        EXPECT_EQ(seen_.bankAtExit, 0) << "gui_close did not restore MODULE_BANK";
+        expectAtPrompt();
+        const std::string s = screen();
+        EXPECT_EQ(s.find("HELLO"), std::string::npos) << "the screen was not cleared\n" << s;
+    }
+
+    TEST_F(HelloTest, WithNoGuiRomGuiOpenFailsAndTheBankIsAsItWas)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootHello());
+        box_.getMemory()->loadBank(2, std::vector<uint8_t>(0x4000, 0x00));   // bank 2 empty
+        typeHello();
+        ASSERT_NO_FATAL_FAILURE(runUntil([&] { return seen_.calledOpen || seen_.bankAtExit >= 0; },
+                                         "the program never returned to DOS"));
+        ASSERT_FALSE(seen_.calledOpen) << "gui_open called into a bank that holds no GUI ROM";
+        ASSERT_NO_FATAL_FAILURE(expectOpenRefused());
+    }
+
+    TEST_F(HelloTest, WithNoFontFileGuiOpenFailsAndTheBankIsAsItWas)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootHello(false));
+        typeHello();
+        ASSERT_NO_FATAL_FAILURE(expectOpenRefused());
+        EXPECT_TRUE(seen_.calledOpen) << "the refusal was not the toolkit's";
+    }
 }

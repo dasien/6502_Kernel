@@ -49,3 +49,28 @@ add_custom_command(
     VERBATIM
 )
 add_custom_target(mfcglue DEPENDS ${MFC_GLUE_LIB})
+
+# libmfcgui.lib, the GUI toolkit's call layer (programs/common/mfcgui.h), built the
+# same way. It is a second library, so a program that names none of its symbols
+# links none of it. A GUI program also takes its linker config from
+# programs/common/gui/mfcgui.cfg.
+set(MFC_GUI_DIR ${CMAKE_SOURCE_DIR}/programs/common/gui)
+set(MFC_GUI_LIB ${CMAKE_BINARY_DIR}/lib/libmfcgui.lib
+    CACHE INTERNAL "GUI toolkit calls, linked by every program")
+
+set(_gui_objs "")
+foreach(_m IN ITEMS gui_open gui_dialog)
+    set(_obj ${CMAKE_BINARY_DIR}/lib/gui/${_m}.o)
+    mfc_cc65_object(${_obj} SOURCE ${MFC_GUI_DIR}/${_m}.s)
+    list(APPEND _gui_objs ${_obj})
+endforeach()
+
+add_custom_command(
+    OUTPUT ${MFC_GUI_LIB}
+    COMMAND ${CMAKE_COMMAND} -E rm -f ${MFC_GUI_LIB}
+    COMMAND ar65 a ${MFC_GUI_LIB} ${_gui_objs}
+    DEPENDS ${_gui_objs}
+    COMMENT "ar65 lib/libmfcgui.lib"
+    VERBATIM
+)
+add_custom_target(mfcgui DEPENDS ${MFC_GUI_LIB})
