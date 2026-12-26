@@ -189,6 +189,23 @@ LAUNCH_END       = $8800        ;   and end at or below $87FF (this is one past 
 KIND_PRG         = 0            ; (WIN_KIND's EXT_TAB order: PRG first)
 KIND_FILE        = 3            ; icon kinds: 0 program, 1 text, 2 basic, 3 file, 4 folder
 KIND_FOLDER      = 4
+; The GUI header a .PRG may open with: docs/gui_os_design.md, Question 6, "The file
+; layout". Offsets are into the file as stored, the 2-byte load address first. The tests
+; build their header bytes from these (they are exported).
+HDR_JMP          = 2            ; 3 B: JMP to the real entry
+HDR_MAGIC        = 5            ; 3 B: "GUI"
+HDR_VERSION      = 8            ; the format version, HDR_FORMAT
+HDR_FLAGS        = 9            ; (not honoured yet)
+HDR_ICON_W       = 10           ; the icon's width in cells, HDR_CELLS
+HDR_ICON_H       = 11           ;   and height
+HDR_ATTRS        = 12           ; 4 B: the icon's attributes, one a cell
+HDR_GLYPHS       = 16           ; 64 B: the icon's glyphs, row-major
+HDR_NAME         = 80           ; 16 B: the display name, NUL padded (may have no NUL)
+HDR_CODE         = 96           ; the header's length: a shorter file has none
+HDR_FORMAT       = 1
+HDR_CELLS        = 2
+.assert HDR_MAGIC + 3 = HDR_VERSION && HDR_VERSION + 1 = HDR_FLAGS && HDR_FLAGS + 1 = HDR_ICON_W && HDR_ICON_W + 1 = HDR_ICON_H, error, "WIN_HEADER reads these in order"
+.assert HDR_ICON_H + 1 = HDR_ATTRS && HDR_ATTRS + 4 = HDR_GLYPHS && HDR_GLYPHS + 64 = HDR_NAME && HDR_NAME + 16 = HDR_CODE, error, "WIN_HEADER reads these in order"
 DBL_CLICK_JIFFIES = 30          ; a double-click: two presses on one drawer at most this many
                                 ;   jiffies apart (half a second), read with K_GET_JIFFIES
 
@@ -320,6 +337,10 @@ BAR_SEL          = $0471        ; the open title + 1, 0 none
 BAR_X            = $0472        ; 16 B: each title's slot, as a start cell; slot n is the end
 BAR_TBL          = $0482        ; 2  the bar's menu table (GUI_MENUBAR's A/X; DESK's is MENU_TAB)
 GLYPH_RAMP      = $0500        ; 240 B: 0, 1, 2 ... 239, the glyph codes of one band
+; The decorate pass's counters (WIN_HEADER), in the gap before the dialog block.
+DEC_I            = $0484        ; a count: header bytes skipped, attributes, glyphs drawn
+DEC_N            = $0485        ; icon bytes streamed, then the display name's kept characters
+DEC_W            = $0486        ; their width in pixels
 ; The open dialog, $0490-$04CF (GUI_DLG_OPEN and GUI_DLG_CLOSE; see "Dialogs" below).
 DLG_FIRST        = $0490        ; (the first byte of the block, for the asserts)
 DLG_TBL          = $0490        ; 2  the open dialog's table
@@ -387,6 +408,7 @@ WIN_RECSZ        = 16
 ; block too (MNU_SAVE: DLG_CX..DLG_NB, DLG_SPARE, DLG_MODE and the copy counters), for
 ; the same reason, so it adds no state of its own.
 .assert BAR_X + 16 = BAR_TBL && BAR_TBL + 2 <= DLG_FIRST, error, "dialog state overlaps the menu state"
+.assert BAR_TBL + 2 <= DEC_I && DEC_W < DLG_FIRST, error, "the decorate counters overlap"
 .assert BAR_X + MENU_MAX_TITLES + 1 = BAR_TBL, error, "the title limit's end sentinel is not BAR_X's last byte"
 .assert MENU_MAX_ITEMS / 3 + 1 <= DLG_MAX_BANDS, error, "a full drop-down touches more bands than there are spare sets"
 .assert (DLG_ROWS_40 + 4) / 3 <= DLG_MAX_BANDS, error, "the tallest dialog can touch more bands than there are spare sets"
@@ -2969,7 +2991,8 @@ GUI_DIR_WINDOW:
         BRA @draw
 @open:  JSR WIN_OPEN
 @draw:  JSR WIN_DRAW
-        JMP WIN_SHOW_LIST
+        JSR WIN_SHOW_LIST       ; the window whole, with default icons and 8.3 names,
+        JMP WIN_DECORATE        ;   before any file is opened
 
 ; ----------------------------------------------------------------
 ; GUI_WIN_CLICK - a press at (HIT_X, HIT_Y) with no menu open and off the bar's titles.
@@ -3325,6 +3348,187 @@ WIN_INFO:
         STA TXT_PTR+1
         JMP GUI_TEXT
 
+; ----------------------------------------------------------------
+; WIN_DECORATE - the second pass (Question 5, "Decorate"): each .PRG record of HDR_CODE
+; bytes or more is opened, its GUI header read by WIN_HEADER, and closed. It runs after
+; the listing is drawn, so FS_OPEN's directory scan never meets the enumerate pass's.
+; ----------------------------------------------------------------
+WIN_DECORATE:
+        JSR WIN_FIRST_REC
+        STZ WIN_I
+@rec:   LDA WIN_I
+        CMP WIN_N
+        BCS @done
+        JSR WIN_KIND
+        CMP #KIND_PRG
+        BNE @next
+        LDY #REC_SIZE+1         ; the size's middle and high bytes
+        LDA (MENU_PTR),Y
+        INY
+        ORA (MENU_PTR),Y
+        BNE @long
+        LDY #REC_SIZE
+        LDA (MENU_PTR),Y
+        CMP #HDR_CODE
+        BCC @next               ; too short for a header
+@long:  JSR WIN_LABEL           ; WIN_STR = the file's name
+        LDA #<WIN_STR
+        LDX #>WIN_STR
+        LDY #0                  ; read
+        JSR FS_OPEN
+        BCS @next
+        JSR WIN_HEADER
+        JSR FS_CLOSE
+@next:  JSR WIN_NEXT_REC
+        INC WIN_I
+        BRA @rec
+@done:  RTS
+
+; WIN_HEADER - read the open file's first HDR_CODE bytes at most. With a GUI header of
+; this version and a 2x2 icon, slot WIN_I gets its attributes, its glyphs (streamed into
+; the font sets as they are read, held nowhere) and its display name, unless empty, in place
+; of the 8.3 label, cut to the whole characters that fit the slot. Otherwise nothing is drawn. The
+; file is HDR_CODE bytes or more (WIN_DECORATE), so no read here meets its end.
+WIN_HEADER:
+        STZ DEC_I
+@skip:  JSR FS_GETB             ; the load address and the JMP
+        INC DEC_I
+        LDA DEC_I
+        CMP #HDR_MAGIC
+        BNE @skip
+        JSR FS_GETB
+        CMP #'G'
+        BNE @not
+        JSR FS_GETB
+        CMP #'U'
+        BNE @not
+        JSR FS_GETB
+        CMP #'I'
+        BNE @not
+        JSR FS_GETB
+        CMP #HDR_FORMAT
+        BNE @not
+        JSR FS_GETB             ; the flags
+        JSR FS_GETB
+        CMP #HDR_CELLS
+        BNE @not
+        JSR FS_GETB
+        CMP #HDR_CELLS
+        BEQ @gui
+@not:   RTS
+@gui:   JSR WIN_SLOT
+        STZ DEC_I               ; the attributes: cell DEC_I of the 2x2, row-major
+@attr:  LDA DEC_I
+        AND #1
+        CLC
+        ADC WIN_SX
+        ADC #ICON_DX
+        STA RC_X
+        LDA DEC_I
+        LSR
+        CLC
+        ADC WIN_SY
+        STA RC_Y
+        LDA #1
+        STA RC_W
+        STA RC_H
+        JSR FS_GETB
+        JSR GUI_RECT_COLOURS
+        INC DEC_I
+        LDA DEC_I
+        CMP #4
+        BNE @attr
+        LDA WIN_SY              ; the glyphs: two cells a row, one stream each
+        STA RC_Y
+        STZ DEC_N
+@row:   LDA WIN_SX
+        CLC
+        ADC #ICON_DX
+        LDX RC_Y
+        JSR GUI_PEN_AT
+        JSR GUI_MAP
+        JSR GUI_SEEK
+@byte:  JSR FS_GETB
+        STA VREG_FONT_DATA
+        INC DEC_N
+        LDA DEC_N
+        AND #31
+        BNE @byte
+        INC RC_Y
+        LDA DEC_N
+        CMP #64
+        BNE @row
+        JSR FS_GETB             ; the name's first byte: an empty name leaves the
+        CMP #0                  ;   8.3 label as it is
+        BNE @named
+        RTS
+@named: PHA
+        LDA WIN_SX              ; the 8.3 label's pixels cleared: the slot's third row
+        STA RC_X
+        LDA WIN_SY
+        CLC
+        ADC #2
+        STA RC_Y
+        LDA #SLOT_W
+        STA RC_W
+        LDA #1
+        STA RC_H
+        LDA #0
+        JSR GUI_RECT_PIXELS
+        STZ DEC_N               ; the name into WIN_STR: a NUL if it is under 16, but
+        STZ DEC_W               ;   drawn by count, since 16 characters leave no room
+        PLA
+@ch:    LDX DEC_N
+        STA WIN_STR,X
+        CMP #0
+        BEQ @pen
+        SEC                     ; its width, as GUI_STR_WIDTH looks it up
+        SBC #FONT_FIRST
+        BCC @bad
+        CMP #FONT_COUNT
+        BCC @have
+@bad:   LDA #'?'-FONT_FIRST
+@have:  ASL
+        TAX
+        LDA FONT_IDX+2,X
+        SEC
+        SBC FONT_IDX,X
+        CLC
+        ADC DEC_W
+        CMP #SLOT_W * 8 + 1
+        BCS @pen                ; the clip: this one would leave the slot
+        STA DEC_W
+        INC DEC_N
+        LDA DEC_N
+        CMP #HDR_CODE - HDR_NAME
+        BEQ @pen
+        JSR FS_GETB
+        BRA @ch
+@pen:   LDA WIN_SY              ; centred in the slot, as the 8.3 label was
+        INC A
+        INC A
+        TAX
+        LDA WIN_SX
+        JSR GUI_PEN_AT
+        LDA #SLOT_W * 8
+        SEC
+        SBC DEC_W
+        LSR
+        CLC
+        ADC MAP_X
+        STA MAP_X
+        BCC @draw
+        INC MAP_X+1
+@draw:  STZ DEC_I
+@glyph: LDX DEC_I
+        CPX DEC_N
+        BEQ @end
+        LDA WIN_STR,X
+        JSR GUI_GLYPH
+        INC DEC_I
+        BRA @glyph
+@end:   RTS
+
 ; WIN_SLOT - WIN_SX, WIN_SY = the top-left cell of slot WIN_I in the open window.
 WIN_SLOT:
         LDA WIN_I
@@ -3642,5 +3846,7 @@ BAND_LINE_HI:
 .export DLG_COPY_BAND           ; for the tests: the band copy, called alone (bd_6502kern-417)
 .export GUI_DIR_WINDOW, WIN_OPEN, WIN_DRAW, WIN_ERASE, WIN_LIST, WIN_SHOW_LIST
 .export ICON_PRG, ICON_TXT, ICON_BAS, ICON_FILE, ICON_FOLDER, STR_DISK
-.export GUI_LAUNCH
+.export GUI_LAUNCH, WIN_DECORATE
+.export HDR_JMP, HDR_MAGIC, HDR_VERSION, HDR_FLAGS, HDR_ICON_W, HDR_ICON_H, HDR_ATTRS, HDR_GLYPHS
+.export HDR_NAME, HDR_CODE, HDR_FORMAT, HDR_CELLS
 .export GUI_WIN_CLICK, GUI_CHDIR, DBL_CLICK_JIFFIES, START_NAME, DC_SLOT, DC_TIME, CLOSE_BOX

@@ -192,7 +192,8 @@ records these bytes and the clicks read them:
 | `$0472-$0481` | `BAR_X` | 16 | the cell each title's slot starts at, then the end of the last slot: at most 15 titles |
 | `$0482-$0483` | `BAR_TBL` | 2 | the bar's horizontal menu table (DESK's is `MENU_TAB`) |
 
-The bar's rectangle is not recorded: it is always cell row 0, all 80 cells. `$0484-$048F` is free.
+The bar's rectangle is not recorded: it is always cell row 0, all 80 cells. `$0484-$0486` hold the decorate pass's
+counters (question 5), and `$0487-$048F` is free.
 
 Two consequences. A **STOP** key press maps the monitor over the window, and `Q` returns to
 the DOS prompt, not the desktop: the GUI is dropped, and that is acceptable for a debugger
@@ -1092,6 +1093,12 @@ works in two passes and never interleaves them.
    header, question 6) straight into the icon's glyph slots through `VREG_FONT_DATA`, then `FS_CLOSE`. No
    icon is held in RAM.
 
+The decorate pass (`WIN_DECORATE`, bd_6502kern-kra) starts once the window is drawn whole with default icons
+and 8.3 names (ruling 157). It skips a file under 96 bytes without opening it, and changes a slot only for
+the `"GUI"` magic, version 1 and a 2 x 2 icon. The display name replaces the 8.3 label, cut to the whole
+characters that fit the slot's 96 pixels; an empty display name keeps the 8.3 label. A double-click still loads
+the file by its 8.3 name.
+
 Drawers (the DOS's one level of subdirectories, attribute `$10`) show as folder icons and do not nest.
 Entering one calls `FS_CHDIR` (shipped in DOS 1.27); going back calls it with an empty name. On entry the desktop
 reads the current drawer's name (`DOS_CWD_NAME`, 9 bytes in `dos.asm`, exported by `mfc.inc` since DOS 1.27) and on quit
@@ -1460,6 +1467,8 @@ interrupts masked: a nested `DEX`/`BNE` delay measures 5,067 cycles against 5,06
 | A 40-character line of proportional text | 16 ms | 50 ms | 50 ms | 104,990 to 105,267 cycles = 26.25 to 26.32 ms (1.58 frames) | met |
 | Full-screen redraw (repaint the desktop) | 112 ms | 500 ms | 1 s | 457,604 to 457,767 cycles = 114.40 to 114.44 ms (6.87 frames) | met |
 | DESK's entry to the directory window fully drawn, 24-entry root, slice 4, bd_6502kern-ij5 (font load, desktop, bar, pointer, bands, then the enumerate pass, the window and 24 icons with labels and the count) | none (ruling 112 set the budget at the full-redraw row's) | 500 ms | 1 s | 1,970,580 to 1,971,682 cycles = 492.64 to 492.92 ms (29.6 frames) | met |
+| DESK's entry to the window drawn whole with default icons, a drawer of 24 `.PRG` files with GUI headers, slice 6, bd_6502kern-kra (to the entry of `WIN_DECORATE`) | none | 500 ms | 500 ms | 1,815,632 to 1,816,742 cycles = 453.91 to 454.19 ms (27.2 frames), 8 frame phases | met |
+| From there to the last of the 24 icons and display names filled in, same runs (`HeaderTest.TwentyFourHeadedPrgsFillInAfterTheWindowIsDrawnWithinItsBudget`) | about 580 ms (the planner's estimate) | none (ruling 157) | none | 3,204,073 to 3,204,451 cycles = 801.02 to 801.11 ms (48.1 frames) | recorded |
 | Return from a launched program to DESK at rest, slice 5, bd_6502kern-e6c (from the program's exit instruction to `GUI_IDLE`: the cold start's font load, desktop, bar, pointer, bands and a 1-entry drawer's window; `LaunchTest.AProgramEndingInRtsBringsTheDesktopBackOnItsDrawer` and `LaunchTest.AProgramEndingInJmpDosWarmBringsTheDesktopBackOnItsDrawer`) | none | none this slice (ruling 144) | none | RTS: 689,553 cycles = 172.39 ms (10.3 frames). JMP `DOS_WARM` (the hook loads `/DESK.PRG` first): 694,886 cycles = 173.72 ms (10.4 frames). One run each | recorded |
 | The nine-band split, as CPU per frame | 1.4% | 5% | 10% | 1,025 to 1,027 cycles a frame = 1.54% of 66,667 | met |
 | Late band switches, idle, with no sound playing | none expected | 0 in 10 s | any repeatable visible glitch | 0 late of 24,000 switches in 3,000 frames (5 runs of 600 frames, 50 s) | met |
@@ -1510,7 +1519,9 @@ of two a row; and `GUI_INIT` paints the desktop only around the window (`GUI_PAI
 clears anyway. By the existing tests, a full desktop repaint is now 275,620 cycles = 68.91 ms (was 114 ms here, and
 567,000 cycles in DESK with the bands running) and the 40-character line 150,522 cycles = 37.63 ms (167,711 = 41.93 ms
 on this branch's base, with the bands running). The margin is small (7 ms): labels longer than the test's 10
-characters, or a slower enumerate, would pass the 500 ms budget before the 1 s failure line.
+characters, or a slower enumerate, would pass the 500 ms budget. Since bd_6502kern-kra the test fails over 500 ms
+(it failed over 1 s), and measures 1,966,148 to 1,967,324 cycles = 491.54 to 491.83 ms: the decorate pass's walk of
+24 records that open no file is inside it.
 
 **The largest dialog whose colour writes fit the blanking lines.** The open writes the dialog's colours just after
 it switches the bands, and the close restores them just after it switches back; both start at line 400 and must end
