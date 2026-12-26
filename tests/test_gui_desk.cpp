@@ -4040,10 +4040,11 @@ namespace
         // and the desktop pattern and bar outside it, untouched. With closeBox, the title
         // row's second cell shows the close box (a drawer's window, bd_6502kern-dgx); without
         // it, that cell is background like the rest of the row.
+        // atRest false: check the screen as it is now, without running to GUI_IDLE first.
         void expectWindow(const std::vector<Entry> &entries, const std::string &title, int count,
-                          bool closeBox = false)
+                          bool closeBox = false, bool atRest = true)
         {
-            ASSERT_NO_FATAL_FAILURE(runToIdle());
+            if (atRest) ASSERT_NO_FATAL_FAILURE(runToIdle());
             EXPECT_EQ(peek(WIN_N), count) << "records held";
             for (int cy = 0; cy < 25; ++cy)
                 for (int cx = 0; cx < 80; ++cx)
@@ -4114,6 +4115,31 @@ namespace
                 out.push_back({name, blob(10), ""});
             }
             return out;
+        }
+        // From DESK running: Quit, type `cmd`, and at DESK's entry ($B000) park the CPU
+        // until eighth `k` of a frame, then enter.
+        void enterDeskAtPhase(int k, const std::string &cmd)
+        {
+            auto *cpu = box_.getCpu();
+            const uint16_t entry = 0xB000;
+            constexpr uint16_t kSpin = 0x7D00;                    // user RAM: JMP to itself
+            ASSERT_NO_FATAL_FAILURE(quitThroughMenu());
+            ASSERT_EQ(bank(), 0);
+            for (char c : cmd) box_.getPia()->addKeypress(uint8_t(c));
+            for (long n = 0; cpu->reg.PC != entry; ++n)
+            {
+                ASSERT_LT(n, 40'000'000L) << "DESK never reached its entry";
+                tick();
+            }
+            poke(kSpin, 0x4C); poke(kSpin + 1, kSpin & 0xFF); poke(kSpin + 2, kSpin >> 8);
+            cpu->reg.PC = kSpin;                               // park until the phase
+            const uint64_t at = nextJiffy_ + uint64_t(k) * kCyclesPerFrame / 8;
+            for (long n = 0; cpu->getCycles() < at || inIrq_ || cpu->reg.PC != kSpin; ++n)
+            {
+                ASSERT_LT(n, 20'000'000L) << "never reached the phase";
+                tick();
+            }
+            cpu->reg.PC = entry;
         }
         static std::vector<Entry> rootOf(const std::vector<Fat16File> &more)
         {
@@ -4304,35 +4330,17 @@ namespace
     // Criterion 10: DESK's entry ($B000) to the window fully drawn (GUI_IDLE) for a
     // 24-entry root, 8 runs each started at a different eighth of a frame, with the jiffy
     // IRQ running throughout and the nine-band split from GUI_INIT's install on (the window
-    // is drawn over the running bands). Budget 500 ms; fails over 1 s (the full-redraw row).
+    // is drawn over the running bands). Every icon is a default one. Fails over 500 ms.
     TEST_F(WindowTest, DeskEntryToTheWindowDrawnFitsTheFullRedrawBudget)
     {
         const std::vector<Fat16File> more = fillers(22);
         ASSERT_NO_FATAL_FAILURE(bootWindow(more));
         auto *cpu = box_.getCpu();
-        const uint16_t entry = 0xB000;
-        constexpr uint16_t kSpin = 0x7D00;                    // user RAM: JMP to itself
         uint64_t lo = ~0ull, hi = 0;
         for (int k = 0; k < 8; ++k)
         {
             SCOPED_TRACE("run " + std::to_string(k));
-            ASSERT_NO_FATAL_FAILURE(quitThroughMenu());
-            ASSERT_EQ(bank(), 0);
-            for (char c : std::string("DESK\r")) box_.getPia()->addKeypress(uint8_t(c));
-            for (long n = 0; cpu->reg.PC != entry; ++n)
-            {
-                ASSERT_LT(n, 40'000'000L) << "DESK never reached its entry";
-                tick();
-            }
-            poke(kSpin, 0x4C); poke(kSpin + 1, kSpin & 0xFF); poke(kSpin + 2, kSpin >> 8);
-            cpu->reg.PC = kSpin;                               // park until the phase
-            const uint64_t at = nextJiffy_ + uint64_t(k) * kCyclesPerFrame / 8;
-            for (long n = 0; cpu->getCycles() < at || inIrq_ || cpu->reg.PC != kSpin; ++n)
-            {
-                ASSERT_LT(n, 20'000'000L) << "never reached the phase";
-                tick();
-            }
-            cpu->reg.PC = entry;
+            ASSERT_NO_FATAL_FAILURE(enterDeskAtPhase(k, "DESK\r"));
             const uint64_t t0 = cpu->getCycles(), irqs0 = bandIrqs_, frames0 = uint64_t(frames_);
             ASSERT_NO_FATAL_FAILURE(runToIdle());
             const uint64_t cycles = cpu->getCycles() - t0;
@@ -4346,10 +4354,10 @@ namespace
         }
         ASSERT_NO_FATAL_FAILURE(expectWindow(rootOf(more), "Disk", 24));
         std::printf("[ MEASURE ] DESK entry to the window drawn (24 entries), 8 runs: %llu to %llu cycles = %.2f to %.2f ms "
-                    "(budget 500 ms, fails over 1 s)\n",
+                    "(fails over 500 ms)\n",
                     static_cast<unsigned long long>(lo), static_cast<unsigned long long>(hi), lo / 4000.0, hi / 4000.0);
         RecordProperty("window_drawn_cycles_max", std::to_string(hi));
-        EXPECT_LE(hi, 4'000'000u) << "over 1 s: the full-redraw row's failure line";
+        EXPECT_LE(hi, 2'000'000u) << "over the 500 ms budget";
     }
 
     // ---- drawers: open by double-click, back by the close box, restore on quit -------
@@ -5245,6 +5253,342 @@ namespace
         ASSERT_NO_FATAL_FAILURE(startDesk("/DESK\r"));
         EXPECT_EQ(startName(), "TOOLS");
         EXPECT_EQ(peek(GUI_RETURN), 0);
+    }
+
+    // ---- a .PRG's GUI header: its own icon and display name in the window ---------------
+    // GUI slice 6, bd_6502kern-kra: docs/gui_os_design.md, Question 5 ("Decorate") and
+    // Question 6 ("The file layout"). Every test has a .PRG with a valid header in the window.
+
+    class HeaderTest : public LaunchTest
+    {
+    protected:
+        void SetUp() override
+        {
+            LaunchTest::SetUp();
+            labels_ = readLabels(GUI_LBL_PATH);             // the header's offsets, before a boot
+        }
+        size_t off(const char *name) { return labels_.at(name); }
+
+        // A headed .PRG as stored, header bytes at the module's own offsets: loaded at
+        // $0800, its JMP to `code`, which follows the header. `seed` makes its glyphs.
+        std::vector<uint8_t> headed(const std::string &display, uint8_t seed, const std::vector<uint8_t> &code = {})
+        {
+            std::vector<uint8_t> f(off("HDR_CODE"), 0);
+            f[1] = 0x08;
+            const uint16_t entry = uint16_t(0x0800 + off("HDR_CODE") - 2);
+            f[off("HDR_JMP")] = 0x4C;
+            f[off("HDR_JMP") + 1] = uint8_t(entry & 0xFF);
+            f[off("HDR_JMP") + 2] = uint8_t(entry >> 8);
+            std::memcpy(&f[off("HDR_MAGIC")], "GUI", 3);
+            f[off("HDR_VERSION")] = uint8_t(off("HDR_FORMAT"));
+            f[off("HDR_ICON_W")] = f[off("HDR_ICON_H")] = uint8_t(off("HDR_CELLS"));
+            const uint8_t attrs[4] = {0x1E, 0x2D, 0x3C, 0x4B};
+            std::memcpy(&f[off("HDR_ATTRS")], attrs, 4);
+            for (size_t i = 0; i < 64; ++i) f[off("HDR_GLYPHS") + i] = uint8_t(seed + i * 7);
+            std::memcpy(&f[off("HDR_NAME")], display.data(), std::min<size_t>(display.size(), 16));
+            f.insert(f.end(), code.begin(), code.end());
+            return f;
+        }
+
+        // Slot k's label row, its 12 cells: exactly `label`, centred, on background.
+        void expectLabelRow(const std::vector<uint8_t> &font, int k, const std::string &label)
+        {
+            std::vector<uint8_t> want(size_t(640) * 400, 0);
+            render(want, label, labelPen(k, label), slotY(k) + 2);
+            long wrong = 0;
+            for (int y = (slotY(k) + 2) * 16; y < (slotY(k) + 3) * 16; ++y)
+                for (int x = slotX(k) * 8; x < (slotX(k) + kSlotW) * 8; ++x)
+                    wrong += planePixel(font, x, y) != want[size_t(y) * 640 + size_t(x)];
+            EXPECT_EQ(wrong, 0) << "slot " << k << "'s label is not \"" << label << "\"";
+        }
+        void expectSlot(int k, const std::vector<uint8_t> &glyphs, const std::vector<uint8_t> &attrs,
+                        const std::string &label)
+        {
+            const std::vector<uint8_t> font = readFont(9);
+            EXPECT_EQ(iconAt(font, slotX(k) + kIconDx, slotY(k)), glyphs) << "slot " << k << "'s icon glyphs";
+            for (int q = 0; q < 4; ++q)
+                EXPECT_EQ(colour(slotX(k) + kIconDx + q % 2, slotY(k) + q / 2), attrs[size_t(q)])
+                    << "slot " << k << "'s attribute " << q;
+            expectLabelRow(font, k, label);
+        }
+        void expectHeader(int k, const std::vector<uint8_t> &file, const std::string &label)
+        {
+            const auto g = file.begin() + long(off("HDR_GLYPHS")), a = file.begin() + long(off("HDR_ATTRS"));
+            expectSlot(k, std::vector<uint8_t>(g, g + 64), std::vector<uint8_t>(a, a + 4), label);
+        }
+        void expectDefault(int k, const std::string &name)
+        {
+            expectSlot(k, romIcon(kProgram), std::vector<uint8_t>(4, kWinAttr), name);
+        }
+
+        // Root: DESK.PRG, BAD*.PRG, GOOD.PRG, SYSTEM. The bad files keep the default icon
+        // and their 8.3 names, the good one after them shows its own, and DESK still runs.
+        void expectBadFilesKeepTheDefault(const std::vector<std::vector<uint8_t>> &bad)
+        {
+            const std::vector<uint8_t> good = headed("Good App", 3);
+            std::vector<Fat16File> more;
+            for (size_t i = 0; i < bad.size(); ++i)
+                more.push_back({"BAD" + std::to_string(i) + ".PRG", bad[i], ""});
+            more.push_back({"GOOD.PRG", good, ""});
+            ASSERT_NO_FATAL_FAILURE(bootWindow(more));
+            for (size_t i = 0; i < bad.size(); ++i)
+            {
+                SCOPED_TRACE("bad file " + std::to_string(i));
+                expectDefault(int(i) + 1, "BAD" + std::to_string(i) + ".PRG");
+            }
+            expectHeader(int(bad.size()) + 1, good, "Good App");
+            click(titleX(0), 8);
+            EXPECT_NE(peek(MENU_OPEN), 0) << "File did not drop";
+            click(600, 380);
+            EXPECT_EQ(peek(MENU_OPEN), 0);
+            EXPECT_EQ(bank(), 2);
+        }
+
+        // Sixteen of the widest letter, and the prefix of them that fits a slot.
+        std::string wide() const { return std::string(16, 'W'); }
+        std::string clippedWide() { return std::string(size_t(kSlotW * 8 / font_.width('W')), 'W'); }
+
+        // Quit, start DESK again and run it to idle, with `watch` after every instruction.
+        void restartWatching(std::function<void()> watch)
+        {
+            ASSERT_NO_FATAL_FAILURE(enterDeskAtPhase(0, "DESK\r"));
+            onTick_ = std::move(watch);
+            ASSERT_NO_FATAL_FAILURE(runToIdle());
+            onTick_ = nullptr;
+        }
+    };
+
+    TEST_F(HeaderTest, AHeadedPrgShowsItsIconAttributesAndDisplayName)
+    {
+        const std::string narrow = "illiilliilliilli";      // 16 bytes, no NUL, and it fits
+        const std::vector<uint8_t> a = headed("Paint Shop", 1, std::vector<uint8_t>(40, 0xEA)),
+                                   b = headed(narrow, 90);
+        ASSERT_NO_FATAL_FAILURE(bootWindow({{"PAINT.PRG", a, ""}, {"THIN.PRG", b, ""}}));
+        ASSERT_LE(textWidth(narrow), kSlotW * 8);
+        expectHeader(1, a, "Paint Shop");
+        expectHeader(2, b, narrow);
+        expectDefault(0, "DESK.PRG");                       // no header of its own
+    }
+
+    TEST_F(HeaderTest, APrgWithoutTheGuiMagicShowsTheDefaultIconAndItsFileName)
+    {
+        std::vector<uint8_t> bad = headed("Not Shown", 40);
+        bad[off("HDR_MAGIC") + 2] = 'X';
+        expectBadFilesKeepTheDefault({bad});
+    }
+
+    TEST_F(HeaderTest, APrgOfAnotherHeaderVersionShowsTheDefaultIconAndItsFileName)
+    {
+        std::vector<uint8_t> bad = headed("Not Shown", 40);
+        bad[off("HDR_VERSION")] = 2;
+        expectBadFilesKeepTheDefault({bad});
+    }
+
+    TEST_F(HeaderTest, APrgShorterThanTheHeaderShowsTheDefaultIconAndItsFileName)
+    {
+        std::vector<uint8_t> cut = headed("Not Shown", 40);
+        cut.resize(off("HDR_CODE") - 1);                    // one byte short, all the glyphs there
+        expectBadFilesKeepTheDefault({cut, {0x00, 0x08, 0x60}});
+    }
+
+    TEST_F(HeaderTest, APrgWhoseIconIsNot2By2ShowsTheDefaultIconAndItsFileName)
+    {
+        std::vector<uint8_t> wider = headed("Not Shown", 40), shorter = headed("Not Shown", 50);
+        wider[off("HDR_ICON_W")] = 3;
+        shorter[off("HDR_ICON_H")] = 1;
+        expectBadFilesKeepTheDefault({wider, shorter});
+    }
+
+    // A valid header with an empty display name: its own icon over the file's 8.3 name.
+    TEST_F(HeaderTest, APrgWithAnEmptyDisplayNameKeepsItsFileName)
+    {
+        const std::vector<uint8_t> blank = headed("", 40), good = headed("Good App", 3);
+        ASSERT_NO_FATAL_FAILURE(bootWindow({{"BLANK.PRG", blank, ""}, {"GOOD.PRG", good, ""}}));
+        expectHeader(1, blank, "BLANK.PRG");
+        expectHeader(2, good, "Good App");
+    }
+
+    // The window is whole, every icon default and every name 8.3, when the first file is
+    // opened; the opens follow the enumerate pass; each reads at most the header and closes;
+    // and no byte of user RAM changes while the window is built.
+    TEST_F(HeaderTest, TheWindowIsWholeBeforeAnyFileIsOpenedAndNoUserRamChanges)
+    {
+        const std::vector<uint8_t> a = headed("Paint Shop", 1, std::vector<uint8_t>(600, 0xEA)),
+                                   b = headed("illiilliilliilli", 90);
+        const std::vector<Fat16File> more = {{"PAINT.PRG", a, ""}, {"THIN.PRG", b, ""}, {"TINY.PRG", blob(10), ""}};
+        ASSERT_NO_FATAL_FAILURE(bootWindow(more));
+        const std::vector<Entry> want = rootOf(more);
+        auto *cpu = box_.getCpu();
+        const uint16_t window = lbl("GUI_DIR_WINDOW");
+        bool building = false, looked = false, wasInIrq = false;
+        std::string calls;                                  // N FS_DIR_NEXT, O open, g getb, C close
+        std::vector<uint8_t> ram;
+        auto userRam = [&] {
+            std::vector<uint8_t> out;
+            for (uint32_t at = 0x0800; at <= 0x87FF; ++at) out.push_back(peek(uint16_t(at)));
+            return out;
+        };
+        ASSERT_NO_FATAL_FAILURE(restartWatching([&] {
+            const uint16_t pc = cpu->reg.PC;
+            if (!building && pc == window) { building = true; ram = userRam(); }
+            // An interrupt taken before an instruction shows its address twice: once
+            // before the entry, once after the RTI. Count the first only.
+            const bool returned = wasInIrq && !inIrq_;
+            wasInIrq = inIrq_;
+            if (!building || returned) return;
+            if (pc == 0xAF12) calls += 'N';
+            if (pc == 0xAF06) calls += 'g';
+            if (pc == 0xAF0C) calls += 'C';
+            if (pc == 0xAF03)
+            {
+                calls += 'O';
+                if (!looked)
+                {
+                    looked = true;
+                    SCOPED_TRACE("at the first FS_OPEN");
+                    expectWindow(want, "Disk", int(want.size()), false, false);
+                }
+            }
+        }));
+        ASSERT_TRUE(building && looked) << "no file was opened while the window was built";
+        EXPECT_TRUE(userRam() == ram) << "user RAM $0800-$87FF changed";
+        const size_t first = calls.find('O');
+        EXPECT_EQ(calls.find('N', first), std::string::npos) << "FS_DIR_NEXT after an FS_OPEN: " << calls;
+        int opens = 0;
+        for (size_t at = first; at < calls.size(); ++opens)
+        {
+            ASSERT_EQ(calls[at], 'O') << calls;
+            const size_t close = calls.find('C', at);
+            ASSERT_NE(close, std::string::npos) << "an open file was not closed: " << calls;
+            EXPECT_EQ(calls.substr(at + 1, close - at - 1), std::string(close - at - 1, 'g')) << calls;
+            EXPECT_LE(close - at - 1, off("HDR_CODE")) << "read past the header";
+            at = close + 1;
+        }
+        EXPECT_EQ(opens, 2) << "one open for each .PRG long enough for a header";
+        ASSERT_NO_FATAL_FAILURE(runToIdle());
+        expectHeader(1, a, "Paint Shop");
+        expectHeader(2, b, "illiilliilliilli");
+    }
+
+    // Root: DESK.PRG, GOOD.PRG, WIDE.PRG, SYSTEM: an undecorated slot is right of WIDE's.
+    TEST_F(HeaderTest, ASixteenByteNameOfTheWidestLettersDrawsNothingOutsideItsSlot)
+    {
+        const std::vector<uint8_t> good = headed("Good App", 3), w = headed(wide(), 60);
+        ASSERT_NO_FATAL_FAILURE(bootWindow({{"GOOD.PRG", good, ""}, {"WIDE.PRG", w, ""}}));
+        for (int c = 'A'; c <= 'z'; ++c)                    // no letter is wider than 'W'
+            if (std::isalpha(c)) ASSERT_LE(font_.width(c), font_.width('W'));
+        ASSERT_GT(textWidth(wide()), kSlotW * 8);
+        const uint16_t at = lbl("WIN_DECORATE");
+        std::vector<uint8_t> before;
+        ASSERT_NO_FATAL_FAILURE(restartWatching([&] {
+            if (box_.getCpu()->reg.PC == at) before = readFont(9);
+        }));
+        ASSERT_FALSE(before.empty()) << "the decorate pass never ran";
+        const std::vector<uint8_t> after = readFont(9);
+        auto inSlot = [](int k, int x, int y) {
+            return x >= slotX(k) * 8 && x < (slotX(k) + kSlotW) * 8 && y >= slotY(k) * 16 && y < (slotY(k) + kSlotH) * 16;
+        };
+        long outside = 0;
+        for (int y = 0; y < 400; ++y)
+            for (int x = 0; x < 640; ++x)
+                if (!inSlot(1, x, y) && !inSlot(2, x, y)) outside += planePixel(after, x, y) != planePixel(before, x, y);
+        EXPECT_EQ(outside, 0) << "pixels changed outside the headed files' slots";
+        expectHeader(1, good, "Good App");
+        expectHeader(2, w, clippedWide());
+    }
+
+    TEST_F(HeaderTest, ASixteenByteNameChangesNoByteAfterWinStr)
+    {
+        const std::string narrow = "illiilliilliilli";
+        const std::vector<uint8_t> w = headed(wide(), 60), thin = headed(narrow, 90);
+        ASSERT_NO_FATAL_FAILURE(bootWindow({{"WIDE.PRG", w, ""}, {"THIN.PRG", thin, ""}}));
+        constexpr uint16_t WIN_W = 0x04F6;                  // the byte after WIN_STR's 16
+        const uint16_t at = lbl("WIN_DECORATE");
+        // WIN_W on to the glyph ramp's end, then the listing's records.
+        auto bytes = [&] {
+            std::vector<uint8_t> out;
+            for (uint16_t a = WIN_W; a < 0x0600; ++a) out.push_back(peek(a));
+            for (uint16_t a = WIN_REC; a < 0x0800; ++a) out.push_back(peek(a));
+            return out;
+        };
+        std::vector<uint8_t> before;
+        ASSERT_NO_FATAL_FAILURE(restartWatching([&] {
+            if (box_.getCpu()->reg.PC != at) return;
+            poke(WIN_W, 0xA5);
+            poke(WIN_W + 1, 0xA5);
+            before = bytes();
+        }));
+        ASSERT_FALSE(before.empty()) << "the decorate pass never ran";
+        EXPECT_EQ(bytes(), before) << "a byte past WIN_STR changed";
+        expectHeader(1, w, clippedWide());
+        expectHeader(2, thin, narrow);
+    }
+
+    // The display name is only drawn: the double-click still loads the file by its name.
+    TEST_F(HeaderTest, ADoubleClickOnAHeadedPrgRunsTheFileNotItsDisplayName)
+    {
+        const std::vector<uint8_t> other = headed("Other App", 3),
+                                   run = headed("Paint Shop", 120, markBody(true));
+        ASSERT_NO_FATAL_FAILURE(bootWindow({{"OTHER.PRG", other, ""}, {"RUNME.PRG", run, ""}}));
+        expectHeader(1, other, "Other App");
+        expectHeader(2, run, "Paint Shop");
+        const uint16_t code = uint16_t(0x0800 + off("HDR_CODE") - 2);
+        const Run r = launchSlot(2, 0x0800, uint16_t(code + 5));
+        ASSERT_TRUE(r.entered && r.exited) << "the file was not loaded and run";
+        EXPECT_EQ(peek(kMark), 0x77);
+    }
+
+    // 24 headed files, in a drawer: DESK's entry ($B000) to the window drawn whole with
+    // default icons (WIN_DECORATE's entry), under 500 ms, and from there to the last icon
+    // filled in (GUI_IDLE), recorded with no budget. Eight phases, as the window's test.
+    TEST_F(HeaderTest, TwentyFourHeadedPrgsFillInAfterTheWindowIsDrawnWithinItsBudget)
+    {
+        std::vector<Fat16File> more;
+        std::vector<std::vector<uint8_t>> files;
+        for (int i = 0; i < 24; ++i)
+        {
+            char name[16];
+            std::snprintf(name, sizeof name, "PROG%02d.PRG", i);
+            files.push_back(headed("App " + std::to_string(i), uint8_t(i * 5 + 1)));
+            more.push_back({name, files.back(), "APPS"});
+        }
+        ASSERT_NO_FATAL_FAILURE(bootWindow(more, {"OPEN APPS\r"}, "/DESK\r"));
+        auto *cpu = box_.getCpu();
+        const uint16_t at = lbl("WIN_DECORATE");
+        uint64_t lo = ~0ull, hi = 0, fillLo = ~0ull, fillHi = 0;
+        for (int k = 0; k < 8; ++k)
+        {
+            SCOPED_TRACE("run " + std::to_string(k));
+            ASSERT_NO_FATAL_FAILURE(enterDeskAtPhase(k, "/DESK\r"));
+            const uint64_t t0 = cpu->getCycles();
+            for (long n = 0; cpu->reg.PC != at; ++n)
+            {
+                ASSERT_LT(n, 20'000'000L) << "the decorate pass never started";
+                tick();
+            }
+            const uint64_t t1 = cpu->getCycles();
+            ASSERT_NO_FATAL_FAILURE(runToIdle());
+            const uint64_t drawn = t1 - t0, filled = cpu->getCycles() - t1;
+            std::printf("[ MEASURE ] 24 headed .PRGs, run %d: window drawn %llu cycles = %.2f ms, icons filled %llu cycles = %.2f ms\n",
+                        k, static_cast<unsigned long long>(drawn), drawn / 4000.0,
+                        static_cast<unsigned long long>(filled), filled / 4000.0);
+            lo = std::min(lo, drawn);
+            hi = std::max(hi, drawn);
+            fillLo = std::min(fillLo, filled);
+            fillHi = std::max(fillHi, filled);
+            EXPECT_EQ(peek(WIN_N), 24);
+        }
+        std::printf("[ MEASURE ] 24 headed .PRGs, 8 runs: window drawn %llu to %llu cycles = %.2f to %.2f ms (budget 500 ms); "
+                    "icons filled %llu to %llu cycles = %.2f to %.2f ms (no budget)\n",
+                    static_cast<unsigned long long>(lo), static_cast<unsigned long long>(hi), lo / 4000.0, hi / 4000.0,
+                    static_cast<unsigned long long>(fillLo), static_cast<unsigned long long>(fillHi), fillLo / 4000.0,
+                    fillHi / 4000.0);
+        EXPECT_LE(hi, 2'000'000u) << "over the 500 ms budget";
+        for (int i = 0; i < 24; ++i)
+        {
+            SCOPED_TRACE("slot " + std::to_string(i));
+            expectHeader(i, files[size_t(i)], "App " + std::to_string(i));
+        }
     }
 
     // ---- the toolkit opened by a program ----------------------------------------------
