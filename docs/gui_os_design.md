@@ -1190,7 +1190,10 @@ The file menu (rename, delete, new drawer, copy) uses the existing calls. `FS_DE
 (**proposed**). COPY has no ABI entry (it is a shell command that
 reads the source into user RAM and writes it out), so the desktop does the same with `FS_OPEN`, `FS_GETB`
 and `FS_PUTB` in a loop, within the 32 KB limit, and reports `FILE TOO BIG` as the shell does. New drawer
-has no ABI entry either and is a follow-up for the same DOS ABI family as `FS_CHDIR`. Nothing it writes is
+has no ABI entry either and is a follow-up for the same DOS ABI family as `FS_CHDIR`. Slice 8 (question 7)
+builds the file menu. It also needs `FS_DROPDRAWER` to delete a drawer, and a selection to act on, since
+today a single press highlights nothing. Copying between drawers is left for later: slice 8's copy is a
+duplicate under a new name in the same drawer. Nothing it writes is
 a format the DOS cannot read back, so a disk edited on the desktop mounts on the host like any other.
 
 ## Question 6: Application model
@@ -1382,6 +1385,7 @@ ROM. Slice 0 is the measurement part 1 asked for, and its code does not merge.
 | 5 | **Launch and return** | Double-click a `.PRG`: the screen goes to text, the program runs, and quitting brings the desktop back | loader about 40 B plus teardown, and the 3 B `STZ GUI_RETURN` on quit and on cold start; `GUI_RETURN`, the NMI additions and the RESET line (kernel 18 B); the DOS hook 30 B (after the `STZ MODULE_BANK` that `DOS_WARM` now does on entry, DOS 1.26, so both paths return with the window unmapped) |
 | 6 | **Application model** | First, DESK moves to content-only menu and dialog tables, with the toolkit computing layout and refusing tables over its limits (question 3). Then `HELLO.PRG` with the GUI header shows its icon on the desktop and opens its dialog, from the desktop and standalone. **Shipped:** the content-only tables, the entry table at `$B000`, the header's icon and name in the directory window, `libmfcgui` (`gui_open`, `gui_close`, `gui_dialog`; no menus from a program yet) with its linker config and 26 KB limit, and `HELLO.PRG` | layout routines about 600 B (**estimate**), less the geometry they replace; `libmfcgui` about 400 lines of C and assembly (**estimate**); the entry table |
 | 7 | **Processes** | The desktop shows a clock and a blinking caret from the timer table | about 300 B (adapted from `process1.s`, `process2.s`) |
+| 8 | **File menu** | A click selects an icon, which is shown highlighted. The File menu renames the selection, deletes it (after a confirm dialog; a drawer must be empty), duplicates it under a new name in the same drawer, and makes a new drawer. The window re-lists after each, and every refusal (name taken, disk full, `FILE TOO BIG`, drawer not empty) is shown in a dialog | Selection highlighting; a text-field dialog command for names (question 3's "later controls"); `FS_NEWDRAWER` and `FS_DROPDRAWER` appended to the DOS ABI (the shell's `NEWDRAWER` and `DROPDRAWER` aren't in it), a `DOS_VERSION` bump, and `DOS_PTR2` in `mfc.inc`; the duplicate loop on `FS_OPEN`, `FS_GETB` and `FS_PUTB` within 32 KB. Module about 1.5 KB, DOS about 40 B (**estimates**); about 4 beads |
 
 Slices 0 to 2 are the minimum that shows a GUI. The kernel set is **one set**: the brief says a promoted
 related set moves together, so the implementation beads land it as a whole with slice 1 and the entries
