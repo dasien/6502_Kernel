@@ -3699,6 +3699,96 @@ namespace
         }
     }
 
+    // bd_6502kern-aav: the stated largest full-width dialog, 80x9, at the bottom of the screen
+    // (its worst place) writes every colour after its band switch before the frame's blanking
+    // lines end, on open and on close, from 8 starting points in the frame; 80x10 at the bottom
+    // is refused.
+    TEST_F(DialogTableTest, TheLargestFullWidthDialogAtTheBottomWritesItsColoursInTheBlankingLines)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootRefusals());
+        // With a title and both buttons, the most colour writes its size can have.
+        auto full = [](int rows)
+        {
+            Dialog d{{{kTitle, "Title"}, {kText, wide(80)}}, kSetPos, 0, 25 - rows};
+            for (int k = 1; k < rows - 5; ++k) d.cmds.push_back({kText, "x"});
+            d.cmds.push_back({kOk, ""});
+            d.cmds.push_back({kCancel, ""});
+            return d;
+        };
+        const Dialog most = full(9);
+        const Layout l = layoutOf(most);
+        ASSERT_EQ(l.cw, 80);
+        ASSERT_EQ(l.ch, 9);
+        ASSERT_EQ(l.cy + l.ch, 25) << "not at the bottom";
+
+        // The blanking lines of a frame: from the first cycle of line 400 to the frame's end.
+        const uint64_t blankStart = (kCyclesPerFrame * VIC::kVisibleLines + VIC::kLinesPerFrame - 1) / VIC::kLinesPerFrame;
+        const uint64_t window = kCyclesPerFrame - blankStart;
+
+        // Call `entry` and time each store to the colour port after its first BAND_SET change,
+        // from line 400 of the frame the change was made in.
+        auto measure = [&](const char *entry, int phaseNo, long wantWrites)
+        {
+            SCOPED_TRACE(std::string(entry) + " at phase " + std::to_string(phaseNo));
+            auto *cpu = box_.getCpu();
+            uint8_t bands[9];
+            for (int b = 0; b < 9; ++b) bands[b] = peek(uint16_t(BAND_SET + b));
+            bool switched = false;
+            uint64_t from = 0, last = 0;
+            long writes = 0, late = 0;
+            int store = -1;             // the PC of a store to the colour port, about to run
+            onTick_ = [&]
+            {
+                if (store >= 0 && cpu->reg.PC == store + 3)
+                {
+                    ++writes;
+                    last = cpu->getCycles() - from;
+                    late += last > window;
+                }
+                for (int b = 0; b < 9 && !switched; ++b)
+                    if (peek(uint16_t(BAND_SET + b)) != bands[b])
+                    {
+                        switched = true;
+                        from = nextJiffy_ - kCyclesPerFrame + blankStart;
+                        EXPECT_GE(cpu->getCycles(), from) << "switched before the blanking lines";
+                    }
+                const uint16_t pc = cpu->reg.PC;
+                store = switched && peek(pc) == 0x8D
+                        && (peek(uint16_t(pc + 1)) | (peek(uint16_t(pc + 2)) << 8)) == VIC::kRegColor ? pc : -1;
+            };
+            callAtPhase(labels_.at(entry), kTable & 0xFF, kTable >> 8, phase(phaseNo));
+            onTick_ = nullptr;
+            EXPECT_TRUE(switched) << "no band was switched";
+            EXPECT_EQ(writes, wantWrites) << "colour writes after the switch";
+            EXPECT_EQ(late, 0) << "colour writes past the blanking lines: the last ends " << last
+                               << " cycles after line 400, the window is " << window;
+            return last;
+        };
+
+        pokeDialog(most);
+        const std::vector<uint8_t> before = planes();
+        uint64_t openMax = 0, closeMax = 0;
+        for (int k = 0; k < 8; ++k)
+        {
+            // The body, the title row again and the two buttons; then every cell once.
+            openMax = std::max(openMax, measure("GUI_DLG_OPEN", k, 80 * 9 + 80 + 2 * 8));
+            ASSERT_NE(peek(DLG_OPEN), 0);
+            closeMax = std::max(closeMax, measure("GUI_DLG_CLOSE", k, 80 * 9));
+            ASSERT_EQ(peek(DLG_OPEN), 0);
+            EXPECT_EQ(planes(), before);
+        }
+        std::printf("[ MEASURE ] 80x9 dialog at the bottom, 8 phases: last colour write after line 400, open %llu, "
+                    "close %llu cycles; the blanking lines are %llu cycles\n",
+                    static_cast<unsigned long long>(openMax), static_cast<unsigned long long>(closeMax),
+                    static_cast<unsigned long long>(window));
+
+        const Dialog over = full(10);
+        ASSERT_EQ(layoutOf(over).ch, 10);
+        ASSERT_EQ(layoutOf(over).cy + layoutOf(over).ch, 25) << "not at the bottom";
+        pokeDialog(over);
+        ASSERT_NO_FATAL_FAILURE(expectDialogRefused(kETall));
+    }
+
     TEST_F(DialogTableTest, ADialogWiderThanTheScreenIsRefusedUntouched)
     {
         ASSERT_NO_FATAL_FAILURE(bootRefusals());
