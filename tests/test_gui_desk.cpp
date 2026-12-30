@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -30,6 +31,7 @@
 #include "computer/Memory.h"
 #include "computer/Mouse.h"
 #include "computer/PIA.h"
+#include "computer/RTC.h"
 #include "computer/VIC.h"
 #include "support/fat16_image.h"
 
@@ -139,11 +141,18 @@ namespace
         return inWindow(cx, cy) ? (cy == kWinCy ? kWinTitleAttr : kWinAttr) : cy == 0 ? kBarAttr : kDeskAttr;
     }
 
+    // The menu bar's clock (slice 7): its cells on row 0, the digits a cell in.
+    constexpr int kClockCx = 74, kClockCw = 6;
+
     class DeskTest : public ::testing::Test
     {
     protected:
         void SetUp() override
         {
+            // The RTC's time stands still, so the clock on DESK's bar changes only when a
+            // test calls setClock, and planes() can be compared across any run.
+            box_.getRtc()->setTimeProvider([this] { return now_; });
+            setClock(12, 34);
             deskPrg_ = readFile(DESK_PRG_PATH);
             ASSERT_FALSE(deskPrg_.empty()) << "no DESK.PRG at " << DESK_PRG_PATH;
         }
@@ -151,6 +160,16 @@ namespace
         void TearDown() override
         {
             if (!image_.empty()) std::remove(image_.c_str());
+        }
+
+        // The time the RTC gives from its next latch on: h:m in the host's own time zone.
+        void setClock(int h, int m)
+        {
+            std::tm t{};
+            t.tm_year = 126; t.tm_mon = 5; t.tm_mday = 15;      // a day with no DST change
+            t.tm_hour = h; t.tm_min = m;
+            t.tm_isdst = -1;
+            now_ = std::mktime(&t);
         }
 
         // Boot to the ] prompt from a disk that holds DESK.PRG.
@@ -518,6 +537,7 @@ namespace
         bool inIrq_ = false, episodeIsBand_ = false;
         uint64_t episode_ = 0, bandCycles_ = 0, bandIrqs_ = 0;
 
+        std::time_t now_ = 0;
         Computer::Computer6502 box_;
         std::vector<uint8_t> deskPrg_;
         std::string image_;
@@ -1125,7 +1145,9 @@ namespace
         EXPECT_EQ(slotStart(0), 0);
         EXPECT_EQ(slotStart(1), 6 * 8);
         EXPECT_EQ(slotStart(2), 12 * 8);
-        // Everything in the bar that no title covers is background.
+        // Everything in the bar that no title or the clock covers is background (what the
+        // clock's cells hold is ClockTest's).
+        for (int x = kClockCx * 8; x < (kClockCx + kClockCw) * 8; ++x) covered[size_t(x)] = 1;
         long stray = 0;
         for (int y = 0; y < 16; ++y)
             for (int x = 0; x < 640; ++x)
@@ -4452,6 +4474,7 @@ namespace
                     static_cast<unsigned long long>(lo), static_cast<unsigned long long>(hi), lo / 4000.0, hi / 4000.0);
         RecordProperty("window_drawn_cycles_max", std::to_string(hi));
         EXPECT_LE(hi, 2'000'000u) << "over the 500 ms budget";
+        EXPECT_LE(hi, 1'976'000u) << "over the 494.00 ms start-up ceiling (ruling 182)";
     }
 
     // ---- drawers: open by double-click, back by the close box, restore on quit -------
@@ -5591,7 +5614,8 @@ namespace
         long outside = 0;
         for (int y = 0; y < 400; ++y)
             for (int x = 0; x < 640; ++x)
-                if (!drawnByGood(x, y) && !inSlot(2, x, y)) outside += planePixel(after, x, y) != planePixel(before, x, y);
+                if (y < 16 && x >= kClockCx * 8) continue;      // the clock, first shown in this run
+                else if (!drawnByGood(x, y) && !inSlot(2, x, y)) outside += planePixel(after, x, y) != planePixel(before, x, y);
         EXPECT_EQ(outside, 0) << "pixels changed outside WIDE's slot and GOOD's icon and label";
         expectHeader(1, good, "Good App");
         expectHeader(2, w, clippedWide());
@@ -7041,5 +7065,368 @@ namespace
             top = std::max(top, end);
         }
         EXPECT_GT(top, 0x6F00) << "the heap was not filled up to its end";
+    }
+
+    // ---- the clock and its timer table (GUI slice 7, bd_6502kern-8mp) --------------
+    class ClockTest : public LaunchTest
+    {
+    protected:
+        static constexpr long kShown = 70;              // a new minute shows within this many frames
+        // User RAM for a test's own process table: its routines, and a run counter each.
+        static constexpr uint16_t kProcs = 0x7C00, kRoutines = 0x7C20, kRuns = 0x7C40;
+
+        // The bar's last six cells show `text` and nothing else, in the bar's colours.
+        void expectClock(const std::string &text)
+        {
+            const std::vector<uint8_t> font = readFont(9);
+            std::vector<uint8_t> want(size_t(640) * 400, 0);
+            render(want, text, (kClockCx + 1) * 8, 0);
+            long wrong = 0, ink = 0;
+            for (int y = 0; y < 16; ++y)
+                for (int x = kClockCx * 8; x < (kClockCx + kClockCw) * 8; ++x)
+                {
+                    ink += planePixel(font, x, y);
+                    wrong += planePixel(font, x, y) != want[size_t(y) * 640 + size_t(x)];
+                }
+            EXPECT_EQ(wrong, 0) << "the clock's pixels are not \"" << text << "\"";
+            EXPECT_GT(ink, 20) << "nothing is drawn where the clock belongs";
+            for (int cx = kClockCx; cx < kClockCx + kClockCw; ++cx)
+            {
+                EXPECT_EQ(colour(cx, 0), kBarAttr) << "clock cell " << cx;
+                EXPECT_EQ(box_.getVideoChip()->getCharacterAt(uint16_t(cx), 0), cx);
+            }
+        }
+        // planes() with the pixels of the clock's cells (and nothing else) left out.
+        std::vector<uint8_t> planesButTheClock()
+        {
+            std::vector<uint8_t> p = planes();
+            std::fill(p.begin() + kClockCx * 16, p.begin() + (kClockCx + kClockCw) * 16, uint8_t(0));
+            return p;
+        }
+
+        // Replace DESK's processes by the test's: routine k is INC kRuns+k / RTS.
+        void installProcs(const std::vector<uint8_t> &intervals)
+        {
+            ASSERT_GE(lbl("PROC_MAX"), 4);
+            for (size_t k = 0; k < lbl("PROC_MAX"); ++k)
+            {
+                const uint16_t at = routine(k), runs = uint16_t(kRuns + k), e = uint16_t(kProcs + 3 * k);
+                poke(at, 0xEE); poke(uint16_t(at + 1), runs & 0xFF); poke(uint16_t(at + 2), runs >> 8);
+                poke(uint16_t(at + 3), 0x60);
+                poke(runs, 0);
+                poke(e, at & 0xFF); poke(uint16_t(e + 1), at >> 8);
+                poke(uint16_t(e + 2), k < intervals.size() ? intervals[k] : 0);
+            }
+            callAX(lbl("GUI_PROC_INIT"), kProcs & 0xFF, kProcs >> 8);
+        }
+        static uint16_t routine(size_t k) { return uint16_t(kRoutines + 4 * k); }
+        int runs(size_t k) { return peek(uint16_t(kRuns + k)); }
+
+        // The frame of each entry to `at` over n frames, and how many were made inside an
+        // interrupt. (An interrupt taken at the entry comes back to it: not a second entry.)
+        std::vector<long> entries(uint16_t at, long n, long *fromIrq)
+        {
+            std::vector<long> out;
+            bool was = inIrq_;
+            onTick_ = [&, at] {
+                const bool now = inIrq_;
+                if (box_.getCpu()->reg.PC == at && !(was && !now))
+                {
+                    out.push_back(frames_);
+                    if (now) ++*fromIrq;
+                }
+                was = now;
+            };
+            runFrames(n);
+            onTick_ = nullptr;
+            return out;
+        }
+
+        // From DESK's entry with the state page as it is: the table is set up before the first
+        // band interrupt, no process runs before GUI_IDLE, and then the clock shows and moves.
+        void expectTheClockComesUp()
+        {
+            int frozen = -1, due = -1, pend = -1;
+            bool early = false;
+            auto *cpu = box_.getCpu();
+            onTick_ = [&] {
+                if (cpu->reg.PC == bandIrq_ && frozen < 0)
+                {
+                    frozen = peek(lbl("PROC_FROZEN"));
+                    due = peek(lbl("PROC_DUE"));
+                    pend = peek(lbl("PROC_PEND"));
+                }
+                if (cpu->reg.PC == lbl("GUI_CLOCK")) early = true;
+            };
+            ASSERT_NO_FATAL_FAILURE(runToIdle());
+            onTick_ = nullptr;
+            EXPECT_EQ(frozen, 0x0F) << "a process was running at the first band interrupt";
+            EXPECT_EQ(due, 0) << "a process was due at the first band interrupt";
+            EXPECT_EQ(pend, 0x01) << "not the clock's process, alone, waiting to start";
+            EXPECT_FALSE(early) << "the clock ran before the window was drawn";
+            expectTheClockRuns();
+        }
+        void expectTheClockRuns()
+        {
+            runFrames(kShown);
+            expectClock("12:34");
+            setClock(12, 35);
+            runFrames(kShown);
+            expectClock("12:35");
+        }
+    };
+
+    // Criterion 1.
+    TEST_F(ClockTest, TheBarsRightEndShowsTheTimeInTwentyFourHourDigits)
+    {
+        setClock(0, 0);
+        ASSERT_NO_FATAL_FAILURE(bootWindow({}));
+        expectClock("00:00");
+        EXPECT_LE(slotStart(int(bar_.items.size())), kClockCx * 8) << "a title's slot reaches the clock";
+        struct T { int h, m; const char *text; };
+        for (const T &t : {T{9, 5, "09:05"}, T{12, 0, "12:00"}, T{13, 47, "13:47"}, T{20, 8, "20:08"}, T{23, 59, "23:59"},
+                           T{0, 0, "00:00"}})
+        {
+            SCOPED_TRACE(t.text);
+            setClock(t.h, t.m);
+            runFrames(kShown);
+            expectClock(t.text);
+        }
+    }
+
+    // Criterion 2.
+    TEST_F(ClockTest, ANewMinuteChangesOnlyTheClocksCellsAndTheSameMinuteChangesNothing)
+    {
+        setClock(9, 5);
+        ASSERT_NO_FATAL_FAILURE(bootWindow({}));
+        const std::vector<uint8_t> before = planes(), rest = planesButTheClock();
+        expectClock("09:05");
+        setClock(9, 6);
+        runFrames(kShown);
+        expectClock("09:06");
+        EXPECT_TRUE(planes() != before);
+        EXPECT_TRUE(planesButTheClock() == rest) << "something outside the clock's cells changed";
+
+        const std::vector<uint8_t> still = planes();
+        long fromIrq = 0;
+        EXPECT_TRUE(entries(lbl("GUI_CLOCK_SHOWN"), 300, &fromIrq).empty()) << "drawn again in the same minute";
+        EXPECT_TRUE(planes() == still) << "the screen changed while the minute did not";
+    }
+
+    // Criterion 3. The clock's own routine, then one of the test's.
+    TEST_F(ClockTest, AProcessRunsFromTheMainLoopOnceEveryInterval)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootWindow({}));
+        long fromIrq = 0;
+        EXPECT_GE(entries(lbl("GUI_CLOCK"), 330, &fromIrq).size(), 10u) << "the clock's process is not running";
+        EXPECT_EQ(fromIrq, 0) << "the clock was entered from inside the interrupt";
+
+        for (const int n : {1, 7, 30})
+        {
+            SCOPED_TRACE("interval " + std::to_string(n));
+            ASSERT_NO_FATAL_FAILURE(installProcs({uint8_t(n)}));
+            const std::vector<long> at = entries(routine(0), 12 * n + 3, &fromIrq);
+            EXPECT_EQ(fromIrq, 0) << "a routine was entered from inside the interrupt";
+            ASSERT_GE(at.size(), 12u);
+            // The first run is the start's own; the intervals counted are those after it.
+            for (size_t i = 2; i < at.size(); ++i)
+                EXPECT_EQ(at[i] - at[i - 1], n) << "frames between runs " << i - 1 << " and " << i;
+        }
+    }
+
+    // Criterion 4: four processes at once, each on its own interval, and one frozen.
+    TEST_F(ClockTest, FourProcessesKeepTheirOwnIntervalsAndAFrozenOneNeitherCountsNorRuns)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootWindow({}));
+        const std::vector<uint8_t> every = {2, 5, 9, 30};
+        ASSERT_NO_FATAL_FAILURE(installProcs(every));
+        runFrames(5);                                   // started, and each has run once at least
+        auto counts = [&] { return std::vector<int>{runs(0), runs(1), runs(2), runs(3)}; };
+        std::vector<int> was = counts();
+        runFrames(90);
+        for (size_t k = 0; k < 4; ++k) EXPECT_EQ(counts()[k] - was[k], 90 / every[k]) << "process " << k;
+
+        // Freeze process 1 between two passes, with its due mark set as well: still no run.
+        const uint16_t frozen = lbl("PROC_FROZEN"), due = lbl("PROC_DUE"), left = uint16_t(lbl("PROC_COUNT") + 1);
+        ASSERT_NO_FATAL_FAILURE(runToIdle());
+        poke(frozen, uint8_t(peek(frozen) | 0x02));
+        poke(due, uint8_t(peek(due) | 0x02));
+        was = counts();
+        const int count = peek(left);
+        runFrames(90);
+        EXPECT_EQ(runs(1), was[1]) << "a frozen process ran";
+        EXPECT_EQ(peek(left), count) << "a frozen process was counted down";
+        for (size_t k : {size_t(0), size_t(2), size_t(3)})
+            EXPECT_EQ(counts()[k] - was[k], 90 / every[k]) << "process " << k;
+
+        ASSERT_NO_FATAL_FAILURE(runToIdle());
+        poke(frozen, uint8_t(peek(frozen) & ~0x02));
+        runFrames(20);
+        EXPECT_GE(runs(1) - was[1], 4) << "unfrozen, it did not go on";
+    }
+
+    // Criterion 5: with $0400-$07FF all $FF as DESK starts.
+    TEST_F(ClockTest, DeskStartsAndShowsTheTimeWithTheStatePageFullOfFF)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootFiles({}));
+        ASSERT_TRUE(font_.load());
+        ASSERT_NO_FATAL_FAILURE(startClock());
+        for (char c : std::string("DESK\r")) box_.getPia()->addKeypress(uint8_t(c));
+        ASSERT_NO_FATAL_FAILURE(runTo(0xB000));
+        for (uint16_t a = 0x0400; a < 0x0800; ++a) poke(a, 0xFF);
+        ASSERT_NO_FATAL_FAILURE(expectTheClockComesUp());
+    }
+
+    // Criterion 5: and after a launched program that wrote all of it, by either way back.
+    TEST_F(ClockTest, TheClockComesBackAfterAProgramThatOverwroteTheStatePage)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootWindow({{"RTS.PRG", prg(0x0800, trashBody(true)), ""},
+                                            {"WARM.PRG", prg(0x0800, trashBody(false)), ""}}));
+        for (int slot : {1, 2})                         // DESK.PRG, RTS.PRG, WARM.PRG, SYSTEM
+        {
+            SCOPED_TRACE("slot " + std::to_string(slot));
+            setClock(12, 34);
+            bool trashed = false;
+            const Run r = launchSlot(slot, 0x0800, 0x0818, nullptr, [&] {
+                trashed = true;
+                for (uint16_t a = 0x0400; a < 0x0800; ++a) trashed = trashed && peek(a) == kTrash;
+            });
+            ASSERT_TRUE(r.entered && r.exited && r.reentered);
+            EXPECT_TRUE(trashed) << "the program did not overwrite all of $0400-$07FF";
+            expectTheClockRuns();
+        }
+    }
+
+    // Criterion 6: under an open drop-down.
+    TEST_F(ClockTest, TheMinuteChangesUnderAnOpenMenuAndTheCloseRestoresTheRest)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootWindow({}));
+        const std::vector<uint8_t> rest = planesButTheClock();
+        expectClock("12:34");
+        click(titleX(0), 8);
+        ASSERT_NE(peek(MENU_OPEN), 0);
+        setClock(12, 35);
+        runFrames(kShown);
+        EXPECT_NE(peek(MENU_OPEN), 0);
+        expectClock("12:35");
+        click(600, 380);
+        ASSERT_EQ(peek(MENU_OPEN), 0);
+        ASSERT_NO_FATAL_FAILURE(runToIdle());
+        expectClock("12:35");
+        EXPECT_TRUE(planesButTheClock() == rest) << "the close did not restore the screen";
+    }
+
+    // Criterion 6: and while File > Dialog's dialog runs its own loop.
+    TEST_F(ClockTest, TheMinuteChangesUnderAnOpenDialogAndTheCloseRestoresTheRest)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootWindow({}));
+        const std::vector<uint8_t> rest = planesButTheClock();
+        expectClock("12:34");
+        ASSERT_NO_FATAL_FAILURE(openFromMenu());
+        setClock(12, 35);
+        runFrames(kShown);
+        EXPECT_NE(peek(DLG_OPEN), 0);
+        expectClock("12:35");
+        ASSERT_NO_FATAL_FAILURE(sendKey('\r'));
+        ASSERT_NO_FATAL_FAILURE(runToIdle());
+        ASSERT_EQ(peek(DLG_OPEN), 0);
+        expectClock("12:35");
+        EXPECT_TRUE(planesButTheClock() == rest) << "the close did not restore the screen";
+    }
+
+    // Criterion 7: when the clock first shows, for the 24-entry root and from the same eight
+    // phases as WindowTest.DeskEntryToTheWindowDrawnFitsTheFullRedrawBudget.
+    TEST_F(ClockTest, DeskEntryToTheClockFirstShownIsMeasured)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootWindow(fillers(22)));
+        auto *cpu = box_.getCpu();
+        uint64_t lo = ~0ull, hi = 0;
+        for (int k = 0; k < 8; ++k)
+        {
+            SCOPED_TRACE("run " + std::to_string(k));
+            ASSERT_NO_FATAL_FAILURE(enterDeskAtPhase(k, "DESK\r"));
+            const uint64_t t0 = cpu->getCycles();
+            bool drawn = false;
+            onTick_ = [&] { if (cpu->reg.PC == idle_) drawn = true; };
+            ASSERT_NO_FATAL_FAILURE(runTo(lbl("GUI_CLOCK_SHOWN")));
+            onTick_ = nullptr;
+            const uint64_t cycles = cpu->getCycles() - t0;
+            lo = std::min(lo, cycles);
+            hi = std::max(hi, cycles);
+            EXPECT_TRUE(drawn) << "the clock was shown before the window was drawn";
+            EXPECT_EQ(peek(WIN_N), 24);
+            expectClock("12:34");
+        }
+        std::printf("[ MEASURE ] DESK entry to the clock first shown (24 entries), 8 runs: %llu to %llu cycles = %.2f to "
+                    "%.2f ms\n",
+                    static_cast<unsigned long long>(lo), static_cast<unsigned long long>(hi), lo / 4000.0, hi / 4000.0);
+        RecordProperty("clock_shown_cycles_max", std::to_string(hi));
+    }
+
+    // Criterion 9: the clock is DESK's. A program's display, in the toolkit's event loop and in
+    // a dialog's, stays the plain desktop while minutes pass, and the entry table is as it was.
+    TEST_F(ToolkitTest, AProgramsDisplayShowsNoClock)
+    {
+        const Dialog d = okCancel();
+        ASSERT_NO_FATAL_FAILURE(bootProgram({d}));
+        ASSERT_NO_FATAL_FAILURE(runToOpen());
+        ASSERT_NO_FATAL_FAILURE(runToOpened());
+        auto barRowIsDesktop = [&] {
+            const std::vector<uint8_t> font = readFont(9);
+            long wrong = 0;
+            for (int y = 0; y < 16; ++y)
+                for (int x = 0; x < 640; ++x) wrong += planePixel(font, x, y) != ((kDeskPattern[y & 7] >> (7 - x % 8)) & 1);
+            return wrong == 0 && rectIs(0, 0, 80, 1, kDeskAttr);
+        };
+        const std::vector<uint8_t> before = planes();
+        EXPECT_TRUE(barRowIsDesktop());
+
+        go(0);
+        ASSERT_NO_FATAL_FAILURE(runTo(dlgIdle_));
+        setClock(12, 35);
+        runFrames(120);
+        EXPECT_TRUE(barRowIsDesktop()) << "something was drawn on row 0 under the dialog";
+        ASSERT_NO_FATAL_FAILURE(clickButton(0, d, 0));
+        EXPECT_TRUE(planes() == before);
+
+        // The event loop: JSR $B00F from the program's hold.
+        auto *cpu = box_.getCpu();
+        const uint16_t ret = uint16_t(idle_ - 1);
+        cpu->pushByte(uint8_t(ret >> 8));
+        cpu->pushByte(uint8_t(ret & 0xFF));
+        cpu->reg.PC = 0xB00F;
+        ASSERT_NO_FATAL_FAILURE(runTo(lbl("GUI_IDLE")));
+        runFrames(60);
+        setClock(12, 36);
+        runFrames(120);
+        EXPECT_TRUE(planes() == before) << "a program's display changed with the time";
+
+        // $B000: seven JMPs, to these, and then the desktop's code.
+        const std::vector<uint8_t> rom = readFile(GUI_ROM_PATH);
+        size_t at = 0;
+        for (const char *name : {"GUI_DESKTOP", "GUI_OPEN", "GUI_CLOSE", "GUI_DIALOG", "GUI_SHOW_BAR", "GUI_RUN", "GUI_END_RUN"})
+        {
+            EXPECT_EQ(rom[at], 0x4C) << name;
+            EXPECT_EQ(rom[at + 1] | (rom[at + 2] << 8), lbl(name)) << name;
+            at += 3;
+        }
+        EXPECT_EQ(lbl("GUI_DESKTOP"), 0xB000 + at) << "the entry table grew";
+    }
+
+    // Criterion 9: and has no running process, whatever the state page held as it opened.
+    TEST_F(ToolkitTest, AProgramsDisplayHasNoRunningProcess)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootProgram({}));
+        ASSERT_NO_FATAL_FAILURE(runToOpen());
+        const uint16_t frozen = lbl("PROC_FROZEN"), due = lbl("PROC_DUE"), pend = lbl("PROC_PEND");
+        poke(frozen, 0);
+        poke(due, 0xFF);
+        poke(pend, 0xFF);
+        ASSERT_NO_FATAL_FAILURE(runToOpened());
+        ASSERT_NO_FATAL_FAILURE(call(lbl("GUI_PROCS_RUN")));
+        runFrames(60);
+        EXPECT_EQ(peek(frozen), 0x0F);
+        EXPECT_EQ(peek(due), 0);
+        EXPECT_EQ(peek(pend), 0);
     }
 }

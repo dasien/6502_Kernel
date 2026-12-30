@@ -1,7 +1,7 @@
 ; ================================================================
 ; gui.asm - the MFC desktop (DESK), as module bank 2
 ; ================================================================
-; Version:      0.10 (slice 6: a program's own menu bar and event loop)
+; Version:      0.11 (slice 7: the timer table, and the menu bar's clock)
 ; Bank:         2 (MODULE_BANK), entry table at $B000 (GUI_ENTRY)
 ;
 ; Reached from DESK.PRG (programs/desk), a 21-byte stub that maps bank 2 and jumps to
@@ -27,9 +27,11 @@
 ;     touches no other shared VIC state;
 ;   - a parameterised VIC command from the main line runs inside PHP / SEI ... PLP
 ;     (GUI_FONT_SET), because the handler shares VREG_CMD_PARAM;
-;   - nothing else in the GUI runs from the IRQ but K_PTR_POLL and the press-flag step
-;     after it, once a frame, from the last band's interrupt (the pointer, sprite 16;
-;     Question 2). The main loop consumes the flag and calls the vectors (no queue).
+;   - nothing else in the GUI runs from the IRQ but three steps, once a frame, from the
+;     last band's interrupt: K_PTR_POLL (the pointer, sprite 16; Question 2), the timer
+;     table's countdown (GUI_PROC_TICK) and the press flag. The last two only count and mark:
+;     the main loop consumes the marks, and calls the vectors and the processes that are due
+;     (no queue). No process's routine is ever entered from the interrupt.
 ; ================================================================
 
 .PC02
@@ -275,7 +277,21 @@ DCK_GROUP        = MAP_FONT+1   ;    the button row's width in cells
 ; ---- state page $0400-$07FF ----
 BAND_SET         = $0400        ; 16 B: font set of each band, indexed by band (9 used)
 BAND_IDX         = $0410        ;    the band whose start the next raster IRQ switches to
-; Drawer navigation (slice 4, "The directory window" below), in the gap after BAND_IDX:
+; The timer table (slice 7, "Processes" below), in the gaps around the drawer state: a bit a
+; process (PROC_MASK) in each flag byte, so the interrupt sets and the main line clears with
+; TSB and TRB, and neither can lose the other's. The interrupt reads only these, never zero page.
+PROC_MAX         = 4            ; processes the table holds
+PROC_ENTRY       = 3            ; bytes a process in the table given to GUI_PROC_INIT
+PROC_ALL         = $0F          ; every process's bit
+PROC_COUNT       = $0411        ; 4 B: frames left, a process each
+PROC_IVAL        = $0415        ; 4 B: the interval each count restarts from
+PROC_DUE         = $0419        ; due: set by the interrupt, cleared as the main loop runs it
+PROC_FROZEN      = $041D        ; frozen: neither counted down nor run
+PROC_TBL         = $041E        ; 2  the table GUI_PROC_INIT was given
+CLK_HOUR         = $046C        ; the time the clock shows, BCD; $FF none yet
+CLK_MIN          = $046D
+PROC_PEND        = $046E        ; to be started by the main loop's next pass
+; Drawer navigation (slice 4, "The directory window" below), in the gap after PROC_DUE:
 ; nothing else in the module writes these, and a drawer change writes only DC_*.
 ; START_NAME, the drawer DESK started in (restored by GUI_QUIT), is page 2's $02F5-$02FD
 ; (kernel_vars.inc): it must outlive a launched program, which may write all of this page.
@@ -405,6 +421,7 @@ WIN_REC          = $0680        ; 384 B: the listing, 24 records of 16 bytes (Qu
 WIN_MAX          = 24
 WIN_RECSZ        = 16
 
+; Free: $0489-$048F and $05F0-$05FF, 23 bytes.
 ; Nothing new overlaps what was there, and the build fails if it does. The state page runs BAND_SET ($0400) ...
 ; BAR_X ($0472-$0481), the bar's table ($0482-$0483), then the dialog block, GLYPH_RAMP,
 ; and the copy buffer; zero page
@@ -438,6 +455,10 @@ WIN_RECSZ        = 16
 ; The double-click state stays here, after BAND_IDX, below every other block.
 .assert START_NAME = GUI_RETURN + 1 && START_NAME + 9 <= $02FE, error, "START_NAME is not $02F5-$02FD"
 .assert DC_SLOT > BAND_IDX && DC_TIME = DC_SLOT + 1, error, "drawer state mis-sized"
+.assert PROC_COUNT > BAND_IDX && PROC_COUNT + PROC_MAX <= PROC_IVAL && PROC_IVAL + PROC_MAX <= PROC_DUE && PROC_DUE < DC_SLOT, error, "the timer table overlaps BAND_IDX or the drawer state"
+.assert PROC_FROZEN >= DC_TIME + 2 && PROC_FROZEN < PROC_TBL && PROC_TBL + 2 <= TXT_MASKL, error, "the timer table overlaps the drawer state or the renderer's"
+.assert CLK_HOUR > ITEM_Y && CLK_HOUR < CLK_MIN && CLK_MIN < PROC_PEND && PROC_PEND < TEST_COUNT, error, "the clock's state overlaps the menu state"
+.assert PROC_ALL = (1 << PROC_MAX) - 1 && PROC_MAX <= 8, error, "PROC_ALL is not a bit a process"
 .assert DC_TIME + 2 <= TXT_MASKL && TXT_MASKL < NAME_BUF && NAME_BUF + 16 <= R_TOP, error, "drawer state overlaps the renderer's"
 .assert DC_TIME + 2 <= WIN_FIRST && DC_TIME + 2 <= DLG_FIRST && DC_TIME + 2 <= WIN_REC, error, "drawer state overlaps the window, dialog or records"
 
@@ -465,7 +486,7 @@ GUI_DESKTOP:
 ; ----------------------------------------------------------------
 GUI_RUN:
         STZ RUN_QUIT
-; The main loop (GEOS's _MainLoop, without processes). While the directory window has icons
+; The main loop (GEOS's _MainLoop). While the directory window has icons
 ; to fill in, one file's a turn (WIN_FILL_STEP) and then a pass, with no wait for the frame:
 ; a press is dispatched between two files, with none open, and does what it does at any time.
 ; With nothing to fill in, or a menu open over the window, a pass and a wait for the frame.
@@ -484,7 +505,8 @@ GUI_IDLE:
 @quit:  RTS
 
 ; GUI_PASS - one pass: consume the flags, drain the keyboard (keys are not events here, and
-; a lone ESC is never an action), run the per-pass vector. Z clear: GUI_END_RUN was called.
+; a lone ESC is never an action), run the processes that are due, then the per-pass vector.
+; Z clear: GUI_END_RUN was called.
 GUI_PASS:
         LDA #EVT_PRESS
         TRB EVT_FLAGS           ; atomic test-and-clear: Z set = it was not set
@@ -492,6 +514,7 @@ GUI_PASS:
         JSR GUI_CALL_MOUSE
 @keys:  JSR K_GET_KEYSTROKE
         BCS @keys
+        JSR GUI_PROCS_RUN
         JSR GUI_CALL_MAIN
         LDA RUN_QUIT
         RTS
@@ -529,6 +552,8 @@ GUI_INIT:
         JSR GUI_BAR_CELLS       ; the bar's colours over its cells
         JSR GUI_POINTER         ; the arrow, shown BEFORE the handler exists (ruling 73):
                                 ;   from here a STOP takes the kernel's clearing path
+        JSR CLK_INIT            ; the clock's process set up, before the handler exists; it
+                                ;   starts in the first pass, once the window is drawn
         JSR GUI_BANDS_ON
         JMP GUI_DIR_WINDOW      ; the window, drawn over the running bands (font load done:
                                 ;   the listing's FS_DIR_* never meets an open file)
@@ -599,6 +624,10 @@ GUI_SETUP:
         STA VREG_CURSOR_HI      ; hide the hardware cursor
         STZ EVT_FLAGS           ; the event layer and menu state, before the IRQ exists
         STZ EVT_PREV
+        LDA #PROC_ALL           ; no process runs: GUI_INIT sets the desktop's up, and a
+        STA PROC_FROZEN         ;   program's display has none
+        STZ PROC_DUE
+        STZ PROC_PEND
         STZ MENU_OPEN
         STZ BAR_SEL
         STZ TEST_COUNT
@@ -1349,7 +1378,8 @@ GUI_FONT_SET:
 ; the band after it. Band 0 starts on line 400, in the blanking lines, so a frame
 ; begins on set 0. Touches nothing but VREG_CMD(_PARAM), VREG_RASTER and BAND_IDX,
 ; plus, in the last band's interrupt, K_PTR_POLL's own state (page 2 and sprite 16) and
-; the press flag (EVT_FLAGS, EVT_PREV, EVT_X/Y: state page, no zero page).
+; the timer table's counts and due bits (GUI_PROC_TICK) and the press flag (EVT_FLAGS,
+; EVT_PREV, EVT_X/Y): state page, no zero page.
 ; ----------------------------------------------------------------
 GUI_BAND_IRQ:
         LDX BAND_IDX
@@ -1369,7 +1399,8 @@ GUI_BAND_IRQ:
         CPX #0
         BNE @done               ; X = 0: this was the last band's interrupt, so once
         JSR K_PTR_POLL          ;   a frame move the pointer (uses no zero page), after the
-                                ;   band switch, then look for a press of button 1:
+                                ;   band switch, count the timers down, then look for a
+        JSR GUI_PROC_TICK       ;   press of button 1:
         LDA PTR_BTN
         AND #1
         TAX                     ; X = button 1 now
@@ -2140,7 +2171,7 @@ GUI_DEMO_DIALOG:
 ; returns A = its DLG_E_* at once, carry set, no loop. Clobbers X, Y. ESC does
 ; nothing (no key but Return acts). Its own loop in GUI_IDLE's shape, with VEC_MOUSE and VEC_MAIN swapped
 ; for its life: a press anywhere but OK or Cancel does nothing, other keys are drained,
-; nothing runs per pass. Run from an item's routine, so the menu is already closed.
+; nothing runs per pass but the processes. Run from an item's routine, so the menu is already closed.
 ; ----------------------------------------------------------------
 GUI_DIALOG:
         JSR GUI_DLG_OPEN
@@ -2180,6 +2211,7 @@ GUI_DLG_IDLE:
 @ret:   STA DLG_DONE
         BRA @keys
 @main:
+        JSR GUI_PROCS_RUN       ; called here, not through VEC_MAIN: the dialog swaps that
         JSR GUI_CALL_MAIN
         LDA DLG_DONE
         BNE @close
@@ -3318,6 +3350,7 @@ WIN_REC_AT:
         STA MENU_PTR+1
         RTS
 
+; ----------------------------------------------------------------
 ; WIN_SHOW_LIST - the records in the open window's body, in directory order: record k
 ; in slot k (SLOT_COLS across, from the top left), as its kind's 2x2-cell icon with its
 ; name centred under it in proportional text, then the count on the info line.
@@ -3460,8 +3493,8 @@ WIN_FILL_STEP:
 ; WIN_HEADER - read the open file's first HDR_CODE bytes into DLG_BUF (free: no menu or
 ; dialog is open), then, with a GUI header of this version and a 2x2 icon, give slot WIN_I
 ; its attributes, its glyphs and its display name, unless empty, in place of the 8.3 label,
-; cut to the whole characters that fit the slot. Otherwise nothing is drawn: so too for a
-; damaged file whose data ends inside the header, whatever size its directory entry gives.
+; cut to the whole characters that fit the slot. Otherwise nothing is drawn: so too when
+; FS_GETB reports the end of the data inside the header, the only damage detected here.
 WIN_HEADER:
         STZ DEC_I
 @read:  JSR FS_GETB
@@ -3907,6 +3940,192 @@ BAND_LINE_HI:
         .byte   >((I + 1) * 48)
         .endrepeat
 
+; ================================================================
+; Processes: a timer table (docs/gui_os_design.md, Question 3, "Processes and timers"), after
+; GEOS's. A table is PROC_MAX entries of a routine (word) and an interval (byte, 1-255 frames;
+; 0: the entry is unused). The last band's interrupt counts each running process down once a
+; frame and marks it due (GUI_PROC_TICK); the main loop's pass, and the dialog's, call the
+; routines that are due (GUI_PROCS_RUN). A process that comes due again before the main loop
+; got to it runs once. A process with its PROC_FROZEN bit set is neither counted nor run:
+; TSB freezes one and TRB lets it go on from where its count was. A routine may use A, X, Y
+; and any zero page a click's routine may; it runs with a menu or a dialog open too, so it
+; must not touch what those own (the MENU_*, DLG_* and BAR_* state).
+; They are at the end of the code so that the renderer's loops, which DESK's start-up time
+; depends on, move as little as they can against the page boundaries.
+; ================================================================
+
+; ----------------------------------------------------------------
+; GUI_PROC_INIT - take the table at A/X, every process frozen, and have the next pass start
+; those with an interval: each then runs at once, and again every interval. Clobbers A, X, Y.
+; Adapted from GEOS _InitProcesses (vendor/geos/process/process1.s): all frozen first, then
+; the intervals copied; but a fixed number of entries, byte intervals, and the routines left
+; in the table.
+; ----------------------------------------------------------------
+GUI_PROC_INIT:
+        STA MENU_PTR
+        STX MENU_PTR+1
+        LDY #PROC_ALL           ; frozen first: the interrupt may be running
+        STY PROC_FROZEN
+        STZ PROC_DUE
+        STZ PROC_PEND
+        STA PROC_TBL
+        STX PROC_TBL+1
+        LDX #PROC_MAX-1
+        LDY #PROC_MAX * PROC_ENTRY - 1
+@proc:  LDA (MENU_PTR),Y
+        STA PROC_IVAL,X
+        STA PROC_COUNT,X
+        BEQ @next               ; unused: it stays frozen
+        LDA PROC_MASK,X
+        TSB PROC_PEND
+@next:  DEY
+        DEY
+        DEY
+        DEX
+        BPL @proc
+        RTS
+
+; ----------------------------------------------------------------
+; GUI_PROC_TICK - the interrupt's half, once a frame: count down each process that is not
+; frozen, and at 0 mark it due and start its count again. Absolute addresses only.
+; Adapted from GEOS _ProcessTimers (vendor/geos/process/process2.s), with byte counts.
+; ----------------------------------------------------------------
+GUI_PROC_TICK:
+        LDA PROC_FROZEN
+        CMP #PROC_ALL
+        BEQ @out                ; none runs (all of DESK's start-up, and every program)
+        LDX #PROC_MAX-1
+@proc:  LDA PROC_MASK,X
+        BIT PROC_FROZEN
+        BNE @next
+        DEC PROC_COUNT,X
+        BNE @next
+        TSB PROC_DUE            ; one instruction: the main line's TRB cannot lose it
+        LDA PROC_IVAL,X
+        STA PROC_COUNT,X
+@next:  DEX
+        BPL @proc
+@out:   RTS
+
+; ----------------------------------------------------------------
+; GUI_PROCS_RUN - the main loop's half: start the processes that wait for it, then call the
+; routine of each that is due and not frozen, the last entry's first. Clobbers A, X, Y.
+; Adapted from GEOS _ExecuteProcesses (vendor/geos/process/process1.s): the same order, the
+; due mark cleared before the call, the routine called through a word in memory.
+; ----------------------------------------------------------------
+GUI_PROCS_RUN:
+        LDA PROC_PEND
+        BEQ @run
+        TSB PROC_DUE            ; the first run is now
+        TRB PROC_FROZEN
+        STZ PROC_PEND
+@run:   LDA PROC_DUE
+        BEQ @out
+        LDX #PROC_MAX-1
+@proc:  LDA PROC_MASK,X
+        BIT PROC_FROZEN
+        BNE @next
+        TRB PROC_DUE            ; Z set: it was not due
+        BEQ @next
+        PHX
+        LDA PROC_TBL
+        STA MENU_PTR            ; (free between a pass's steps: each user sets it itself)
+        LDA PROC_TBL+1
+        STA MENU_PTR+1
+        STX WTMP
+        TXA
+        ASL
+        ADC WTMP                ; X * PROC_ENTRY (the ASL left the carry clear)
+        TAY
+        LDA (MENU_PTR),Y
+        STA WTMP
+        INY
+        LDA (MENU_PTR),Y
+        STA WTMP+1
+        JSR @call
+        PLX
+@next:  DEX
+        BPL @proc
+@out:   RTS
+@call:  JMP (WTMP)
+.assert PROC_ENTRY = 3, error, "GUI_PROCS_RUN multiplies by 3"
+
+; ----------------------------------------------------------------
+; GUI_CLOCK - the desktop's process: the RTC's time at the menu bar's right end, HH:MM in 24
+; hours, drawn only when it is not the time already shown. The digits are proportional, so the
+; clock's cells are cleared first; their colours are the bar's already.
+; ----------------------------------------------------------------
+CLK_CX           = 74           ; the clock's cells, on row 0: 74-79. The digits start a cell
+CLK_CW           = 6            ;   in and take at most 35 pixels
+GUI_CLOCK:
+        STA RTC_LATCH           ; (any value) hours and minutes of one moment
+        LDA RTC_HOUR
+        LDX RTC_MIN
+        CMP CLK_HOUR
+        BNE @draw
+        CPX CLK_MIN
+        BNE @draw
+        RTS
+@draw:  STA CLK_HOUR
+        STX CLK_MIN
+        LDA #CLK_CX
+        STA RC_X
+        STZ RC_Y
+        LDA #CLK_CW
+        STA RC_W
+        LDA #1
+        STA RC_H
+        LDA #0
+        JSR GUI_RECT_PIXELS     ; cleared to background
+        LDA #CLK_CX + 1
+        LDX #0
+        JSR GUI_PEN_AT
+        LDA CLK_HOUR
+        JSR CLK_BCD
+        LDA #':'
+        JSR GUI_GLYPH
+        LDA CLK_MIN
+        JSR CLK_BCD
+GUI_CLOCK_SHOWN:                ; (a label for the tests: the time is on the bar)
+        RTS
+.assert CLK_CX + CLK_CW = SCREEN_CELLS, error, "the clock does not end at the bar's right end"
+
+; CLK_BCD - the two digits of A at the pen.
+CLK_BCD:
+        PHA
+        LSR
+        LSR
+        LSR
+        LSR
+        ORA #'0'
+        JSR GUI_GLYPH
+        PLA
+        AND #$0F
+        ORA #'0'
+        JMP GUI_GLYPH
+
+; CLK_INIT - no time shown yet, and the desktop's processes set up (GUI_INIT).
+CLK_INIT:
+        LDA #$FF
+        STA CLK_HOUR
+        STA CLK_MIN
+        LDA #<DESK_PROCS
+        LDX #>DESK_PROCS
+        JMP GUI_PROC_INIT
+
+; The desktop's processes: the clock looks at the time twice a second.
+DESK_PROCS:
+        .word   GUI_CLOCK
+        .byte   30
+        .res    (PROC_MAX - 1) * PROC_ENTRY, 0
+.assert * - DESK_PROCS = PROC_MAX * PROC_ENTRY, error, "DESK_PROCS is not a whole table"
+
+; A process's bit in PROC_DUE, PROC_FROZEN and PROC_PEND.
+PROC_MASK:
+        .repeat PROC_MAX, I
+        .byte   1 << I
+        .endrepeat
+
 .export GUI_DESKTOP, GUI_OPEN, GUI_CLOSE      ; and GUI_DIALOG, below: the entry table's
 .export GUI_SHOW_BAR, GUI_RUN, GUI_END_RUN    ; the entry table's too
 .export GUI_IDLE, GUI_GLYPH, GUI_TEXT, GUI_MENUBAR, GUI_LOAD_FONT, MENU_TAB, FILE_MENU, EDIT_MENU, GUI_MAP, GUI_SEEK, GUI_SETPATTERN, GUI_PAINT_DESKTOP, GUI_BAND_IRQ
@@ -3922,4 +4141,6 @@ BAND_LINE_HI:
 .export GUI_LAUNCH, WIN_DECORATE
 .export HDR_JMP, HDR_MAGIC, HDR_VERSION, HDR_FLAGS, HDR_ICON_W, HDR_ICON_H, HDR_ATTRS, HDR_GLYPHS
 .export HDR_NAME, HDR_CODE, HDR_FORMAT, HDR_CELLS
+.export GUI_PROC_INIT, GUI_PROCS_RUN, GUI_PROC_TICK, GUI_CLOCK, GUI_CLOCK_SHOWN
+.export PROC_COUNT, PROC_IVAL, PROC_DUE, PROC_FROZEN, PROC_PEND, PROC_MAX, CLK_HOUR, CLK_MIN
 .export GUI_WIN_CLICK, GUI_CHDIR, DBL_CLICK_JIFFIES, START_NAME, DC_SLOT, DC_TIME, CLOSE_BOX

@@ -185,16 +185,25 @@ the free gap is `$45-$5A`, 22 bytes (see "Part 2 conventions and sources").
 
 The menu bar's state sits in this page at the end of the menu block, before the dialog block at
 `$0490`. An `.assert` in `src/kernel/gui/gui.asm` fails the build if the two overlap. `GUI_MENUBAR`
-records the bar's bytes and the clicks read them. The event loop's quit flag is in the gap after them:
+records the bar's bytes and the clicks read them. The event loop's quit flag is in the gap after them. The timer
+table and the clock (slice 7; question 3, "Processes and timers") are in the gaps around the drawer state and the
+menu state, held there by `.assert`s of their own:
 
 | Address | Name | Size | Contents |
 |---|---|---|---|
+| `$0411-$0414` | `PROC_COUNT` | 4 | the frames each process has left |
+| `$0415-$0418` | `PROC_IVAL` | 4 | the interval each count restarts from |
+| `$0419` | `PROC_DUE` | 1 | a bit a process: due. The interrupt sets it (`TSB`), the main loop clears it (`TRB`) |
+| `$041D` | `PROC_FROZEN` | 1 | a bit a process: neither counted down nor run |
+| `$041E-$041F` | `PROC_TBL` | 2 | the process table `GUI_PROC_INIT` was given |
+| `$046C-$046D` | `CLK_HOUR`, `CLK_MIN` | 2 | the time the clock shows, BCD; `$FF` before the first |
+| `$046E` | `PROC_PEND` | 1 | a bit a process: to be started by the next pass |
 | `$0472-$0481` | `BAR_X` | 16 | the cell each title's slot starts at, then the end of the last slot: at most 15 titles |
 | `$0482-$0483` | `BAR_TBL` | 2 | the bar's horizontal menu table (DESK's is `MENU_TAB`) |
 | `$0488` | `RUN_QUIT` | 1 | non-zero makes `GUI_RUN` return: `GUI_END_RUN` sets it, `GUI_RUN` clears it on entry |
 
 The bar's rectangle is not recorded: it is always cell row 0, all 80 cells. `$0484-$0486` hold the decorate pass's
-counters and `$0487` (`DEC_REC`) the next record it looks at (question 5). `$0489-$048F` are free.
+counters and `$0487` (`DEC_REC`) the next record it looks at (question 5). Free in the whole page: `$0489-$048F` and `$05F0-$05FF`, 23 bytes.
 
 Two consequences. A **STOP** key press maps the monitor over the window, and `Q` returns to
 the DOS prompt, not the desktop: the GUI is dropped, and that is acceptable for a debugger
@@ -678,11 +687,13 @@ of `r0-r15` around it.
 - *IRQ half, from the raster handler.* The kernel IRQ is not extensible: it offers `RASTER_VEC` and
   nothing else (`K_RASTER_IRQ`). The last band's raster handler (part 1 installs one per band) runs the
   per-frame work 60 times a second, as GEOS ran its IRQ work: poll the pointer (`K_PTR_POLL`, question
-  4), set the `pressFlag` bits and tick the timer table. The kernel saves A, X and Y around the handler
-  but no register file, so the handler keeps its scratch inside the 22-byte zero-page budget below and
-  saves those few bytes itself.
-- *Main-loop half.* One pass checks the flags, runs due processes, calls `appMain`, then waits for the
-  frame with `K_WAIT_FRAME` (`$FF42`). GEOS has no equivalent; it stops the loop spinning. While the
+  4), count the timer table down (`GUI_PROC_TICK`) and set the press flag. The kernel saves A, X and Y
+  around the handler but no register file, so the handler uses no zero page: all it reads and writes is in
+  the state page. It only counts and marks; it calls no vector and no process.
+- *Main-loop half.* One pass (`GUI_PASS`) checks the flags, drains the keyboard, runs the processes that are
+  due (`GUI_PROCS_RUN`), calls `appMain`, then waits for the frame with `K_WAIT_FRAME` (`$FF42`). A dialog has
+  a loop of its own (`GUI_DLG_IDLE`), which runs the due processes at the same place in its pass, so a process
+  goes on while a dialog is open, as it does while a menu is. GEOS has no equivalent; it stops the loop spinning. While the
   desktop has icons to fill in, the loop reads one file and then makes a pass with no wait (question 5,
   "Decorate").
 - *No event queue.* GEOS has none for the pointer, and the keyboard queue is the kernel's, behind
@@ -916,13 +927,41 @@ GEOS has a table of up to 20 processes (`_InitProcesses` header comment). `_Init
 through `r0`. Sleep and delays (`process3c.s`) pop the caller's return address into a delay table so that
 execution resumes after an interval.
 
-**Adopt, adapted.** It is plain table code with no hardware in it. The edits: leave out the screen-saver
-block at the end of `_ProcessTimers`, which `process2.s` wraps in `.ifdef wheels_screensaver`
-(line 64), so it belongs to the Wheels build and not to GEOS 2.0; replace `r0` with a
-zero-page word from the 22-byte budget, and use the jiffy counter (`K_GET_JIFFIES`, `$FF39`, 60 Hz) as the
-time base. `_InitProcesses`'s header comment already gives intervals in 60ths of a second. `_ProcessTimers`
-runs from the raster handler and `_ExecuteProcesses` from the main loop. About 300 bytes (**estimate**;
-the two files are 185 lines).
+**Adopt, adapted** (built in slice 7, bd_6502kern-8mp; the clock included, 305 bytes). It is plain table code
+with no hardware in it. The screen-saver block at the end of `_ProcessTimers`, which `process2.s` wraps in
+`.ifdef wheels_screensaver` (line 64), belongs to the Wheels build and is left out. The time base is the frame,
+60 a second: `_ProcessTimers`' part (`GUI_PROC_TICK`) runs in the last band's interrupt, and
+`_ExecuteProcesses`' part (`GUI_PROCS_RUN`) in the main loop's pass and the dialog's.
+
+*The table.* **Four processes** (`PROC_MAX`), not GEOS's 20: the state page has no room for more. An entry is 3
+bytes, a routine (word) and an interval in frames (byte, 1 to 255, so at most 4.25 seconds); an interval of 0 is an
+unused entry. All four entries are always there. The table is constant data, in ROM for DESK (`DESK_PROCS`), and
+`GUI_PROC_INIT` takes its address in A/X. The state is 13 bytes: a count and an interval byte a process, and for all
+of them a due, a frozen and a pending byte, a bit a process, and the table's address (question 1's state page table
+has the addresses). One bit byte for each flag lets `TSB` and `TRB` change a process's bit in one instruction, so
+the interrupt and the main loop cannot lose each other's marks.
+
+*What it does.*
+
+- `GUI_PROC_INIT` freezes everything, then copies the intervals and leaves the used entries pending. The next pass
+  starts them: each runs at once, and then every interval. DESK's first pass comes after its window is drawn, so no
+  process runs, or is counted, before that.
+- A process that comes due again before the main loop has run it runs once, not twice.
+- A frozen process is neither counted nor run. `TSB PROC_FROZEN` with its bit freezes it, and `TRB` lets it go on.
+- The table has no zero page of its own. `GUI_PROCS_RUN` borrows the menu table pointer and calls through a word of
+  the state page.
+- A routine may use what a click's routine may, but it can run while a menu or a dialog is open, so it must leave
+  their state alone.
+
+*The clock* (`GUI_CLOCK`) is DESK's one process, every 30 frames. It latches the RTC and, if the hour or the minute
+is not the one shown, clears cells 74-79 of row 0 and draws `HH:MM`, 24-hour, in the bar's colours. A drop-down starts
+at row 1 and DESK's dialog is centred, so neither covers it. A dialog that touched rows 0-2 would be a problem: a
+minute that changed under it would be drawn in the band's spare copy, and be lost at the close until the next one.
+DESK has no such dialog.
+
+*Whose they are.* The clock and the table are DESK's only (ruling 182). `GUI_OPEN` leaves every process frozen, so a
+program's display has no clock and no running process, and the entry table has no slot for them. Sleep and delays are
+not built. The blinking caret is slice 8's, in its text field (question 7).
 
 ### Desktop and file manager
 
@@ -957,9 +996,9 @@ fit.
 
 **State page budget** (`$0400-$07FF`, 1,024 bytes, **estimate**): pointer and flags 24, menu stack and
 records 64, window records 8 x 16 = 128, band-to-set table 16, directory page of 24 entries x 16 bytes =
-384, dirty rectangles 32, process table 20 x 7 = 140 (a routine word, a reload interval word, a counter
-word and a flag byte per process, the four fields GEOS keeps for each), the font-set copy
-buffer 128, leaving 108 spare. It fits.
+384, dirty rectangles 32, process table 13 and the clock 2 (as built, for 4 processes; "Processes and
+timers"), the font-set copy buffer 128. What was built also keeps the open dialog's state and the blit ramp
+(240 bytes) here, and leaves 23 bytes free (question 1's state page table).
 
 ## Question 4: Kernel ABI
 
@@ -970,7 +1009,7 @@ buffer 128, leaving 108 spare. It fits.
 | `K_GET_KEYSTROKE` | `$FF09` | keyboard events and text fields (non-blocking, case preserved) |
 | `K_SET_ATTR` | `$FF2D` | the colour latch that `VREG_CHAR` writes apply |
 | `K_SOUND_TONE`, `K_SOUND_OFF` | `$FF33`, `$FF36` | click and error tones, honouring `SOUND_ENABLE` |
-| `K_GET_JIFFIES` | `$FF39` | the timer base and the double-click interval |
+| `K_GET_JIFFIES` | `$FF39` | the double-click interval |
 | `K_WAIT_FRAME` | `$FF42` | the main loop's pacing |
 | `K_RASTER_IRQ` | `$FF45` | the band handler; quit calls it with 0 |
 
@@ -1100,8 +1139,8 @@ The decorate pass (`WIN_DECORATE`, bd_6502kern-kra) starts once the window is dr
 and 8.3 names (ruling 157). It skips a file under 96 bytes without opening it, and changes a slot only for
 the `"GUI"` magic, version 1 and a 2 x 2 icon. The display name replaces the 8.3 label, cut to the whole
 characters that fit the slot's 96 pixels; an empty display name keeps the 8.3 label. A double-click still loads
-the file by its 8.3 name. All 96 bytes are read before anything is drawn, so a damaged file whose data ends
-inside the header, whatever size its directory entry gives, keeps the default icon and its 8.3 name.
+the file by its 8.3 name. All 96 bytes are read before anything is drawn, so a file for which `FS_GETB` reports the
+end of the data inside the header keeps the default icon and its 8.3 name. No other damage is detected.
 
 **A click made during the fill is not lost** (bd_6502kern-ijl). The main loop does the pass a file at a time
 (`WIN_FILL_STEP`) and looks for a press after each one, with no file open, so a click then does what it does at
@@ -1114,7 +1153,7 @@ any time:
   It stops for a dialog too.
 
 A press is still one flag with no queue (question 3), so two presses made while one file is being read count as
-one. The longest such step measured was 65 ms, for a 16-character name.
+one.
 
 Drawers (the DOS's one level of subdirectories, attribute `$10`) show as folder icons and do not nest.
 Entering one calls `FS_CHDIR` (shipped in DOS 1.27); going back calls it with an empty name. On entry the desktop
@@ -1416,8 +1455,8 @@ ROM. Slice 0 is the measurement part 1 asked for, and its code does not merge.
 | 4 | **Desktop lists a directory** | A window shows the disk's files and drawers as icons with names. Opening a drawer shows its files, and quitting restores the previous drawer | module about 2.5 KB; `FS_CHDIR` (DOS) about 30 B; `K_DEC_STR` 51 B |
 | 5 | **Launch and return** | Double-click a `.PRG`: the screen goes to text, the program runs, and quitting brings the desktop back | loader about 40 B plus teardown, and the 3 B `STZ GUI_RETURN` on quit and on cold start; `GUI_RETURN`, the NMI additions and the RESET line (kernel 18 B); the DOS hook 30 B (after the `STZ MODULE_BANK` that `DOS_WARM` now does on entry, DOS 1.26, so both paths return with the window unmapped) |
 | 6 | **Application model** | First, DESK moves to content-only menu and dialog tables, with the toolkit computing layout and refusing tables over its limits (question 3). Then `HELLO.PRG` with the GUI header shows its icon on the desktop and opens its dialog, from the desktop and standalone. **Shipped:** the content-only tables, the entry table at `$B000`, the header's icon and name in the directory window, `libmfcgui` (`gui_open`, `gui_close`, `gui_dialog`, `gui_menubar`, `gui_run`, `gui_quit`) with its linker config and 26 KB limit, and `HELLO.PRG` | layout routines about 600 B (**estimate**), less the geometry they replace; `libmfcgui` about 400 lines of C and assembly (**estimate**); the entry table |
-| 7 | **Processes** | The desktop shows a clock and a blinking caret from the timer table | about 300 B (adapted from `process1.s`, `process2.s`) |
-| 8 | **File menu** | A click selects an icon, which is shown highlighted. The File menu renames the selection, deletes it (after a confirm dialog; a drawer must be empty), duplicates it under a new name in the same drawer, and makes a new drawer. The window re-lists after each, and every refusal (name taken, disk full, `FILE TOO BIG`, drawer not empty) is shown in a dialog | Selection highlighting; a text-field dialog command for names (question 3's "later controls"); `FS_NEWDRAWER` and `FS_DROPDRAWER` appended to the DOS ABI (the shell's `NEWDRAWER` and `DROPDRAWER` aren't in it), a `DOS_VERSION` bump, and `DOS_PTR2` in `mfc.inc`; the duplicate loop on `FS_OPEN`, `FS_GETB` and `FS_PUTB` within 32 KB. Module about 1.5 KB, DOS about 40 B (**estimates**); about 4 beads |
+| 7 | **Processes** | The desktop shows a clock from the timer table. **Shipped:** the timer table (4 processes, counted down once a frame, run from the main loop and the dialog's), and DESK's menu bar clock, `HH:MM` in 24 hours | 305 B (adapted from `process1.s`, `process2.s`) |
+| 8 | **File menu** | A click selects an icon, which is shown highlighted. The File menu renames the selection, deletes it (after a confirm dialog; a drawer must be empty), duplicates it under a new name in the same drawer, and makes a new drawer. The text field a name is typed in carries the blinking caret, driven by slice 7's timer table (ruling 182). The window re-lists after each, and every refusal (name taken, disk full, `FILE TOO BIG`, drawer not empty) is shown in a dialog | Selection highlighting; a text-field dialog command for names (question 3's "later controls"); `FS_NEWDRAWER` and `FS_DROPDRAWER` appended to the DOS ABI (the shell's `NEWDRAWER` and `DROPDRAWER` aren't in it), a `DOS_VERSION` bump, and `DOS_PTR2` in `mfc.inc`; the duplicate loop on `FS_OPEN`, `FS_GETB` and `FS_PUTB` within 32 KB. Module about 1.5 KB, DOS about 40 B (**estimates**); about 4 beads |
 
 Slices 0 to 2 are the minimum that shows a GUI. The kernel set is **one set**: the brief says a promoted
 related set moves together, so the implementation beads land it as a whole with slice 1 and the entries
@@ -1517,8 +1556,11 @@ interrupts masked: a nested `DEX`/`BNE` delay measures 5,067 cycles against 5,06
 | DESK's entry to the directory window fully drawn, 24-entry root, slice 4, bd_6502kern-ij5 (font load, desktop, bar, pointer, bands, then the enumerate pass, the window and 24 icons with labels and the count) | none (ruling 112 set the budget at the full-redraw row's) | 500 ms | 500 ms | 1,970,580 to 1,971,682 cycles = 492.64 to 492.92 ms (29.6 frames) | met |
 | DESK's entry to the window drawn whole with default icons, a drawer of 24 `.PRG` files with GUI headers, slice 6, bd_6502kern-kra (to the entry of `WIN_DECORATE`) | none | 500 ms | 500 ms | 1,819,827 to 1,820,795 cycles = 454.96 to 455.20 ms (27.3 frames), 8 frame phases (bd_6502kern-ijl; 453.91 to 454.19 ms in bd_6502kern-kra) | met |
 | From there to the last of the 24 icons and display names filled in, same runs (`HeaderTest.TwentyFourHeadedPrgsFillInAfterTheWindowIsDrawnWithinItsBudget`) | about 580 ms (the planner's estimate) | none (ruling 157) | none | 3,294,622 to 3,294,932 cycles = 823.66 to 823.73 ms (49.4 frames), with a look for a press after each file (bd_6502kern-ijl; 801.02 to 801.11 ms before it) | recorded |
+| The same entry to the window drawn, 24-entry root, slice 7, bd_6502kern-8mp (the timer table set up, but no process running yet) | none | 494.00 ms (ruling 182) | 494.00 ms | 1,974,401 to 1,975,590 cycles = 493.60 to 493.90 ms (29.6 frames) | met |
+| DESK's entry to the clock first shown, same root, slice 7 (`ClockTest.DeskEntryToTheClockFirstShownIsMeasured`) | none | none | none | 1,995,027 to 1,996,271 cycles = 498.76 to 499.07 ms (29.9 frames) | recorded |
 | Return from a launched program to DESK at rest, slice 5, bd_6502kern-e6c (from the program's exit instruction to `GUI_IDLE`: the cold start's font load, desktop, bar, pointer, bands and a 1-entry drawer's window; `LaunchTest.AProgramEndingInRtsBringsTheDesktopBackOnItsDrawer` and `LaunchTest.AProgramEndingInJmpDosWarmBringsTheDesktopBackOnItsDrawer`) | none | none this slice (ruling 144) | none | RTS: 689,553 cycles = 172.39 ms (10.3 frames). JMP `DOS_WARM` (the hook loads `/DESK.PRG` first): 694,886 cycles = 173.72 ms (10.4 frames). One run each | recorded |
 | The nine-band split, as CPU per frame | 1.4% | 5% | 10% | 1,025 to 1,027 cycles a frame = 1.54% of 66,667 | met |
+| The band interrupts in DESK, pointer poll included, slice 7, with the clock's process counted down (`DeskTest.TheBandInterruptsCostUnderFivePercentOfAFrame`; `PointerTest.BandInterruptsIncludingThePollCostUnderFivePercentOfAFrame`, with a mouse attached) | none | 5% | 5% | 1,305.5 and 1,317.5 cycles a frame = 1.96% and 1.98%, over 600 frames; 1,211.0 and 1,223.0 before slice 7, so the countdown is 94.5 cycles a frame | met |
 | Late band switches, idle, with no sound playing | none expected | 0 in 10 s | any repeatable visible glitch | 0 late of 24,000 switches in 3,000 frames (5 runs of 600 frames, 50 s) | met |
 | Late band switches, with a beep or chime playing | an occasional single line | rare, one line | a glitch visible on every sound | 0 of 50 sounds had a late switch (25 beeps, 25 chimes); most lines any switch was late: 0 | met |
 
@@ -1569,7 +1611,10 @@ clears anyway. By the existing tests, a full desktop repaint is now 275,620 cycl
 on this branch's base, with the bands running). The margin is small (7 ms): labels longer than the test's 10
 characters, or a slower enumerate, would pass the 500 ms budget. Since bd_6502kern-kra the test fails over 500 ms
 (it failed over 1 s). Since bd_6502kern-ijl it measures 1,972,285 to 1,973,453 cycles = 493.07 to 493.36 ms (492.55 to
-492.82 ms just before): the decorate pass's walk of 24 records that open no file is inside it.
+492.82 ms just before): the decorate pass's walk of 24 records that open no file is inside it. Slice 7 adds the timer
+table's set-up and the interrupt's look at it, and measures 1,974,401 to 1,975,590 cycles = 493.60 to 493.90 ms; the
+test also fails over 494.00 ms (ruling 182). That leaves 410 cycles, and code that only moves the drawing loops across
+page boundaries can cost more than that. The clock's first drawing comes after the test's end point.
 
 **The largest dialog whose colour writes fit the blanking lines.** The open writes the dialog's colours just after
 it switches the bands, and the close restores them just after it switches back; both start at line 400 and must end
