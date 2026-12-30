@@ -324,6 +324,22 @@ namespace
             while (frames_ < goal) tick();
         }
 
+        // The one way to send a key to a running DESK (after startClock). DESK waits on the
+        // frame (K_WAIT_FRAME), so a key reaches it only while frames advance: queue it, run
+        // the frame clock until the keyboard buffer is empty, and fail if it is still unread
+        // after kKeyFrames. Without that, a key DESK never read would pass for one that does
+        // nothing. Then `settle` more frames, for what the key did to happen.
+        void sendKey(uint8_t key, long settle = 5)
+        {
+            constexpr long kKeyFrames = 5;
+            auto *pia = box_.getPia();
+            pia->addKeypress(key);
+            for (const long end = frames_ + kKeyFrames; pia->hasKeypress() && frames_ < end;) tick();
+            ASSERT_FALSE(pia->hasKeypress())
+                << "key not read: $" << std::hex << int(key) << " still in the keyboard buffer";
+            runFrames(settle);
+        }
+
         // JSR addr from the idle poll; the elapsed cycles to its RTS, interrupts and all.
         uint64_t call(uint16_t addr)
         {
@@ -1732,8 +1748,7 @@ namespace
         for (uint8_t key : {uint8_t('Q'), uint8_t('q'), uint8_t(0x1B)})
         {
             SCOPED_TRACE("key " + std::to_string(key));
-            box_.getPia()->addKeypress(key);
-            runFrames(5);
+            ASSERT_NO_FATAL_FAILURE(sendKey(key));
             EXPECT_EQ(bank(), 2) << "DESK quit on a key";
             EXPECT_EQ(peek(MENU_OPEN), 0);
             for (int cx = 0; cx < 80; ++cx) EXPECT_EQ(colour(cx, 0), kBarAttr);
@@ -1747,10 +1762,6 @@ namespace
         EXPECT_EQ(text.find("'q'"), std::string::npos);
     }
 
-    // DESK's main loop waits on the frame (K_WAIT_FRAME), so a key only reaches it while
-    // frames advance: run the frame clock, and check the key was read (the buffer is
-    // empty) as well as that DESK is still running. Without the first check a key that
-    // is never read would pass for one that does not quit.
     TEST_F(DeskTest, AnotherKeyDoesNotQuit)
     {
         boot();
@@ -1759,9 +1770,7 @@ namespace
         for (uint8_t key : {uint8_t('A'), uint8_t('x'), uint8_t('1'), uint8_t(' ')})
         {
             SCOPED_TRACE("key " + std::to_string(key));
-            box_.getPia()->addKeypress(key);
-            runFrames(5);
-            EXPECT_FALSE(box_.getPia()->hasKeypress()) << "DESK never read the key";
+            ASSERT_NO_FATAL_FAILURE(sendKey(key));
             EXPECT_EQ(bank(), 2) << "DESK quit on a key";
         }
     }
@@ -1774,9 +1783,7 @@ namespace
         for (int i = 0; i < 2; ++i)
         {
             SCOPED_TRACE("ESC " + std::to_string(i + 1));
-            box_.getPia()->addKeypress(0x1B);
-            runFrames(5);
-            EXPECT_FALSE(box_.getPia()->hasKeypress()) << "DESK never read the key";
+            ASSERT_NO_FATAL_FAILURE(sendKey(0x1B));
             EXPECT_EQ(bank(), 2) << "DESK quit on a lone ESC";
         }
     }
@@ -2693,9 +2700,7 @@ namespace
         runToIdle();
         const std::vector<uint8_t> before = planes();
         ASSERT_NO_FATAL_FAILURE(openFromMenu());
-        box_.getPia()->addKeypress(0x0D);
-        runFrames(5);
-        ASSERT_FALSE(box_.getPia()->hasKeypress()) << "DESK never read Return";
+        ASSERT_NO_FATAL_FAILURE(sendKey(0x0D));
         ASSERT_NO_FATAL_FAILURE(runToIdle());
         EXPECT_EQ(peek(DLG_OPEN), 0) << "Return did not close the dialog";
         EXPECT_EQ(peek(DLG_RESULT), kROk);
@@ -2712,9 +2717,7 @@ namespace
         for (int i = 0; i < 2; ++i)
         {
             SCOPED_TRACE("ESC " + std::to_string(i + 1));
-            box_.getPia()->addKeypress(0x1B);
-            runFrames(5);
-            ASSERT_FALSE(box_.getPia()->hasKeypress()) << "DESK never read ESC";
+            ASSERT_NO_FATAL_FAILURE(sendKey(0x1B));
             EXPECT_NE(peek(DLG_OPEN), 0) << "ESC closed the dialog";
             EXPECT_EQ(peek(0x049A), 0) << "ESC set a result in the loop";
             EXPECT_EQ(peek(DLG_RESULT), 0) << "ESC set a result";
@@ -3900,10 +3903,11 @@ namespace
         ASSERT_NO_FATAL_FAILURE(start());
         runFrames(2);
         ASSERT_NE(peek(DLG_OPEN), 0);
-        box_.getPia()->addKeypress(0x0D);
+        // No settle frames: the call returns to idle_, and the steps must stop there for A
+        // and the carry to be the dialog's.
+        ASSERT_NO_FATAL_FAILURE(sendKey(0x0D, 0));
         auto *cpu = box_.getCpu();
         for (const long end = frames_ + 5; frames_ < end && cpu->reg.PC != idle_;) tick();
-        ASSERT_FALSE(box_.getPia()->hasKeypress()) << "the dialog never read Return";
         ASSERT_EQ(cpu->reg.PC, idle_) << "Return did not close the dialog";
         EXPECT_EQ(cpu->reg.A, kRCancel) << "Return in a dialog with no OK button";
         EXPECT_EQ(cpu->reg.P & 0x01, 0) << "carry set, though Return closed it";
