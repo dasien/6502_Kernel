@@ -61,7 +61,8 @@ something a past review found, or missed.
 - **The kernel ABI preserves the registers its table in `docs/architecture.md` says.** Check a new entry's
   In/Out against that table and the design's question 4.
 - **The memory map is authoritative in `docs/architecture.md`.** A new variable must land in a free range, and
-  `CLAUDE.md`'s free-range statements must stay true.
+  `CLAUDE.md`'s free-range statements must stay true. The GUI toolkit's bytes in `$0400-$07FF` are in the state
+  page table in `docs/gui_os_design.md` ("Placement: bank 2 confirmed").
 
 ## Controls that are hard to find
 

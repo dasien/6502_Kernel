@@ -185,15 +185,16 @@ the free gap is `$45-$5A`, 22 bytes (see "Part 2 conventions and sources").
 
 The menu bar's state sits in this page at the end of the menu block, before the dialog block at
 `$0490`. An `.assert` in `src/kernel/gui/gui.asm` fails the build if the two overlap. `GUI_MENUBAR`
-records these bytes and the clicks read them:
+records the bar's bytes and the clicks read them. The event loop's quit flag is in the gap after them:
 
 | Address | Name | Size | Contents |
 |---|---|---|---|
 | `$0472-$0481` | `BAR_X` | 16 | the cell each title's slot starts at, then the end of the last slot: at most 15 titles |
 | `$0482-$0483` | `BAR_TBL` | 2 | the bar's horizontal menu table (DESK's is `MENU_TAB`) |
+| `$0488` | `RUN_QUIT` | 1 | non-zero makes `GUI_RUN` return: `GUI_END_RUN` sets it, `GUI_RUN` clears it on entry |
 
 The bar's rectangle is not recorded: it is always cell row 0, all 80 cells. `$0484-$0486` hold the decorate pass's
-counters (question 5), and `$0487-$048F` is free.
+counters (question 5), and `$0487` and `$0489-$048F` are free.
 
 Two consequences. A **STOP** key press maps the monitor over the window, and `Q` returns to
 the DOS prompt, not the desktop: the GUI is dropped, and that is acceptable for a debugger
@@ -1205,7 +1206,7 @@ a format the DOS cannot read back, so a disk edited on the desktop mounts on the
 - *The header* is data in the file. The desktop reads it, without running the program, to draw the icon
   and decide how to launch it.
 - *The library*, `libmfcgui`, is the application-side call layer: C wrappers to open the toolkit, show a
-  dialog and close it (`programs/common/mfcgui.h`), built on the pattern of `libmfcglue`
+  dialog, show a menu bar, run the event loop, quit it and close (`programs/common/mfcgui.h`), built on the pattern of `libmfcglue`
   (`docs/cc65_to_prg.md`).
 
 Rejected: **a header alone**, because every application would hand-write the call sequence into bank 2;
@@ -1252,11 +1253,17 @@ C name in `programs/common/mfcgui.h` differs from `mfc.inc`.
 | `$B003` | `GUI_OPEN` | none | Carry clear: the plain desktop shows (no menu bar, window or icons), with the pointer on it and the nine bands running. Carry set: `SYSTEM/DESK.FNT` is missing or not a font, and the text screen, the bands and the font sets are as they were |
 | `$B006` | `GUI_CLOSE` | none | The raster interrupt off, the pointer hidden and the mouse released, CP437 in every font set, and the text screen cleared in the default colours with the cursor home |
 | `$B009` | `GUI_DIALOG` | A/X = the address (low/high) of a dialog table (question 3, "Dialogs") in RAM | Carry clear: A = `DLG_R_OK` or `DLG_R_CANCEL`, the button clicked. Return is OK, or Cancel in a dialog with no OK button. Carry set: A = the reason it was refused (`DLG_E_*`), with nothing changed |
+| `$B00C` | `GUI_SHOW_BAR` | A/X = the address (low/high) of a menu bar table (question 3, "Menus") in RAM | Carry clear, A = 0: the bar is drawn and coloured on row 0. Carry set: A = the reason it was refused (`MENU_E_*`), with nothing changed |
+| `$B00F` | `GUI_RUN` | none | The event loop, the desktop's own: a press drops a title's menu or runs an item's routine, with the menu closed first. It returns once a routine has called `GUI_END_RUN` |
+| `$B012` | `GUI_END_RUN` | none | `GUI_RUN` returns when the routine calling this returns |
 
 | Entry | Registers | Zero page written |
 |---|---|---|
 | `GUI_OPEN` | A, X, Y | `$18-$1D`, `$33-$34` (`RASTER_VEC`), `$3A-$3F` (the DOS, reading the font), `$45-$5A` |
 | `GUI_CLOSE` | A, X, Y | `$1A-$1D`, `$33-$34` |
+| `GUI_SHOW_BAR` | A, X, Y | `$45-$5A` |
+| `GUI_RUN` | A, X, Y | `$45-$5A`; `$1F` and `$21-$22` (the kernel's pager bytes, which reading a Return clears); and whatever the routines it runs write |
+| `GUI_END_RUN` | A | none |
 | `GUI_DIALOG` | A, X, Y | `$45-$5A`; `$1F` and `$21-$22` (the kernel's pager bytes, which reading a Return clears) |
 
 A program uses it like this. The bank it found matters: from `]` that is 0, but under the desktop it is 2, and
@@ -1283,14 +1290,18 @@ What a program must keep to:
   and it is the only part of `$0800-$87FF` that open, dialog and close write. A GUI program therefore has
   **26 KB, `$0800-$6FFF`** (26,624 bytes), for its header, code, data and BSS. The shared linker config,
   `programs/common/gui/mfcgui.cfg`, ends `MAIN` at `$6FFF`, so a program that passes it fails to link
-  instead of having its end overwritten by the font when it opens the toolkit.
+  instead of having its end overwritten by the font when it opens the toolkit. The config also ends cc65's
+  heap at `$7000` (its `__STACKSIZE__` spans `$7000` to the stack's top at `$8700`), so `malloc` returns
+  nothing at or above `$7000`.
 - **`$0400-$07FF` belongs to the toolkit while it is open**, so the program must not use that page, and
   does not expect its own data there to survive: open overwrites it.
 - **It calls close (`gui_close`) before it exits.** Otherwise the bands and the raster handler are left
   running.
 - **Bank 2 stays mapped from open to close**, because the band handler is in it and runs every frame. For the
   same reason interrupts stay on: the bands, the pointer and the dialog's loop need them.
-- `GUI_DIALOG` is called only between an open that returned carry clear and the close.
+- `GUI_DIALOG`, `GUI_SHOW_BAR` and `GUI_RUN` are called only between an open that returned carry clear and
+  the close.
+- It does not open again before it closes.
 - Open reads a file, so the program has none open when it calls it. It also takes all sixteen font sets,
   sprite 16 and sprite pattern slot 0, and close does not put a program's own back.
 
@@ -1303,7 +1314,9 @@ The library's `gui_open` wraps this: it maps bank 2, checks the module's identit
 (`"MFC"` plus the name) and calls `GUI_OPEN`. It returns 0, or non-zero when there is no GUI ROM or no
 font, with `MODULE_BANK` as it was. Its `gui_close` calls `GUI_CLOSE` and restores the bank it found, and is
 called only after a `gui_open` that returned 0. `gui_dialog` returns the button clicked, `GUI_OK` or
-`GUI_CANCEL`, or the `GUI_E_*` reason the table was refused; a button runs no routine. A **standalone**
+`GUI_CANCEL`, or the `GUI_E_*` reason the table was refused; a button runs no routine. `gui_menubar`,
+`gui_run` and `gui_quit` call `GUI_SHOW_BAR`, `GUI_RUN` and `GUI_END_RUN`: an item's routine is a C function
+with no arguments, run from inside `gui_run`. A **standalone**
 application (flag bit 2) can therefore be started from `]` without the desktop, which is how it is
 developed.
 
@@ -1383,7 +1396,7 @@ ROM. Slice 0 is the measurement part 1 asked for, and its code does not merge.
 | 3 | **Dialog box** | An OK/Cancel dialog from a data table, drawn over the desktop and removed with the screen intact (the spare-font-set overlay, measured against slice 0) | module about 1.4 KB |
 | 4 | **Desktop lists a directory** | A window shows the disk's files and drawers as icons with names. Opening a drawer shows its files, and quitting restores the previous drawer | module about 2.5 KB; `FS_CHDIR` (DOS) about 30 B; `K_DEC_STR` 51 B |
 | 5 | **Launch and return** | Double-click a `.PRG`: the screen goes to text, the program runs, and quitting brings the desktop back | loader about 40 B plus teardown, and the 3 B `STZ GUI_RETURN` on quit and on cold start; `GUI_RETURN`, the NMI additions and the RESET line (kernel 18 B); the DOS hook 30 B (after the `STZ MODULE_BANK` that `DOS_WARM` now does on entry, DOS 1.26, so both paths return with the window unmapped) |
-| 6 | **Application model** | First, DESK moves to content-only menu and dialog tables, with the toolkit computing layout and refusing tables over its limits (question 3). Then `HELLO.PRG` with the GUI header shows its icon on the desktop and opens its dialog, from the desktop and standalone. **Shipped:** the content-only tables, the entry table at `$B000`, the header's icon and name in the directory window, `libmfcgui` (`gui_open`, `gui_close`, `gui_dialog`; no menus from a program yet) with its linker config and 26 KB limit, and `HELLO.PRG` | layout routines about 600 B (**estimate**), less the geometry they replace; `libmfcgui` about 400 lines of C and assembly (**estimate**); the entry table |
+| 6 | **Application model** | First, DESK moves to content-only menu and dialog tables, with the toolkit computing layout and refusing tables over its limits (question 3). Then `HELLO.PRG` with the GUI header shows its icon on the desktop and opens its dialog, from the desktop and standalone. **Shipped:** the content-only tables, the entry table at `$B000`, the header's icon and name in the directory window, `libmfcgui` (`gui_open`, `gui_close`, `gui_dialog`, `gui_menubar`, `gui_run`, `gui_quit`) with its linker config and 26 KB limit, and `HELLO.PRG` | layout routines about 600 B (**estimate**), less the geometry they replace; `libmfcgui` about 400 lines of C and assembly (**estimate**); the entry table |
 | 7 | **Processes** | The desktop shows a clock and a blinking caret from the timer table | about 300 B (adapted from `process1.s`, `process2.s`) |
 | 8 | **File menu** | A click selects an icon, which is shown highlighted. The File menu renames the selection, deletes it (after a confirm dialog; a drawer must be empty), duplicates it under a new name in the same drawer, and makes a new drawer. The window re-lists after each, and every refusal (name taken, disk full, `FILE TOO BIG`, drawer not empty) is shown in a dialog | Selection highlighting; a text-field dialog command for names (question 3's "later controls"); `FS_NEWDRAWER` and `FS_DROPDRAWER` appended to the DOS ABI (the shell's `NEWDRAWER` and `DROPDRAWER` aren't in it), a `DOS_VERSION` bump, and `DOS_PTR2` in `mfc.inc`; the duplicate loop on `FS_OPEN`, `FS_GETB` and `FS_PUTB` within 32 KB. Module about 1.5 KB, DOS about 40 B (**estimates**); about 4 beads |
 

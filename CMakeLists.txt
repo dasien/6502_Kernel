@@ -222,6 +222,32 @@ if(TARGET gui_desk_tests AND TARGET hello_prg)
     add_dependencies(gui_desk_tests hello_prg)
 endif()
 
+# The DESK test's own C programs: built here as a GUI program is, for the tests only,
+# so they are not in the catalog and on no disk.
+if(TARGET gui_desk_tests AND CL65_FOUND)
+    set(_dir ${CMAKE_BINARY_DIR}/tests/programs)
+    set(_cfg ${CMAKE_SOURCE_DIR}/programs/common/gui/mfcgui.cfg)
+    set(_hdr ${_dir}/hello_hdr.o)
+    mfc_cc65_object(${_hdr} SOURCE ${CMAKE_SOURCE_DIR}/programs/hello/hello_hdr.s)
+    set(_prgs "")
+    foreach(_name menutest heaptest)
+        set(_obj ${_dir}/${_name}.o)
+        mfc_cc65_object(${_obj} SOURCE ${CMAKE_SOURCE_DIR}/tests/programs/${_name}.c
+                        INCLUDE ${CMAKE_SOURCE_DIR}/programs/common)
+        add_custom_command(
+            OUTPUT ${_dir}/${_name}.prg ${_dir}/${_name}.lbl
+            COMMAND cl65 -t none -C ${_cfg} -Ln ${_dir}/${_name}.lbl ${_obj} ${_hdr}
+                    ${MFC_GUI_LIB} ${MFC_GLUE_LIB} -o ${_dir}/${_name}.bin
+            COMMAND mkprg 0800 ${_dir}/${_name}.bin ${_dir}/${_name}.prg
+            DEPENDS ${_obj} ${_hdr} ${_cfg} ${MFC_GUI_LIB} ${MFC_GLUE_LIB} mkprg
+            COMMENT "PRG tests/programs/${_name}.prg"
+            VERBATIM)
+        list(APPEND _prgs ${_dir}/${_name}.prg)
+    endforeach()
+    add_custom_target(gui_test_prgs DEPENDS ${_prgs})
+    add_dependencies(gui_desk_tests gui_test_prgs)
+endif()
+
 # `ninja disk` - build the programs, then assemble disk.img from the catalog.
 add_custom_target(disk
     COMMAND ${CMAKE_COMMAND} -E rm -rf ${DISKROOT}

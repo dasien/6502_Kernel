@@ -1,7 +1,8 @@
 # Drift guard: programs/common/mfc.inc names the GUI toolkit's entry table and reason
 # codes, and a program is built against those numbers. They must be the module's.
 #
-#   - each slot (GUI_DESKTOP, GUI_OPEN, GUI_CLOSE, GUI_DIALOG): in the built gui.rom, the
+#   - each slot (GUI_DESKTOP, GUI_OPEN, GUI_CLOSE, GUI_DIALOG, GUI_SHOW_BAR, GUI_RUN,
+#     GUI_END_RUN): in the built gui.rom, the
 #     address mfc.inc gives holds a JMP to the routine of that name (its address from the
 #     linker's label file, gui.lbl), and no two slots share an address;
 #   - each reason code (DLG_R_*, DLG_E_*, MENU_E_*): the same names in gui.asm and mfc.inc,
@@ -62,8 +63,8 @@ function(hex value digits out)
 endfunction()
 
 set(_codes "^(DLG_R_|DLG_E_|MENU_E_)")
-set(_slots GUI_DESKTOP GUI_OPEN GUI_CLOSE GUI_DIALOG)
-read_equates("${MFC_INC}" "${_codes}|^MODULE_BANK$|^GUI_(DESKTOP|OPEN|CLOSE|DIALOG)$" MI)
+set(_slots GUI_DESKTOP GUI_OPEN GUI_CLOSE GUI_DIALOG GUI_SHOW_BAR GUI_RUN GUI_END_RUN)
+read_equates("${MFC_INC}" "${_codes}|^MODULE_BANK$|^GUI_(DESKTOP|OPEN|CLOSE|DIALOG|SHOW_BAR|RUN|END_RUN)$" MI)
 read_equates("${GUI_ASM}" "${_codes}" GA)
 read_equates("${KERNEL_VARS}" "^MODULE_BANK$" KV)
 set(_bad "")
@@ -181,4 +182,4 @@ if(_bad)
     string(REPLACE ";" "\n  " _report "${_bad}")
     message(FATAL_ERROR "mfc.inc disagrees with the GUI toolkit it describes:\n  ${_report}")
 endif()
-message(STATUS "GUI toolkit: 4 slots, ${_count} reason codes (asm and C) and MODULE_BANK agree")
+message(STATUS "GUI toolkit: 7 slots, ${_count} reason codes (asm and C) and MODULE_BANK agree")

@@ -98,7 +98,7 @@ DIR_ATTR           = $0B        ; attribute byte
 DIR_SIZE           = $1C        ; 4 bytes: file size, little-endian
 ATTR_DIRECTORY     = $10        ; DIR_ATTR bit: a drawer
 
-; ---- the GUI toolkit, $B000-$B00B in module bank 2 -------------------------
+; ---- the GUI toolkit, $B000-$B014 in module bank 2 -------------------------
 ; Map bank 2 first (read MODULE_BANK, keep it, write 2), and write back what was
 ; there after GUI_CLOSE. docs/gui_os_design.md, Question 6, "Entering and leaving
 ; the toolkit", says what each entry takes, returns and uses. A program must leave
@@ -108,6 +108,9 @@ GUI_DESKTOP        = $B000      ; the desktop itself (DESK.PRG); does not return
 GUI_OPEN           = $B003      ; show the plain desktop and pointer. C set = no font file
 GUI_CLOSE          = $B006      ; back to a cleared text screen
 GUI_DIALOG         = $B009      ; A/X = dialog table -> A = DLG_R_*; C set + A = DLG_E_*
+GUI_SHOW_BAR       = $B00C      ; A/X = menu bar table -> A = 0; C set + A = MENU_E_*
+GUI_RUN            = $B00F      ; the event loop; returns after GUI_END_RUN
+GUI_END_RUN        = $B012      ; from a menu item's routine: GUI_RUN returns
 
 ; What GUI_DIALOG returns in A: the button (carry clear),
 DLG_R_OK           = 1

@@ -1,7 +1,7 @@
 ; ================================================================
 ; gui.asm - the MFC desktop (DESK), as module bank 2
 ; ================================================================
-; Version:      0.9 (slice 6: an entry table, so a program can open the toolkit)
+; Version:      0.10 (slice 6: a program's own menu bar and event loop)
 ; Bank:         2 (MODULE_BANK), entry table at $B000 (GUI_ENTRY)
 ;
 ; Reached from DESK.PRG (programs/desk), a 21-byte stub that maps bank 2 and jumps to
@@ -11,8 +11,9 @@
 ; program DESK launches cannot overwrite it. It leaves through K_RETURN_MODULE, as
 ; BASIC and FORTH do.
 ;
-; A program uses the toolkit through the slots after the desktop's: open, close, dialog
-; (docs/gui_os_design.md, Question 6, "Entering and leaving the toolkit").
+; A program uses the toolkit through the slots after the desktop's: open, close, dialog,
+; menubar, run and quit (docs/gui_os_design.md, Question 6, "Entering and leaving the
+; toolkit").
 ;
 ; The display is the glyph-tiled framebuffer of Question 1, option A: a 640x400
 ; 1-bit plane held in nine font sets, one per raster band (8 bands of 3 cell rows
@@ -341,6 +342,7 @@ GLYPH_RAMP      = $0500        ; 240 B: 0, 1, 2 ... 239, the glyph codes of one 
 DEC_I            = $0484        ; a count: header bytes skipped, attributes, glyphs drawn
 DEC_N            = $0485        ; icon bytes streamed, then the display name's kept characters
 DEC_W            = $0486        ; their width in pixels
+RUN_QUIT         = $0488        ; non-zero: GUI_RUN returns (GUI_END_RUN sets it, GUI_RUN clears it)
 ; The open dialog, $0490-$04CF (GUI_DLG_OPEN and GUI_DLG_CLOSE; see "Dialogs" below).
 DLG_FIRST        = $0490        ; (the first byte of the block, for the asserts)
 DLG_TBL          = $0490        ; 2  the open dialog's table
@@ -409,6 +411,7 @@ WIN_RECSZ        = 16
 ; the same reason, so it adds no state of its own.
 .assert BAR_X + 16 = BAR_TBL && BAR_TBL + 2 <= DLG_FIRST, error, "dialog state overlaps the menu state"
 .assert BAR_TBL + 2 <= DEC_I && DEC_W < DLG_FIRST, error, "the decorate counters overlap"
+.assert RUN_QUIT > DEC_W + 1 && RUN_QUIT < DLG_FIRST, error, "the quit flag overlaps"
 .assert BAR_X + MENU_MAX_TITLES + 1 = BAR_TBL, error, "the title limit's end sentinel is not BAR_X's last byte"
 .assert MENU_MAX_ITEMS / 3 + 1 <= DLG_MAX_BANDS, error, "a full drop-down touches more bands than there are spare sets"
 .assert (DLG_ROWS_40 + 4) / 3 <= DLG_MAX_BANDS, error, "the tallest dialog can touch more bands than there are spare sets"
@@ -444,9 +447,18 @@ GUI_ENTRY:
         JMP GUI_OPEN            ; $B003: the display, for a program. C set: no font file
         JMP GUI_CLOSE           ; $B006: back to a cleared text screen
         JMP GUI_DIALOG          ; $B009: A/X = a dialog table; A = DLG_R_*, or C set and why
+        JMP GUI_SHOW_BAR        ; $B00C: A/X = a menu bar table; A = 0, or C set and why
+        JMP GUI_RUN             ; $B00F: the event loop, until GUI_END_RUN
+        JMP GUI_END_RUN         ; $B012: quit: GUI_RUN returns
 
 GUI_DESKTOP:
-        JSR GUI_INIT
+        JSR GUI_INIT            ; and into the loop: nothing of DESK's sets RUN_QUIT
+; ----------------------------------------------------------------
+; GUI_RUN - the event loop, the desktop's and a program's (entry table slot $B00F). It
+; returns once a routine it dispatched has called GUI_END_RUN. Clobbers A, X, Y.
+; ----------------------------------------------------------------
+GUI_RUN:
+        STZ RUN_QUIT
 ; The main loop (GEOS's _MainLoop, without processes): consume the flags, drain the
 ; keyboard (keys are not events here, and a lone ESC is never an action), run the
 ; per-pass vector, wait for the frame. GUI_IDLE is the clean point the tests stop at.
@@ -458,8 +470,11 @@ GUI_IDLE:
 @keys:  JSR K_GET_KEYSTROKE
         BCS @keys
         JSR GUI_CALL_MAIN
+        LDA RUN_QUIT
+        BNE @quit
         JSR K_WAIT_FRAME
         BRA GUI_IDLE
+@quit:  RTS
 
 GUI_CALL_MOUSE:
         JMP (VEC_MOUSE)
@@ -527,6 +542,27 @@ GUI_OPEN:
 GUI_CLOSE:
         JSR GUI_TEARDOWN
         JMP K_CLEAR_SCREEN
+
+; ----------------------------------------------------------------
+; GUI_SHOW_BAR - a program's menu bar, drawn over the running display: GUI_MENUBAR's
+; pixels and slots, then GUI_BAR_CELLS' colours. Entry table slot $B00C.
+; In: A/X = a horizontal menu table. Out: C clear and A = 0, drawn. C set, A = MENU_E_*:
+; refused, with nothing but zero page changed.
+; ----------------------------------------------------------------
+GUI_SHOW_BAR:
+        JSR GUI_MENUBAR
+        BCS @r
+        JSR GUI_BAR_CELLS
+        LDA #0
+        CLC
+@r:     RTS
+
+; GUI_END_RUN - make GUI_RUN return, once the routine calling this has returned to it.
+; Entry table slot $B012. Clobbers A.
+GUI_END_RUN:
+        LDA #1
+        STA RUN_QUIT
+        RTS
 
 ; ----------------------------------------------------------------
 ; GUI_SETUP - load the font, then set the event, menu, dialog and band state for a display
@@ -3836,6 +3872,7 @@ BAND_LINE_HI:
         .endrepeat
 
 .export GUI_DESKTOP, GUI_OPEN, GUI_CLOSE      ; and GUI_DIALOG, below: the entry table's
+.export GUI_SHOW_BAR, GUI_RUN, GUI_END_RUN    ; the entry table's too
 .export GUI_IDLE, GUI_GLYPH, GUI_TEXT, GUI_MENUBAR, GUI_LOAD_FONT, MENU_TAB, FILE_MENU, EDIT_MENU, GUI_MAP, GUI_SEEK, GUI_SETPATTERN, GUI_PAINT_DESKTOP, GUI_BAND_IRQ
 .export GUI_OPEN_MENU, GUI_CLOSE_MENU, GUI_INREGION, GUI_PEN_OK, GUI_QUIT, GUI_TEST_ITEM, GUI_NOP
 .export GUI_DIALOG, GUI_DLG_IDLE, GUI_DLG_OPEN, GUI_DLG_CLOSE, GUI_DEMO_DIALOG, DEMO_DLG
