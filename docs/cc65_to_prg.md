@@ -213,11 +213,12 @@ is configured.
 ## Writing a GUI program
 
 A GUI program is a `.PRG` with a GUI header, linked with `libmfcgui`: the desktop shows its icon and
-name, and it can open dialogs, started from the desktop or from the `]` prompt. `programs/hello` is the
+name, and it can show a menu bar and open dialogs, started from the desktop or from the `]` prompt. `programs/hello` is the
 whole of a small one, `HELLO.PRG`. `docs/gui_os_design.md`, question 6, has the design.
 
-Two rules:
+Three rules:
 
+- **Do not call `gui_open` again before `gui_close`.**
 - **Call `gui_close` before the program exits.** Otherwise the bands and the raster handler are left
   running.
 - **`$0400-$07FF` belongs to the toolkit while it is open**, so the program must not use that page.
@@ -262,6 +263,9 @@ of it.
 |---|---|
 | `gui_open()` | maps the toolkit (bank 2) and shows the plain desktop and pointer. Returns 0, or non-zero when there is no GUI ROM or no `SYSTEM/DESK.FNT`, with `MODULE_BANK` as it was. Have no file open |
 | `gui_dialog(&table)` | shows a dialog and waits. Returns `GUI_OK` or `GUI_CANCEL`, or a `GUI_E_*` reason it was refused |
+| `gui_menubar(&bar)` | draws the menu bar on the top row. Returns 0, or a `GUI_E_*` reason it was refused |
+| `gui_run()` | runs the menus until an item's routine calls `gui_quit`. With no bar, a click does nothing |
+| `gui_quit()` | from an item's routine: `gui_run` returns once the routine has |
 | `gui_close()` | a cleared text screen, and `MODULE_BANK` as `gui_open` found it. Only after a `gui_open` that returned 0 |
 
 A dialog is a constant table of content, with no coordinates but the optional one in `GUI_AT`:
@@ -273,11 +277,50 @@ static const GuiDialog hello = {
 };
 ```
 
+### A menu bar
+
+A menu bar and its drop-downs are constant tables too, with no coordinates. The count in `GUI_BAR` or
+`GUI_DROPDOWN` is the number of entries that follow. An item's routine takes no arguments and returns
+nothing. It runs after its menu has closed, with the screen as it was, and may open a dialog. It must not
+call `gui_close`, and must not call `gui_run`.
+
+```c
+#include "mfcgui.h"
+
+static const GuiDialog about = {
+    GUI_CENTRE,
+    { GUI_TITLE("About"), GUI_TEXT("A menu bar"), GUI_BUTTON(GUI_OK), GUI_END }
+};
+
+static void on_about(void) { gui_dialog(&about); }
+static void on_quit(void)  { gui_quit(); }
+
+static const GuiMenu file_menu = {
+    GUI_DROPDOWN(2),
+    { GUI_ITEM("About", on_about), GUI_ITEM("Quit", on_quit) }
+};
+
+static const GuiMenu bar = {
+    GUI_BAR(1),
+    { GUI_SUBMENU("File", file_menu) }
+};
+
+void main(void)
+{
+    if (gui_open() != 0) return;
+    if (gui_menubar(&bar) == 0) gui_run();   /* returns after on_quit */
+    gui_close();
+}
+```
+
+A bar over its limits (15 titles, 80 columns) is refused by `gui_menubar`. A drop-down over its limits
+(1 to 20 items, 80 columns) drops nothing when its title is clicked.
+
 ### The 26 KB limit
 
 A GUI program has `$0800-$6FFF`, 26,624 bytes, for its header, code, data and BSS. The toolkit loads
 its font at `$7000` while it is open, so the config ends `MAIN` there and a larger program fails to
-link.
+link. The config ends cc65's heap there too, so `malloc` returns nothing at or above `$7000`.
 
 ## Two data patterns
 

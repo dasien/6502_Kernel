@@ -2,14 +2,16 @@
  * mfcgui.h -- libmfcgui, the GUI toolkit (module bank 2) as a cc65 program sees it.
  * docs/cc65_to_prg.md, "Writing a GUI program"; docs/gui_os_design.md, Question 6.
  *
- * A GUI program keeps to two rules:
+ * A GUI program keeps to these rules:
+ *   - Do not call gui_open again before gui_close.
  *   - Call gui_close before the program exits. Otherwise the raster bands and the
  *     raster handler are left running.
  *   - $0400-$07FF belongs to the toolkit while it is open, so the program must not
  *     use that page.
  *
  * The toolkit also keeps its font at $7000-$77FF. The shared linker config,
- * programs/common/gui/mfcgui.cfg, ends a program at $6FFF.
+ * programs/common/gui/mfcgui.cfg, ends a program at $6FFF and ends the heap
+ * there too: malloc returns nothing at or above $7000.
  */
 
 #ifndef MFCGUI_H
@@ -64,6 +66,37 @@ typedef struct {
 #define GUI_BUTTON(button)  { (button), 0 }         /* GUI_OK or GUI_CANCEL */
 #define GUI_END             { 0, 0 }                /* ends the table */
 
+/* ---- menu tables ------------------------------------------------------------
+ * Constant tables of titles and items, with no coordinates: the toolkit lays
+ * them out. The count in GUI_BAR or GUI_DROPDOWN is the number of items that
+ * follow. A bar has at most 15 titles that fit 80 columns; a drop-down has 1 to
+ * 20 items. An item's routine runs after its menu has closed, from inside
+ * gui_run. It must not call gui_close, and must not call gui_run.
+ *
+ *   static void on_quit(void) { gui_quit(); }
+ *   static const GuiMenu file_menu = {
+ *       GUI_DROPDOWN(1), { GUI_ITEM("Quit", on_quit) }
+ *   };
+ *   static const GuiMenu bar = {
+ *       GUI_BAR(1), { GUI_SUBMENU("File", file_menu) }
+ *   };
+ */
+typedef struct {
+    const char *text;
+    unsigned char type;
+    const void *target;
+} GuiMenuItem;
+
+typedef struct {
+    unsigned char count;
+    GuiMenuItem item[];
+} GuiMenu;
+
+#define GUI_BAR(titles)          (titles)           /* a menu bar */
+#define GUI_DROPDOWN(items)      (0x80 | (items))   /* a drop-down */
+#define GUI_ITEM(text, routine)  { (text), 0x00, (const void *)(routine) }
+#define GUI_SUBMENU(title, menu) { (title), 0x80, &(menu) }
+
 /* ---- calls ------------------------------------------------------------------ */
 
 /* Map the toolkit and show the plain desktop with its pointer. Returns 0, or
@@ -78,5 +111,17 @@ void gui_close(void);
 /* Show the dialog and wait for a button. Returns GUI_OK or GUI_CANCEL, or the
  * GUI_E_* reason it was refused. Only between gui_open and gui_close. */
 unsigned char __fastcall__ gui_dialog(const GuiDialog *dialog);
+
+/* Draw the menu bar across the top row. Returns 0, or the GUI_E_* reason it was
+ * refused, with the screen as it was. A drop-down over a limit is found when its
+ * title is clicked: nothing drops. Only between gui_open and gui_close. */
+unsigned char __fastcall__ gui_menubar(const GuiMenu *bar);
+
+/* Run the menus until an item's routine calls gui_quit. With no bar, a click
+ * does nothing. Only between gui_open and gui_close. */
+void gui_run(void);
+
+/* From an item's routine: gui_run returns once the routine has. */
+void gui_quit(void);
 
 #endif

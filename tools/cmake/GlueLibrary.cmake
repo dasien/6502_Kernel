@@ -59,7 +59,7 @@ set(MFC_GUI_LIB ${CMAKE_BINARY_DIR}/lib/libmfcgui.lib
     CACHE INTERNAL "GUI toolkit calls, linked by every program")
 
 set(_gui_objs "")
-foreach(_m IN ITEMS gui_open gui_dialog)
+foreach(_m IN ITEMS gui_open gui_dialog gui_menu)
     set(_obj ${CMAKE_BINARY_DIR}/lib/gui/${_m}.o)
     mfc_cc65_object(${_obj} SOURCE ${MFC_GUI_DIR}/${_m}.s)
     list(APPEND _gui_objs ${_obj})

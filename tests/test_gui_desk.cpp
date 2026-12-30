@@ -6328,4 +6328,401 @@ namespace
         ASSERT_NO_FATAL_FAILURE(expectOpenRefused());
         EXPECT_TRUE(seen_.calledOpen) << "the refusal was not the toolkit's";
     }
+
+    // ---- a program's own menu bar (MENUTEST.PRG, tests/programs/menutest.c) -----
+    // The file the test build's cc65 made, run on the machine; its menus are read out of
+    // that file, and the routines' addresses out of its label file.
+    class ProgramMenuTest : public HeaderTest
+    {
+    protected:
+        using DialogTest::kText;            // the command, not WindowTest's icon kind
+        static constexpr uint16_t kMenubarSlot = 0xB00C, kRunSlot = 0xB00F;
+        static constexpr uint16_t kMode = 0x6000, kResult = 0x6001, kCounted = 0x6002, kHold = 0x6003,
+                                  kDialogs = 0x6004, kDialogResult = 0x6005, kQuits = 0x6006, kRan = 0x6007,
+                                  kOthers = 0x6008;
+        static constexpr uint16_t kRunQuit = 0x0488;        // gui.asm's RUN_QUIT
+        enum Bar { kNoBar, kGoodBar, kTooMany, kTooWide, kOverBar };
+        static constexpr uint8_t kUnset = 0xEE;
+
+        std::vector<uint8_t> prg_;
+        std::map<std::string, uint16_t> own_;       // the program's labels
+
+        void SetUp() override
+        {
+            HeaderTest::SetUp();
+            prg_ = readFile(TEST_PRG_DIR "/menutest.prg");
+            ASSERT_GT(prg_.size(), 96u) << "no menutest.prg in " << TEST_PRG_DIR;
+            own_ = readLabels(TEST_PRG_DIR "/menutest.lbl");
+            ASSERT_TRUE(own_.count("_on_count")) << "no labels in menutest.lbl";
+        }
+
+        // A byte of the file as it loads.
+        int image(int a) const { return prg_.at(size_t(a - 0x0800 + 2)); }
+        int imageWord(int a) const { return image(a) | (image(a + 1) << 8); }
+        Menu programMenu(int at) const
+        {
+            Menu m{};
+            m.count = image(at) & 0x7F;
+            m.orient = image(at) & 0x80;
+            for (int k = 0; k < m.count; ++k)
+            {
+                const int it = at + 1 + 5 * k;
+                MenuItem mi{};
+                for (int t = imageWord(it); image(t) != 0; ++t) mi.text.push_back(char(image(t)));
+                mi.type = image(it + 2);
+                mi.target = imageWord(it + 3);
+                m.items.push_back(mi);
+            }
+            return m;
+        }
+        Menu programDrop(const Menu &bar, int title) const
+        {
+            return placed(programMenu(bar.items.at(size_t(title)).target), slotCell(texts(bar), title));
+        }
+
+        // What gui_menubar passed the toolkit, and what gui_menubar's call changed.
+        int barAt_ = -1;
+        std::vector<uint8_t> wasAtCall_, atReturn_;
+        uint8_t quitByteAtRun_ = 0;                  // left in RUN_QUIT as gui_run is entered
+
+        // With the CPU about to enter the program that the caller has just started: run
+        // to its menubar call (if it makes one) and on to its event loop.
+        void runToProgramLoop(Bar which)
+        {
+            if (which != kNoBar)
+            {
+                ASSERT_NO_FATAL_FAILURE(runTo(kMenubarSlot));
+                auto *cpu = box_.getCpu();
+                barAt_ = cpu->reg.A | (cpu->reg.X << 8);
+                const uint16_t back = uint16_t((peek(uint16_t(0x101 + cpu->reg.SP)) |
+                                                (peek(uint16_t(0x102 + cpu->reg.SP)) << 8)) + 1);
+                // Interrupts held across the call: the band handler writes the state page.
+                wasAtCall_ = everything();
+                cpu->reg.P |= 0x04;
+                ASSERT_NO_FATAL_FAILURE(runTo(back));
+                atReturn_ = everything();
+                cpu->reg.P &= uint8_t(~0x04);
+            }
+            ASSERT_NO_FATAL_FAILURE(runTo(kRunSlot));
+            if (quitByteAtRun_ != 0) poke(kRunQuit, quitByteAtRun_);
+            idle_ = lbl("GUI_IDLE");
+            ASSERT_NO_FATAL_FAILURE(runToIdle());
+            runFrames(3);
+        }
+        void pokeMailbox(Bar which)
+        {
+            for (uint16_t a = kMode; a <= kOthers; ++a) poke(a, 0);
+            poke(kMode, which);
+            poke(kResult, kUnset);
+        }
+        // Boot to ] with the program as MENU.PRG, type its name and run to its loop.
+        void startFromPrompt(Bar which, const std::string &drawer = "")
+        {
+            ASSERT_NO_FATAL_FAILURE(bootFiles({{"MENU.PRG", prg_, ""}, {"NOTES.TXT", blob(3), "TOOLS"}}));
+            box_.getMouse()->setSourceAttached(true);
+            ASSERT_NO_FATAL_FAILURE(startClock());
+            dlgIdle_ = lbl("GUI_DLG_IDLE");
+            ASSERT_TRUE(font_.load());
+            if (!drawer.empty()) type("OPEN " + drawer + "\r");
+            pokeMailbox(which);
+            for (char c : std::string(drawer.empty() ? "MENU\r" : "/MENU\r")) box_.getPia()->addKeypress(uint8_t(c));
+            ASSERT_NO_FATAL_FAILURE(runToProgramLoop(which));
+            ASSERT_EQ(bank(), 2);
+        }
+        // Click title `title` of the program's bar, then item `item` of what drops.
+        void clickTitle(const Menu &bar, int title)
+        {
+            click((slotCell(texts(bar), title) + slotCell(texts(bar), title + 1)) * 4, 8);
+        }
+        void choose(const Menu &bar, int title, int item)
+        {
+            const Menu drop = programDrop(bar, title);
+            clickTitle(bar, title);
+            ASSERT_NE(peek(MENU_OPEN), 0) << "title " << title << " did not drop";
+            click(drop.left + 16, drop.top + 16 * item + 8);
+        }
+        // Choose File's Quit and stop where the program reaches the GUI_CLOSE slot. The
+        // button is held until then: click() would run on past the call.
+        void quitToGuiClose(const Menu &bar)
+        {
+            const Menu drop = programDrop(bar, 0);
+            clickTitle(bar, 0);
+            ASSERT_NE(peek(MENU_OPEN), 0) << "File did not drop";
+            moveTo(drop.left + 16, drop.top + 16 * 2 + 8);
+            box_.getMouse()->setButtons(Mouse::kButtonLeft);
+            ASSERT_NO_FATAL_FAILURE(runTo(0xB006)) << "gui_close was not called";
+            box_.getMouse()->setButtons(0);
+            EXPECT_EQ(peek(kRan), 1) << "gui_run did not return";
+        }
+        void runUntilByte(uint16_t at, int want, const char *what)
+        {
+            for (long n = 0; peek(at) != want; ++n)
+            {
+                ASSERT_LT(n, 10'000'000L) << what;
+                tick();
+            }
+        }
+        // The drop-down under `title` is open where the layout rules put it.
+        void expectDropped(const Menu &bar, int title)
+        {
+            const Menu drop = programDrop(bar, title);
+            const int cx = drop.left / 8, cw = (drop.right + 1) / 8 - cx, ch = drop.count;
+            ASSERT_NE(peek(MENU_OPEN), 0) << "no menu dropped";
+            EXPECT_TRUE(rectIs(cx, 1, cw, ch, kMenuAttr)) << "menu cells not in the menu colours";
+            expectMenuPixels(drop, cx, 1, cw, ch);
+            const int from = slotCell(texts(bar), title), to = slotCell(texts(bar), title + 1);
+            for (int x = 0; x < 80; ++x)
+                EXPECT_EQ(colour(x, 0), x >= from && x < to ? kMenuHiAttr : kBarAttr) << "bar cell " << x;
+            for (int y = 1; y < 25; ++y)
+                for (int x = 0; x < 80; ++x)
+                    if (!(x >= cx && x < cx + cw && y <= ch))
+                        ASSERT_EQ(colour(x, y), kDeskAttr) << "outside the menu, " << x << "," << y;
+        }
+    };
+
+    // Criterion 2: the bytes cc65 emitted, in the format GUI_MENUBAR and GUI_OPEN_MENU read.
+    TEST_F(ProgramMenuTest, TheMenuTablesCc65EmitsAreTheFormatTheToolkitReads)
+    {
+        ASSERT_NO_FATAL_FAILURE(startFromPrompt(kGoodBar));
+        const int at = barAt_;
+        ASSERT_GE(at, 0x0800);
+        EXPECT_EQ(image(at), 2) << "the bar's count byte: two titles, horizontal";
+        const Menu bar = programMenu(at);
+        ASSERT_EQ(texts(bar), (std::vector<std::string>{"File", "Tools"}));
+        for (const MenuItem &title : bar.items) EXPECT_EQ(title.type, 0x80) << title.text << ": not a sub-menu";
+        struct Want { std::string text; const char *routine; };
+        const std::vector<std::vector<Want>> menus = {
+            {{"Count", "_on_count"}, {"Dialog", "_on_dialog"}, {"Quit", "_on_quit"}},
+            {{"Other", "_on_other"}}};
+        for (size_t m = 0; m < menus.size(); ++m)
+        {
+            const int table = bar.items[m].target;
+            EXPECT_EQ(image(table), 0x80 | int(menus[m].size())) << "drop-down " << m << "'s count byte";
+            const Menu drop = programMenu(table);
+            ASSERT_EQ(drop.items.size(), menus[m].size());
+            for (size_t k = 0; k < menus[m].size(); ++k)
+            {
+                EXPECT_EQ(drop.items[k].text, menus[m][k].text);
+                EXPECT_EQ(drop.items[k].type, 0) << menus[m][k].text << ": not an action";
+                EXPECT_EQ(drop.items[k].target, own_.at(menus[m][k].routine)) << menus[m][k].text;
+            }
+        }
+    }
+
+    // Criterion 3: the bar, a drop-down, an item's C routine, once, over a restored screen.
+    TEST_F(ProgramMenuTest, AnItemsCRoutineRunsOnceWithTheMenuClosedAndTheScreenRestored)
+    {
+        ASSERT_NO_FATAL_FAILURE(startFromPrompt(kGoodBar));
+        EXPECT_EQ(peek(kResult), 0) << "gui_menubar did not return 0";
+        const Menu bar = programMenu(barAt_);
+        ASSERT_NO_FATAL_FAILURE(expectBarPixels(texts(bar)));
+        for (int x = 0; x < 80; ++x) EXPECT_EQ(colour(x, 0), kBarAttr) << "bar cell " << x;
+        const std::vector<uint8_t> before = planes();
+
+        clickTitle(bar, 1);
+        ASSERT_NO_FATAL_FAILURE(expectDropped(bar, 1));
+        click(500, 300);                                       // away: closed
+        ASSERT_EQ(peek(MENU_OPEN), 0);
+        ASSERT_TRUE(planes() == before);
+
+        clickTitle(bar, 0);
+        ASSERT_NO_FATAL_FAILURE(expectDropped(bar, 0));
+        poke(kHold, 1);                                        // on_count waits in the routine
+        const Menu file = programDrop(bar, 0);
+        click(file.left + 16, file.top + 8);
+        ASSERT_EQ(peek(kCounted), 1) << "the routine did not run";
+        EXPECT_EQ(peek(MENU_OPEN), 0) << "the menu is open while the routine runs";
+        EXPECT_EQ(peek(BAR_SEL), 0) << "the title is lit while the routine runs";
+        EXPECT_TRUE(planes() == before) << "not restored while the routine runs";
+        poke(kHold, 0);
+        ASSERT_NO_FATAL_FAILURE(runToIdle());
+        runFrames(30);
+        EXPECT_EQ(peek(kCounted), 1) << "the routine did not run exactly once";
+        EXPECT_EQ(peek(kOthers), 0);
+        EXPECT_TRUE(planes() == before);
+    }
+
+    // Criterion 4: a dialog from a routine run by the loop.
+    TEST_F(ProgramMenuTest, AnItemsRoutineShowsADialogGetsItsResultAndTheMenusGoOnWorking)
+    {
+        ASSERT_NO_FATAL_FAILURE(startFromPrompt(kGoodBar));
+        const Menu bar = programMenu(barAt_);
+        const Dialog asked{{{kTitle, "Asked"}, {kText, "From a menu item"}, {kOk, ""}, {kCancel, ""}}};
+        const std::vector<uint8_t> before = planes();
+        const std::vector<uint8_t> around = colours(0, 0, 80, 25);
+        for (int button : {0, 1})
+        {
+            SCOPED_TRACE(button == 0 ? "OK" : "Cancel");
+            poke(kDialogResult, kUnset);
+            ASSERT_NO_FATAL_FAILURE(choose(bar, 0, 1));
+            ASSERT_NO_FATAL_FAILURE(runTo(dlgIdle_));
+            runFrames(2);
+            const Layout l = layoutOf(asked);
+            ASSERT_NO_FATAL_FAILURE(expectShown(asked, l, around));
+            EXPECT_EQ(peek(kDialogs), button) << "the routine returned before a button";
+            click(l.btn[button] * 8 + 32, (l.cy + l.ch - 2) * 16 + 8);
+            ASSERT_NO_FATAL_FAILURE(runUntilByte(kDialogs, button + 1, "gui_dialog never returned"));
+            EXPECT_EQ(peek(kDialogResult), button == 0 ? kROk : kRCancel);
+            ASSERT_NO_FATAL_FAILURE(runToIdle());
+            runFrames(2);
+            EXPECT_TRUE(planes() == before) << "the screen, bar and all, is not as before the dialog";
+        }
+        // Both menus still drop and run their routines.
+        ASSERT_NO_FATAL_FAILURE(choose(bar, 1, 0));
+        EXPECT_EQ(peek(kOthers), 1);
+        ASSERT_NO_FATAL_FAILURE(choose(bar, 0, 0));
+        EXPECT_EQ(peek(kCounted), 1);
+        EXPECT_EQ(peek(kRan), 0) << "gui_run returned with no quit";
+        EXPECT_TRUE(planes() == before);
+    }
+
+    // Criterion 13: a byte already at $0488 is not a quit.
+    TEST_F(ProgramMenuTest, AByteLeftInTheQuitFlagBeforeRunDoesNotEndTheLoop)
+    {
+        quitByteAtRun_ = 0xA5;
+        ASSERT_NO_FATAL_FAILURE(startFromPrompt(kGoodBar)) << "gui_run did not keep running";
+        const Menu bar = programMenu(barAt_);
+        runFrames(30);
+        EXPECT_EQ(peek(kRan), 0) << "gui_run returned with no quit";
+        ASSERT_NO_FATAL_FAILURE(choose(bar, 0, 0));
+        EXPECT_EQ(peek(kCounted), 1) << "the loop stopped";
+        EXPECT_EQ(peek(kRan), 0) << "gui_run returned with no quit";
+        ASSERT_NO_FATAL_FAILURE(quitToGuiClose(bar));
+        EXPECT_EQ(peek(kQuits), 1);
+    }
+
+    // Criterion 5, from ]: in a drawer.
+    TEST_F(ProgramMenuTest, FromThePromptQuitReturnsFromRunAndTheProgramExitsToThePrompt)
+    {
+        ASSERT_NO_FATAL_FAILURE(startFromPrompt(kGoodBar, "TOOLS"));
+        const Menu bar = programMenu(barAt_);
+        ASSERT_NO_FATAL_FAILURE(quitToGuiClose(bar));
+        EXPECT_EQ(peek(kQuits), 1);
+        box_.runInstructions(kRunInstructions);
+        expectAtPrompt();
+        EXPECT_NE(screen().find("TOOLS]"), std::string::npos) << screen();
+        EXPECT_EQ(peek(VIC::kRegRasterCtl) & VIC::kRasterEnable, 0) << "the raster is still on";
+    }
+
+    // Criterion 5, from the desktop: started in a drawer, and it comes back there.
+    TEST_F(ProgramMenuTest, FromTheDesktopQuitReturnsFromRunAndTheDesktopComesBackOnTheLaunchDrawer)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootWindow({{"NOTES.TXT", blob(3), "TOOLS"}, {"MENU.PRG", prg_, "GAMES"}}));
+        ASSERT_NO_FATAL_FAILURE(doubleClick(kGamesSlot));
+        ASSERT_EQ(cwdName(), "GAMES");
+        pokeMailbox(kGoodBar);
+        click(iconX(0), iconY(0));
+        moveTo(iconX(0), iconY(0));
+        box_.getMouse()->setButtons(Mouse::kButtonLeft);
+        ASSERT_NO_FATAL_FAILURE(runTo(0x0800));
+        box_.getMouse()->setButtons(0);
+        ASSERT_NO_FATAL_FAILURE(runToProgramLoop(kGoodBar));
+        const Menu bar = programMenu(barAt_);
+        ASSERT_NO_FATAL_FAILURE(quitToGuiClose(bar));
+        // The program's loop is over, so the next GUI_IDLE is the desktop's.
+        ASSERT_NO_FATAL_FAILURE(runToIdle()) << "the desktop did not come back";
+        runFrames(3);
+        EXPECT_EQ(bank(), 2);
+        EXPECT_EQ(cwdName(), "GAMES");
+        EXPECT_EQ(peek(WIN_N), 1);
+        expectHeader(0, prg_, "HELLO");
+    }
+
+    // Criterion 6: a bar that is refused, with nothing changed.
+    TEST_F(ProgramMenuTest, ABarOfSixteenTitlesIsRefusedWithNothingChanged)
+    {
+        ASSERT_NO_FATAL_FAILURE(startFromPrompt(kTooMany));
+        ASSERT_EQ(programMenu(barAt_).count, 16);
+        EXPECT_EQ(peek(kResult), lbl("MENU_E_TITLES"));
+        const auto diff = std::mismatch(atReturn_.begin(), atReturn_.end(), wasAtCall_.begin());
+        EXPECT_TRUE(diff.first == atReturn_.end())
+            << "a refusal changed " << where(size_t(diff.first - atReturn_.begin()));
+    }
+
+    TEST_F(ProgramMenuTest, ABarWiderThanTheScreenIsRefusedWithNothingChanged)
+    {
+        ASSERT_NO_FATAL_FAILURE(startFromPrompt(kTooWide));
+        const Menu bar = programMenu(barAt_);
+        ASSERT_LE(bar.count, 15);
+        ASSERT_GT(slotCell(texts(bar), bar.count), 80);
+        EXPECT_EQ(peek(kResult), lbl("MENU_E_BAR_WIDE"));
+        const auto diff = std::mismatch(atReturn_.begin(), atReturn_.end(), wasAtCall_.begin());
+        EXPECT_TRUE(diff.first == atReturn_.end())
+            << "a refusal changed " << where(size_t(diff.first - atReturn_.begin()));
+    }
+
+    TEST_F(ProgramMenuTest, ATitleWhoseDropDownIsOverALimitDropsNothingAndTheLoopKeepsRunning)
+    {
+        ASSERT_NO_FATAL_FAILURE(startFromPrompt(kOverBar));
+        EXPECT_EQ(peek(kResult), 0);
+        const Menu bar = programMenu(barAt_);
+        ASSERT_EQ(programMenu(bar.items[1].target).count, 21);
+        ASSERT_GT(textCells(programMenu(bar.items[2].target).items.at(0).text), 80);
+        const std::vector<uint8_t> before = planes();
+        for (int title : {1, 2})
+        {
+            SCOPED_TRACE(bar.items[size_t(title)].text);
+            clickTitle(bar, title);
+            EXPECT_EQ(peek(MENU_OPEN), 0) << "a menu dropped";
+            EXPECT_EQ(peek(BAR_SEL), 0) << "the title lit";
+            EXPECT_TRUE(planes() == before) << "the screen changed";
+        }
+        ASSERT_NO_FATAL_FAILURE(choose(bar, 0, 0));
+        EXPECT_EQ(peek(kCounted), 1) << "the loop stopped";
+        EXPECT_EQ(peek(kRan), 0);
+    }
+
+    // Criterion 7: no bar, and gui_run is what is running: it clears the byte left at $0488.
+    TEST_F(ProgramMenuTest, RunWithNoBarDoesNothingForAPressAnywhere)
+    {
+        quitByteAtRun_ = 0xA5;
+        ASSERT_NO_FATAL_FAILURE(startFromPrompt(kNoBar));
+        EXPECT_EQ(peek(kRunQuit), 0) << "gui_run did not clear the quit flag";
+        const std::vector<uint8_t> before = planes();
+        const uint16_t clus = cwdClus();
+        for (const auto &[x, y] : {std::pair{8, 8}, std::pair{320, 8}, std::pair{kBoxX, kBoxY},
+                                   std::pair{iconX(0), iconY(0)}, std::pair{320, 200}, std::pair{639, 399}})
+            for (int n = 0; n < 2; ++n)
+            {
+                SCOPED_TRACE("click at " + std::to_string(x) + "," + std::to_string(y));
+                click(x, y);
+                ASSERT_NO_FATAL_FAILURE(runToIdle()) << "gui_run is not running";
+                ASSERT_EQ(peek(EVT_FLAGS) & 1, 0) << "the press was not taken";
+                EXPECT_EQ(peek(MENU_OPEN), 0);
+                EXPECT_TRUE(planes() == before) << "the press changed the screen";
+                EXPECT_EQ(cwdClus(), clus);
+                EXPECT_EQ(bank(), 2);
+            }
+        EXPECT_EQ(peek(kRan), 0) << "gui_run returned";
+    }
+
+    // Criterion 12: malloc in a program linked with the shared config stays under the font.
+    TEST_F(ProgramMenuTest, MallocNeverReturnsMemoryAtOrAbove7000)
+    {
+        const std::vector<uint8_t> heap = readFile(TEST_PRG_DIR "/heaptest.prg");
+        ASSERT_GT(heap.size(), 96u) << "no heaptest.prg in " << TEST_PRG_DIR;
+        const std::map<std::string, uint16_t> at = readLabels(TEST_PRG_DIR "/heaptest.lbl");
+        ASSERT_NO_FATAL_FAILURE(bootFiles({{"HEAP.PRG", heap, ""}}));
+        box_.getMouse()->setSourceAttached(true);
+        ASSERT_NO_FATAL_FAILURE(startClock());
+        for (char c : std::string("HEAP\r")) box_.getPia()->addKeypress(uint8_t(c));
+        ASSERT_NO_FATAL_FAILURE(runTo(kRunSlot));
+        ASSERT_EQ(peek(at.at("_done")), 1);
+        ASSERT_EQ(peek(at.at("_bar_result")), 0) << "gui_menubar did not return 0";
+        const int blocks = peek(at.at("_blocks"));
+        ASSERT_GT(blocks, 0) << "malloc gave nothing";
+        ASSERT_LT(blocks, 128) << "the program ran out of records before malloc refused";
+        auto word = [&](const char *table, int i) {
+            const uint16_t a = uint16_t(at.at(table) + 2 * i);
+            return peek(a) | (peek(uint16_t(a + 1)) << 8);
+        };
+        int top = 0;
+        for (int i = 0; i < blocks; ++i)
+        {
+            const int end = word("_block_start", i) + word("_block_size", i);      // one past it
+            EXPECT_LE(end, 0x7000) << "block " << i << " at $" << std::hex << word("_block_start", i);
+            top = std::max(top, end);
+        }
+        EXPECT_GT(top, 0x6F00) << "the heap was not filled up to its end";
+    }
 }

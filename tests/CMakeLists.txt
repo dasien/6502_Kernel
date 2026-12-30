@@ -1131,7 +1131,8 @@ target_compile_definitions(gui_desk_tests PRIVATE
     DESK_FNT_PATH="${CMAKE_SOURCE_DIR}/programs/desk/DESK.FNT"
     HELLO_PRG_PATH="${CMAKE_BINARY_DIR}/programs/hello/hello/HELLO.PRG"
     GUI_ROM_PATH="${CMAKE_BINARY_DIR}/kernel/gui.rom"
-    GUI_LBL_PATH="${CMAKE_BINARY_DIR}/kernel/gui.lbl")
+    GUI_LBL_PATH="${CMAKE_BINARY_DIR}/kernel/gui.lbl"
+    TEST_PRG_DIR="${CMAKE_BINARY_DIR}/tests/programs")
 
 foreach(_dep dos_rom kernel_rom gui_rom desk_prg)
     if(TARGET ${_dep})
