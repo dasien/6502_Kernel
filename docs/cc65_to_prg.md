@@ -216,12 +216,15 @@ A GUI program is a `.PRG` with a GUI header, linked with `libmfcgui`: the deskto
 name, and it can show a menu bar and open dialogs, started from the desktop or from the `]` prompt. `programs/hello` is the
 whole of a small one, `HELLO.PRG`. `docs/gui_os_design.md`, question 6, has the design.
 
-Three rules:
+Four rules:
 
 - **Do not call `gui_open` again before `gui_close`.**
 - **Call `gui_close` before the program exits.** Otherwise the bands and the raster handler are left
   running.
 - **`$0400-$07FF` belongs to the toolkit while it is open**, so the program must not use that page.
+- **Keep the C stack under 2 KB, `$7F00-$86FF`.** It grows down from `$8700` and nothing checks it. The
+  config's `__STACKSIZE__` of `$1700` only ends the heap at `$7000`: it does not stop the stack growing
+  below `$7F00` and into the toolkit's font.
 
 ### The header
 

@@ -1218,6 +1218,15 @@ add_test(NAME gui_abi
     -DGUI_LBL=${CMAKE_BINARY_DIR}/kernel/gui.lbl
     -P ${CMAKE_SOURCE_DIR}/tests/scripts/check_gui_abi.cmake)
 
+# Drift guard: the GUI header's offsets in gui.asm against the design's file layout
+# (docs/gui_os_design.md, Question 6), which the DESK tests cannot check: they build their
+# headers from the same equates.
+add_test(NAME gui_header_layout
+    COMMAND ${CMAKE_COMMAND}
+    -DDESIGN_DOC=${CMAKE_SOURCE_DIR}/docs/gui_os_design.md
+    -DGUI_ASM=${CMAKE_SOURCE_DIR}/src/kernel/gui/gui.asm
+    -P ${CMAKE_SOURCE_DIR}/tests/scripts/check_gui_header_layout.cmake)
+
 # Drift guard: no two names may claim one I/O register or ABI entry. The name
 # comparison above cannot see two different names landing on one address, which is
 # how the frame counter and the palette both took $FECB on different branches.

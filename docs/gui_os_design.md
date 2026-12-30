@@ -194,7 +194,7 @@ records the bar's bytes and the clicks read them. The event loop's quit flag is 
 | `$0488` | `RUN_QUIT` | 1 | non-zero makes `GUI_RUN` return: `GUI_END_RUN` sets it, `GUI_RUN` clears it on entry |
 
 The bar's rectangle is not recorded: it is always cell row 0, all 80 cells. `$0484-$0486` hold the decorate pass's
-counters (question 5), and `$0487` and `$0489-$048F` are free.
+counters and `$0487` (`DEC_REC`) the next record it looks at (question 5). `$0489-$048F` are free.
 
 Two consequences. A **STOP** key press maps the monitor over the window, and `Q` returns to
 the DOS prompt, not the desktop: the GUI is dropped, and that is acceptable for a debugger
@@ -682,7 +682,9 @@ of `r0-r15` around it.
   but no register file, so the handler keeps its scratch inside the 22-byte zero-page budget below and
   saves those few bytes itself.
 - *Main-loop half.* One pass checks the flags, runs due processes, calls `appMain`, then waits for the
-  frame with `K_WAIT_FRAME` (`$FF42`). GEOS has no equivalent; it stops the loop spinning.
+  frame with `K_WAIT_FRAME` (`$FF42`). GEOS has no equivalent; it stops the loop spinning. While the
+  desktop has icons to fill in, the loop reads one file and then makes a pass with no wait (question 5,
+  "Decorate").
 - *No event queue.* GEOS has none for the pointer, and the keyboard queue is the kernel's, behind
   `K_GET_KEYSTROKE`. Part 1 listed an event queue among the state; it is not needed, so that state
   shrinks and **no queue entry is proposed for the kernel ABI**.
@@ -1091,14 +1093,28 @@ works in two passes and never interleaves them.
    16-byte record (11 name, 1 attribute, 3 size, 1 spare). A page holds 24 records, 384 bytes of the state
    page. A larger directory re-enumerates and skips the first 24 x k entries.
 2. **Decorate.** For each `.PRG` record, `FS_OPEN` it, read the first 96 bytes with `FS_GETB` (the GUI
-   header, question 6) straight into the icon's glyph slots through `VREG_FONT_DATA`, then `FS_CLOSE`. No
-   icon is held in RAM.
+   header, question 6) into the dialog copy buffer (`DLG_BUF`, free while no menu or dialog is open), draw
+   the icon and name from there, then `FS_CLOSE`. No icon is kept in RAM.
 
 The decorate pass (`WIN_DECORATE`, bd_6502kern-kra) starts once the window is drawn whole with default icons
 and 8.3 names (ruling 157). It skips a file under 96 bytes without opening it, and changes a slot only for
 the `"GUI"` magic, version 1 and a 2 x 2 icon. The display name replaces the 8.3 label, cut to the whole
 characters that fit the slot's 96 pixels; an empty display name keeps the 8.3 label. A double-click still loads
-the file by its 8.3 name.
+the file by its 8.3 name. All 96 bytes are read before anything is drawn, so a damaged file whose data ends
+inside the header, whatever size its directory entry gives, keeps the default icon and its 8.3 name.
+
+**A click made during the fill is not lost** (bd_6502kern-ijl). The main loop does the pass a file at a time
+(`WIN_FILL_STEP`) and looks for a press after each one, with no file open, so a click then does what it does at
+any time:
+
+- A double-click on a `.PRG` launches it, and the fill is abandoned.
+- A double-click on a drawer, or a click on the close box, shows the other directory, whose listing gets a fill
+  of its own.
+- A click on a menu title drops its menu. The fill stops while the menu is open and resumes when it closes.
+  It stops for a dialog too.
+
+A press is still one flag with no queue (question 3), so two presses made while one file is being read count as
+one. The longest such step measured was 65 ms, for a 16-character name.
 
 Drawers (the DOS's one level of subdirectories, attribute `$10`) show as folder icons and do not nest.
 Entering one calls `FS_CHDIR` (shipped in DOS 1.27); going back calls it with an empty name. On entry the desktop
@@ -1261,10 +1277,10 @@ C name in `programs/common/mfcgui.h` differs from `mfc.inc`.
 |---|---|---|
 | `GUI_OPEN` | A, X, Y | `$18-$1D`, `$33-$34` (`RASTER_VEC`), `$3A-$3F` (the DOS, reading the font), `$45-$5A` |
 | `GUI_CLOSE` | A, X, Y | `$1A-$1D`, `$33-$34` |
-| `GUI_SHOW_BAR` | A, X, Y | `$45-$5A` |
-| `GUI_RUN` | A, X, Y | `$45-$5A`; `$1F` and `$21-$22` (the kernel's pager bytes, which reading a Return clears); and whatever the routines it runs write |
+| `GUI_SHOW_BAR` | A, X, Y | `$18-$1D` (`JUMP_VECTOR` and the kernel's cell scratch, in colouring the bar), `$45-$5A` |
+| `GUI_RUN` | A, X, Y | `$18-$1D` (as `GUI_SHOW_BAR`, in colouring a title and its items), `$45-$5A`; `$1F` and `$21-$22` (the kernel's pager bytes, which reading a Return clears); and whatever the routines it runs write |
 | `GUI_END_RUN` | A | none |
-| `GUI_DIALOG` | A, X, Y | `$45-$5A`; `$1F` and `$21-$22` (the kernel's pager bytes, which reading a Return clears) |
+| `GUI_DIALOG` | A, X, Y | `$45-$5A`; `$1F` and `$21-$22` (the kernel's pager bytes, which reading a Return clears). Not `$18-$1D`: it writes its colours itself, not through the kernel |
 
 A program uses it like this. The bank it found matters: from `]` that is 0, but under the desktop it is 2, and
 a program that returns there with 0 mapped returns into RAM.
@@ -1293,6 +1309,9 @@ What a program must keep to:
   instead of having its end overwritten by the font when it opens the toolkit. The config also ends cc65's
   heap at `$7000` (its `__STACKSIZE__` spans `$7000` to the stack's top at `$8700`), so `malloc` returns
   nothing at or above `$7000`.
+- **Its C stack must stay under 2 KB, `$7F00-$86FF`.** The stack grows down from `$8700`, and nothing checks it:
+  the config's `__STACKSIZE__` of `$1700` only ends the heap at `$7000`, and does not stop the stack growing
+  below `$7F00` and into the toolkit's font.
 - **`$0400-$07FF` belongs to the toolkit while it is open**, so the program must not use that page, and
   does not expect its own data there to survive: open overwrites it.
 - **It calls close (`gui_close`) before it exits.** Otherwise the bands and the raster handler are left
@@ -1495,9 +1514,9 @@ interrupts masked: a nested `DEX`/`BNE` delay measures 5,067 cycles against 5,06
 | Close a dialog (320x160) over the overlay, after bd_6502kern-417 (unchanged code) | about 1 frame | 100 ms | 100 ms | 9,981 to 68,315 cycles = 2.50 to 17.08 ms (0.15 to 1.02 frames) | met |
 | A 40-character line of proportional text | 16 ms | 50 ms | 50 ms | 104,990 to 105,267 cycles = 26.25 to 26.32 ms (1.58 frames) | met |
 | Full-screen redraw (repaint the desktop) | 112 ms | 500 ms | 1 s | 457,604 to 457,767 cycles = 114.40 to 114.44 ms (6.87 frames) | met |
-| DESK's entry to the directory window fully drawn, 24-entry root, slice 4, bd_6502kern-ij5 (font load, desktop, bar, pointer, bands, then the enumerate pass, the window and 24 icons with labels and the count) | none (ruling 112 set the budget at the full-redraw row's) | 500 ms | 1 s | 1,970,580 to 1,971,682 cycles = 492.64 to 492.92 ms (29.6 frames) | met |
-| DESK's entry to the window drawn whole with default icons, a drawer of 24 `.PRG` files with GUI headers, slice 6, bd_6502kern-kra (to the entry of `WIN_DECORATE`) | none | 500 ms | 500 ms | 1,815,632 to 1,816,742 cycles = 453.91 to 454.19 ms (27.2 frames), 8 frame phases | met |
-| From there to the last of the 24 icons and display names filled in, same runs (`HeaderTest.TwentyFourHeadedPrgsFillInAfterTheWindowIsDrawnWithinItsBudget`) | about 580 ms (the planner's estimate) | none (ruling 157) | none | 3,204,073 to 3,204,451 cycles = 801.02 to 801.11 ms (48.1 frames) | recorded |
+| DESK's entry to the directory window fully drawn, 24-entry root, slice 4, bd_6502kern-ij5 (font load, desktop, bar, pointer, bands, then the enumerate pass, the window and 24 icons with labels and the count) | none (ruling 112 set the budget at the full-redraw row's) | 500 ms | 500 ms | 1,970,580 to 1,971,682 cycles = 492.64 to 492.92 ms (29.6 frames) | met |
+| DESK's entry to the window drawn whole with default icons, a drawer of 24 `.PRG` files with GUI headers, slice 6, bd_6502kern-kra (to the entry of `WIN_DECORATE`) | none | 500 ms | 500 ms | 1,819,827 to 1,820,795 cycles = 454.96 to 455.20 ms (27.3 frames), 8 frame phases (bd_6502kern-ijl; 453.91 to 454.19 ms in bd_6502kern-kra) | met |
+| From there to the last of the 24 icons and display names filled in, same runs (`HeaderTest.TwentyFourHeadedPrgsFillInAfterTheWindowIsDrawnWithinItsBudget`) | about 580 ms (the planner's estimate) | none (ruling 157) | none | 3,294,622 to 3,294,932 cycles = 823.66 to 823.73 ms (49.4 frames), with a look for a press after each file (bd_6502kern-ijl; 801.02 to 801.11 ms before it) | recorded |
 | Return from a launched program to DESK at rest, slice 5, bd_6502kern-e6c (from the program's exit instruction to `GUI_IDLE`: the cold start's font load, desktop, bar, pointer, bands and a 1-entry drawer's window; `LaunchTest.AProgramEndingInRtsBringsTheDesktopBackOnItsDrawer` and `LaunchTest.AProgramEndingInJmpDosWarmBringsTheDesktopBackOnItsDrawer`) | none | none this slice (ruling 144) | none | RTS: 689,553 cycles = 172.39 ms (10.3 frames). JMP `DOS_WARM` (the hook loads `/DESK.PRG` first): 694,886 cycles = 173.72 ms (10.4 frames). One run each | recorded |
 | The nine-band split, as CPU per frame | 1.4% | 5% | 10% | 1,025 to 1,027 cycles a frame = 1.54% of 66,667 | met |
 | Late band switches, idle, with no sound playing | none expected | 0 in 10 s | any repeatable visible glitch | 0 late of 24,000 switches in 3,000 frames (5 runs of 600 frames, 50 s) | met |
@@ -1549,8 +1568,8 @@ clears anyway. By the existing tests, a full desktop repaint is now 275,620 cycl
 567,000 cycles in DESK with the bands running) and the 40-character line 150,522 cycles = 37.63 ms (167,711 = 41.93 ms
 on this branch's base, with the bands running). The margin is small (7 ms): labels longer than the test's 10
 characters, or a slower enumerate, would pass the 500 ms budget. Since bd_6502kern-kra the test fails over 500 ms
-(it failed over 1 s), and measures 1,966,148 to 1,967,324 cycles = 491.54 to 491.83 ms: the decorate pass's walk of
-24 records that open no file is inside it.
+(it failed over 1 s). Since bd_6502kern-ijl it measures 1,972,285 to 1,973,453 cycles = 493.07 to 493.36 ms (492.55 to
+492.82 ms just before): the decorate pass's walk of 24 records that open no file is inside it.
 
 **The largest dialog whose colour writes fit the blanking lines.** The open writes the dialog's colours just after
 it switches the bands, and the close restores them just after it switches back; both start at line 400 and must end
