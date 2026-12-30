@@ -5582,11 +5582,17 @@ namespace
         auto inSlot = [](int k, int x, int y) {
             return x >= slotX(k) * 8 && x < (slotX(k) + kSlotW) * 8 && y >= slotY(k) * 16 && y < (slotY(k) + kSlotH) * 16;
         };
+        // GOOD's slot is compared too, but for what GOOD itself draws: its icon's 2x2 cells
+        // and its label row (both checked below).
+        auto drawnByGood = [&](int x, int y) {
+            const int cx = x / 8 - slotX(1), cy = y / 16 - slotY(1);
+            return inSlot(1, x, y) && (cy == 2 || (cy < 2 && cx >= kIconDx && cx < kIconDx + 2));
+        };
         long outside = 0;
         for (int y = 0; y < 400; ++y)
             for (int x = 0; x < 640; ++x)
-                if (!inSlot(1, x, y) && !inSlot(2, x, y)) outside += planePixel(after, x, y) != planePixel(before, x, y);
-        EXPECT_EQ(outside, 0) << "pixels changed outside the headed files' slots";
+                if (!drawnByGood(x, y) && !inSlot(2, x, y)) outside += planePixel(after, x, y) != planePixel(before, x, y);
+        EXPECT_EQ(outside, 0) << "pixels changed outside WIDE's slot and GOOD's icon and label";
         expectHeader(1, good, "Good App");
         expectHeader(2, w, clippedWide());
     }
@@ -5683,6 +5689,191 @@ namespace
             SCOPED_TRACE("slot " + std::to_string(i));
             expectHeader(i, files[size_t(i)], "App " + std::to_string(i));
         }
+    }
+
+    // A damaged file: its directory entry gives 96 bytes or more, and its data ends inside
+    // the header. Two entries of one name make one: the listing shows both, and FS_OPEN finds
+    // the first, the short one, for either. The data ends in the glyphs, then in the name.
+    TEST_F(HeaderTest, APrgWhoseDataEndsInsideTheHeaderShowsTheDefaultIconAndItsFileName)
+    {
+        const std::vector<uint8_t> whole = headed("Not Shown", 40), good = headed("Good App", 3);
+        const auto cut = [&](size_t n) { return std::vector<uint8_t>(whole.begin(), whole.begin() + long(n)); };
+        ASSERT_LT(off("HDR_GLYPHS"), 40u);
+        ASSERT_GT(90u, off("HDR_NAME"));
+        ASSERT_NO_FATAL_FAILURE(bootWindow({{"DUP.PRG", cut(40), ""}, {"DUP.PRG", whole, ""},
+                                            {"NAM.PRG", cut(90), ""}, {"NAM.PRG", whole, ""}, {"GOOD.PRG", good, ""}}));
+        for (int k : {2, 4})
+            ASSERT_EQ(peek(uint16_t(WIN_REC + k * 16 + 12)), whole.size()) << "the entry's size, slot " << k;
+        std::string calls;                                  // O open, C close, e getb: end of data
+        auto *cpu = box_.getCpu();
+        bool wasInIrq = false, filling = false;
+        const uint16_t at = lbl("WIN_DECORATE");
+        uint16_t getbBack = 0;
+        ASSERT_NO_FATAL_FAILURE(restartWatching([&] {
+            const uint16_t pc = cpu->reg.PC;
+            const bool returned = wasInIrq && !inIrq_;      // an address seen again after an RTI
+            wasInIrq = inIrq_;
+            if (pc == at) filling = true;
+            if (!filling || inIrq_ || returned) return;
+            if (pc == 0xAF03) calls += 'O';
+            if (pc == 0xAF0C) calls += 'C';
+            if (pc == 0xAF06)
+                getbBack = uint16_t((peek(uint16_t(0x101 + cpu->reg.SP)) | (peek(uint16_t(0x102 + cpu->reg.SP)) << 8)) + 1);
+            else if (pc == getbBack)
+            {
+                if (cpu->reg.P & 0x01) calls += 'e';
+                getbBack = 0;
+            }
+        }));
+        EXPECT_EQ(calls, "OeCOeCOC") << "each damaged file met its end once and was closed, then GOOD.PRG's turn";
+        expectDefault(1, "DUP.PRG");
+        expectDefault(2, "DUP.PRG");
+        expectDefault(3, "NAM.PRG");
+        expectDefault(4, "NAM.PRG");
+        expectHeader(5, good, "Good App");
+        click(titleX(0), 8);
+        EXPECT_NE(peek(MENU_OPEN), 0) << "File did not drop";
+        click(600, 380);
+        EXPECT_EQ(peek(MENU_OPEN), 0);
+        EXPECT_EQ(bank(), 2);
+    }
+
+    // ---- clicks while the icons are filled in ------------------------------------------
+    // bd_6502kern-ijl: the fill (some 48 frames for 24 files) is a file a turn of the main
+    // loop, so a press made during it does what it does at any time.
+    class FillClickTest : public HeaderTest
+    {
+    protected:
+        int filled_ = 0;                                    // files closed since the window was drawn whole
+        std::vector<Fat16File> more_;
+
+        // more_ gains n headed files in `drawer`: PREFIXnn.PRG, shown as "<prefix> n".
+        void addHeaded(int n, const std::string &prefix, const std::string &drawer = "")
+        {
+            for (int i = 0; i < n; ++i)
+            {
+                char name[16];
+                std::snprintf(name, sizeof name, "%s%02d.PRG", prefix.c_str(), i);
+                more_.push_back({name, headed(prefix + " " + std::to_string(i), uint8_t(i * 5 + int(prefix[0]))), drawer});
+            }
+        }
+
+        // Boot, start DESK and stop with the window drawn whole and no file opened yet.
+        // filled_ counts from there; `watch` runs after every instruction, but not at an
+        // address seen for the second time, after an interrupt's RTI.
+        void startFill(std::function<void(uint16_t)> watch = nullptr)
+        {
+            ASSERT_NO_FATAL_FAILURE(bootWindow(more_));
+            ASSERT_NO_FATAL_FAILURE(enterDeskAtPhase(0, "DESK\r"));
+            ASSERT_NO_FATAL_FAILURE(runTo(lbl("WIN_DECORATE")));
+            filled_ = 0;
+            onTick_ = [this, watch, wasInIrq = false]() mutable {
+                const bool returned = wasInIrq && !inIrq_;
+                wasInIrq = inIrq_;
+                if (inIrq_ || returned) return;
+                const uint16_t pc = box_.getCpu()->reg.PC;
+                if (pc == 0xAF0C) ++filled_;
+                if (watch) watch(pc);
+            };
+        }
+
+        // click(), checked to be a press the main loop could take before the last of `total`
+        // icons is filled in.
+        void clickMidFill(int x, int y, int total)
+        {
+            moveTo(x, y);
+            box_.getMouse()->setButtons(Mouse::kButtonLeft);
+            runFrames(1);
+            ASSERT_NE(peek(PTR_BTN), 0) << "the press was not seen";
+            ASSERT_LT(filled_, total) << "the press came after the last icon was filled in";
+            runFrames(2);
+            box_.getMouse()->setButtons(0);
+            runFrames(2);
+        }
+    };
+
+    TEST_F(FillClickTest, ADoubleClickOnAPrgDuringTheFillLaunchesItAndAbandonsTheFill)
+    {
+        constexpr int kSlot = 20, kHeaded = 21;             // DESK.PRG, 20 files, the program, SYSTEM
+        addHeaded(kSlot - 1, "APP");
+        more_.push_back({"RUNME.PRG", headed("Paint Shop", 120, markBody(true)), ""});
+        addHeaded(1, "ZED");
+        int filledAtLaunch = -1;
+        bool entered = false;
+        const uint16_t launch = labels_.at("GUI_LAUNCH");
+        ASSERT_NO_FATAL_FAILURE(startFill([&](uint16_t pc) {
+            if (pc == launch && filledAtLaunch < 0) filledAtLaunch = filled_;
+            if (pc == 0x0800) entered = true;
+        }));
+        ASSERT_EQ(peek(uint16_t(WIN_REC + kSlot * 16)), 'R') << "RUNME.PRG is not in the slot";
+        poke(kMark, 0);
+        ASSERT_NO_FATAL_FAILURE(clickMidFill(iconX(kSlot), iconY(kSlot), kHeaded));
+        ASSERT_NO_FATAL_FAILURE(clickMidFill(iconX(kSlot), iconY(kSlot), kHeaded));
+        for (int i = 0; i < 120 && !entered; ++i) runFrames(1);
+        ASSERT_TRUE(entered) << "the double-click did not launch the program";
+        EXPECT_LT(filledAtLaunch, kHeaded) << "the fill was not abandoned";
+        runFrames(1);
+        EXPECT_EQ(peek(kMark), 0x77) << "the program did not run";
+        onTick_ = nullptr;
+    }
+
+    TEST_F(FillClickTest, ADoubleClickOnADrawerDuringTheFillOpensItAndItsListingGetsItsOwnFill)
+    {
+        constexpr int kHeaded = 20, kApps = 22, kInside = 3; // DESK.PRG, 20 files, SYSTEM, APPS
+        addHeaded(kHeaded, "ROOT");
+        addHeaded(kInside, "IN", "APPS");
+        int filledAtChdir = -1;
+        const uint16_t chdir = labels_.at("GUI_CHDIR");
+        ASSERT_NO_FATAL_FAILURE(startFill([&](uint16_t pc) {
+            if (pc == chdir && filledAtChdir < 0) filledAtChdir = filled_;
+        }));
+        ASSERT_NO_FATAL_FAILURE(clickMidFill(iconX(kApps), iconY(kApps), kHeaded));
+        ASSERT_NO_FATAL_FAILURE(clickMidFill(iconX(kApps), iconY(kApps), kHeaded));
+        ASSERT_NO_FATAL_FAILURE(runToIdle());
+        ASSERT_EQ(cwdName(), "APPS") << "the double-click did not open the drawer";
+        EXPECT_LT(filledAtChdir, kHeaded) << "the root's fill was not abandoned";
+        EXPECT_EQ(filled_ - filledAtChdir, kInside) << "files read for the drawer's own fill";
+        onTick_ = nullptr;
+        ASSERT_EQ(peek(WIN_N), kInside);
+        for (int i = 0; i < kInside; ++i)
+            expectHeader(i, more_[size_t(kHeaded + i)].data, "IN " + std::to_string(i));
+    }
+
+    TEST_F(FillClickTest, AClickOnAMenuTitleDuringTheFillDropsItsMenuBeforeTheLastIcon)
+    {
+        constexpr int kHeaded = 22;
+        addHeaded(kHeaded, "APP");
+        ASSERT_NO_FATAL_FAILURE(startFill());
+        ASSERT_NO_FATAL_FAILURE(clickMidFill(titleX(0), 8, kHeaded));
+        ASSERT_NE(peek(MENU_OPEN), 0) << "File did not drop";
+        EXPECT_LT(filled_, kHeaded) << "the menu dropped only after the last icon";
+        onTick_ = nullptr;
+        expectMenuPixels(file_, file_.left / 8, 1, (file_.right + 1 - file_.left) / 8, file_.count);
+    }
+
+    TEST_F(FillClickTest, TheFillResumesAfterAMenuIsDroppedAndClosedAndEveryHeadedFileGetsItsIconAndName)
+    {
+        constexpr int kHeaded = 22;
+        addHeaded(kHeaded, "APP");
+        ASSERT_NO_FATAL_FAILURE(startFill());
+        ASSERT_NO_FATAL_FAILURE(clickMidFill(titleX(0), 8, kHeaded));
+        ASSERT_NE(peek(MENU_OPEN), 0) << "File did not drop";
+        moveTo(file_.left + 16, file_.top + 8);             // an item lit, and the menu left open
+        const int atOpen = filled_;
+        runFrames(60);
+        EXPECT_EQ(filled_, atOpen) << "a file was read under the open menu";
+        ASSERT_NO_FATAL_FAILURE(clickMidFill(600, 380, kHeaded));
+        ASSERT_EQ(peek(MENU_OPEN), 0) << "the menu did not close";
+        ASSERT_LT(filled_, kHeaded) << "the fill was over before the menu closed";
+        ASSERT_NO_FATAL_FAILURE(runToIdle());
+        EXPECT_EQ(filled_, kHeaded) << "each file read once";
+        onTick_ = nullptr;
+        for (int i = 0; i < kHeaded; ++i)
+        {
+            SCOPED_TRACE("slot " + std::to_string(i + 1));
+            expectHeader(i + 1, more_[size_t(i)].data, "APP " + std::to_string(i));
+        }
+        expectDefault(0, "DESK.PRG");
     }
 
     // ---- the toolkit opened by a program ----------------------------------------------
@@ -6435,7 +6626,7 @@ namespace
                                   kDialogs = 0x6004, kDialogResult = 0x6005, kQuits = 0x6006, kRan = 0x6007,
                                   kOthers = 0x6008;
         static constexpr uint16_t kRunQuit = 0x0488;        // gui.asm's RUN_QUIT
-        enum Bar { kNoBar, kGoodBar, kTooMany, kTooWide, kOverBar };
+        enum Bar { kNoBar, kGoodBar, kTooMany, kTooWide, kOverBar, kTwoBars };
         static constexpr uint8_t kUnset = 0xEE;
 
         std::vector<uint8_t> prg_;
@@ -6788,6 +6979,38 @@ namespace
                 EXPECT_EQ(bank(), 2);
             }
         EXPECT_EQ(peek(kRan), 0) << "gui_run returned";
+    }
+
+    // gui_menubar twice: File and Tools, then the shorter Go alone (bd_6502kern-ijl).
+    TEST_F(ProgramMenuTest, ASecondMenuBarReplacesTheFirst)
+    {
+        std::vector<int> bars;                                 // each table passed to the toolkit
+        onTick_ = [&] {
+            auto *cpu = box_.getCpu();
+            const int table = cpu->reg.A | (cpu->reg.X << 8);
+            if (cpu->reg.PC != kMenubarSlot || bank() != 2 || (!bars.empty() && bars.back() == table)) return;
+            bars.push_back(table);
+            if (bars.size() == 2) expectBarPixels(texts(programMenu(bars[0])));     // the first was shown
+        };
+        ASSERT_NO_FATAL_FAILURE(startFromPrompt(kTwoBars));
+        onTick_ = nullptr;
+        ASSERT_EQ(bars.size(), 2u) << "gui_menubar was not called twice";
+        EXPECT_EQ(peek(kResult), 0) << "the second gui_menubar did not return 0";
+        const Menu first = programMenu(bars[0]), second = programMenu(bars[1]);
+        ASSERT_EQ(texts(first), (std::vector<std::string>{"File", "Tools"}));
+        ASSERT_EQ(texts(second), (std::vector<std::string>{"Go"}));
+        expectBarPixels(texts(second));
+        for (int x = 0; x < 80; ++x) EXPECT_EQ(colour(x, 0), kBarAttr) << "bar cell " << x;
+        const std::vector<uint8_t> before = planes();
+        ASSERT_GE(slotCell(texts(first), 1), slotCell(texts(second), 1));
+        clickTitle(first, 1);                                  // where Tools was
+        EXPECT_EQ(peek(MENU_OPEN), 0) << "the first bar's title still drops";
+        EXPECT_TRUE(planes() == before) << "the press changed the screen";
+        clickTitle(second, 0);
+        ASSERT_NO_FATAL_FAILURE(expectDropped(second, 0));
+        click(500, 300);
+        ASSERT_EQ(peek(MENU_OPEN), 0);
+        EXPECT_TRUE(planes() == before);
     }
 
     // Criterion 12: malloc in a program linked with the shared config stays under the font.

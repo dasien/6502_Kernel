@@ -93,13 +93,21 @@ static const GuiMenu over_bar = {
       GUI_SUBMENU("Broad", broad_menu) }
 };
 
+/* A second bar, shorter than the first. */
+static const GuiMenu second_bar = {
+    GUI_BAR(1),
+    { GUI_SUBMENU("Go", tools_menu) }
+};
+
 /* By MODE; 0 is no bar. */
-static const GuiMenu *const bars[] = { 0, &bar, &too_many, &too_wide, &over_bar };
+#define TWO_BARS 5                      /* bar, then second_bar */
+static const GuiMenu *const bars[] = { 0, &bar, &too_many, &too_wide, &over_bar, &bar };
 
 void main(void)
 {
     if (gui_open() != 0) return;
     if (MODE != 0) RESULT = gui_menubar(bars[MODE]);
+    if (MODE == TWO_BARS) RESULT = gui_menubar(&second_bar);
     gui_run();
     ++RAN;
     gui_close();

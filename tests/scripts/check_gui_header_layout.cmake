@@ -1,0 +1,96 @@
+# Drift guard: a .PRG's GUI header is laid out by docs/gui_os_design.md, Question 6, "The
+# file layout", and DESK reads it at gui.asm's HDR_* offsets. gui.asm's own asserts tie those
+# only to one another, and the DESK tests build their headers from them, so all of them could
+# move together with nothing failing. Every HDR_* offset must be the number the design gives.
+
+# As in check_io_equates.cmake: `cmake -P` starts with no policies set.
+cmake_minimum_required(VERSION 3.20)
+
+foreach(_var DESIGN_DOC GUI_ASM)
+    if(NOT ${_var})
+        message(FATAL_ERROR "${_var} must be specified")
+    endif()
+    if(NOT EXISTS "${${_var}}")
+        message(FATAL_ERROR "does not exist: ${${_var}}")
+    endif()
+endforeach()
+
+# What the design's table calls each field (the start of its "meaning"), and gui.asm's name.
+set(_fields HDR_JMP HDR_MAGIC HDR_VERSION HDR_FLAGS HDR_ICON_W HDR_ICON_H HDR_ATTRS HDR_GLYPHS HDR_NAME HDR_CODE)
+set(_means_HDR_JMP     "JMP to the real entry")
+set(_means_HDR_MAGIC   "\"GUI\" magic")
+set(_means_HDR_VERSION "format version")
+set(_means_HDR_FLAGS   "flags:")
+set(_means_HDR_ICON_W  "icon width in cells")
+set(_means_HDR_ICON_H  "icon height in cells")
+set(_means_HDR_ATTRS   "icon attributes")
+set(_means_HDR_GLYPHS  "icon glyphs")
+set(_means_HDR_NAME    "display name")
+set(_means_HDR_CODE    "code")
+# The HDR_* names that are values a field holds, not offsets.
+set(_values HDR_FORMAT HDR_CELLS)
+set(_bad "")
+
+# ---- the design's table: the code block under "### The file layout" in Question 6 ----
+file(READ "${DESIGN_DOC}" _doc)
+string(REGEX REPLACE "[][;]" " " _doc "${_doc}")            # these break a CMake list
+foreach(_head "\n## Question 6" "\n### The file layout\n" "\n```\n")
+    string(FIND "${_doc}" "${_head}" _at)
+    if(_at EQUAL -1)
+        string(STRIP "${_head}" _head)
+        message(FATAL_ERROR "${DESIGN_DOC}: no \"${_head}\" where Question 6's file layout should be")
+    endif()
+    string(LENGTH "${_head}" _len)
+    math(EXPR _at "${_at} + ${_len}")
+    string(SUBSTRING "${_doc}" ${_at} -1 _doc)
+endforeach()
+string(FIND "${_doc}" "\n```" _at)
+string(SUBSTRING "${_doc}" 0 ${_at} _doc)
+string(REPLACE "\n" ";" _rows "${_doc}")
+foreach(_row IN LISTS _rows)
+    if(NOT _row MATCHES "^([0-9]+)[ ]+[0-9.]+[ ]+(.+)$")
+        continue()                                          # the heading, or a wrapped line
+    endif()
+    set(_offset "${CMAKE_MATCH_1}")
+    set(_meaning "${CMAKE_MATCH_2}")
+    foreach(_n IN LISTS _fields)
+        string(FIND "${_meaning}" "${_means_${_n}}" _at)
+        if(_at EQUAL 0)
+            if(DEFINED _doc_${_n})
+                list(APPEND _bad "${_n}: the design has two rows for \"${_means_${_n}}\"")
+            endif()
+            set(_doc_${_n} "${_offset}")
+        endif()
+    endforeach()
+endforeach()
+
+# ---- gui.asm's equates ----
+file(STRINGS "${GUI_ASM}" _lines REGEX "^HDR_[A-Z_]+[ \t]*=")
+foreach(_line IN LISTS _lines)
+    string(REGEX REPLACE "[ \t]*;.*$" "" _line "${_line}")
+    if(NOT _line MATCHES "^(HDR_[A-Z_]+)[ \t]*=[ \t]*([0-9]+)$")
+        list(APPEND _bad "gui.asm: not a plain decimal number: ${_line}")
+        continue()
+    endif()
+    set(_asm_${CMAKE_MATCH_1} "${CMAKE_MATCH_2}")
+    if(NOT CMAKE_MATCH_1 IN_LIST _fields AND NOT CMAKE_MATCH_1 IN_LIST _values)
+        list(APPEND _bad "${CMAKE_MATCH_1}: in gui.asm, and this check does not know its row in the design")
+    endif()
+endforeach()
+
+foreach(_n IN LISTS _fields)
+    if(NOT DEFINED _doc_${_n})
+        list(APPEND _bad "${_n}: the design has no row for \"${_means_${_n}}\"")
+    elseif(NOT DEFINED _asm_${_n})
+        list(APPEND _bad "${_n}: not in gui.asm")
+    elseif(NOT _asm_${_n} EQUAL _doc_${_n})
+        list(APPEND _bad "${_n}: gui.asm says ${_asm_${_n}}, the design says ${_doc_${_n}} (${_means_${_n}})")
+    endif()
+endforeach()
+
+if(_bad)
+    string(REPLACE ";" "\n  " _report "${_bad}")
+    message(FATAL_ERROR "gui.asm's GUI header is not the one in docs/gui_os_design.md, Question 6, \"The file layout\":\n  ${_report}")
+endif()
+list(LENGTH _fields _count)
+message(STATUS "GUI header: ${_count} offsets agree with the design's file layout")

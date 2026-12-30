@@ -8,6 +8,9 @@
  *     raster handler are left running.
  *   - $0400-$07FF belongs to the toolkit while it is open, so the program must not
  *     use that page.
+ *   - The C stack must stay under 2 KB ($7F00-$86FF). It grows down from $8700 and
+ *     nothing checks it: the __STACKSIZE__ of $1700 in mfcgui.cfg only ends the
+ *     heap at $7000, and does not stop the stack growing into the font below $7F00.
  *
  * The toolkit also keeps its font at $7000-$77FF. The shared linker config,
  * programs/common/gui/mfcgui.cfg, ends a program at $6FFF and ends the heap
