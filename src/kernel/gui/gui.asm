@@ -4136,6 +4136,8 @@ PROC_MASK:
 .export MENU_E_TITLES, MENU_E_BAR_WIDE, MENU_E_DROP_SIZE, MENU_E_ITEMS, MENU_E_ORIENT
 .export GUI_BAR_CELLS           ; for the tests: the bar's colours
 .export DLG_COPY_BAND           ; for the tests: the band copy, called alone (bd_6502kern-417)
+.export GUI_SETUP, GUI_PAINT_AROUND, GUI_PRESENT, GUI_POINTER, CLK_INIT   ; for the tests:
+.export WIN_SLOT, WIN_LABEL, WIN_INFO   ;   the start-up profile's boundaries (bd_6502kern-e6r)
 .export GUI_DIR_WINDOW, WIN_OPEN, WIN_DRAW, WIN_ERASE, WIN_LIST, WIN_SHOW_LIST
 .export ICON_PRG, ICON_TXT, ICON_BAS, ICON_FILE, ICON_FOLDER, STR_DISK
 .export GUI_LAUNCH, WIN_DECORATE
