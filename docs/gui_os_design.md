@@ -203,7 +203,7 @@ menu state, held there by `.assert`s of their own:
 | `$0488` | `RUN_QUIT` | 1 | non-zero makes `GUI_RUN` return: `GUI_END_RUN` sets it, `GUI_RUN` clears it on entry |
 
 The bar's rectangle is not recorded: it is always cell row 0, all 80 cells. `$0484-$0486` hold the decorate pass's
-counters and `$0487` (`DEC_REC`) the next record it looks at (question 5). Free in the whole page: `$0489-$048F` and `$05F0-$05FF`, 23 bytes.
+counters and `$0487` (`DEC_REC`) the next record it looks at (question 5). Free in the whole page: `$0489-$048F` and `$0500-$05FF`, 263 bytes.
 
 Two consequences. A **STOP** key press maps the monitor over the window, and `Q` returns to
 the DOS prompt, not the desktop: the GUI is dropped, and that is acceptable for a debugger
@@ -695,8 +695,8 @@ of `r0-r15` around it.
 - *Main-loop half.* One pass (`GUI_PASS`) checks the flags, drains the keyboard, runs the processes that are
   due (`GUI_PROCS_RUN`), calls `appMain`, then waits for the frame with `K_WAIT_FRAME` (`$FF42`). A dialog has
   a loop of its own (`GUI_DLG_IDLE`), which runs the due processes at the same place in its pass, so a process
-  goes on while a dialog is open, as it does while a menu is. GEOS has no equivalent of the frame wait,
-  `K_WAIT_FRAME` (not of the dialog's loop): the wait is what stops the loop spinning. While the
+  goes on while a dialog is open, as it does while a menu is. GEOS has no counterpart to `K_WAIT_FRAME`.
+  Here that wait is what stops the main loop from spinning. While the
   desktop has icons to fill in, the loop reads one file and then makes a pass with no wait (question 5,
   "Decorate").
 - *No event queue.* GEOS has none for the pointer, and the keyboard queue is the kernel's, behind
@@ -1000,8 +1000,8 @@ fit.
 **State page budget** (`$0400-$07FF`, 1,024 bytes, **estimate**): pointer and flags 24, menu stack and
 records 64, window records 8 x 16 = 128, band-to-set table 16, directory page of 24 entries x 16 bytes =
 384, dirty rectangles 32, process table 13 and the clock 2 (as built, for 4 processes; "Processes and
-timers"), the font-set copy buffer 128. What was built also keeps the open dialog's state and the blit ramp
-(240 bytes) here, and leaves 23 bytes free (question 1's state page table).
+timers"), the font-set copy buffer 128. What was built also keeps the open dialog's state here, and leaves 263
+bytes free (question 1's state page table). The blit ramp (240 bytes) is in the module's ROM.
 
 ## Question 4: Kernel ABI
 
@@ -1617,51 +1617,56 @@ characters, or a slower enumerate, would pass the 500 ms budget. Since bd_6502ke
 (it failed over 1 s). Since bd_6502kern-ijl it measures 1,972,285 to 1,973,453 cycles = 493.07 to 493.36 ms (492.55 to
 492.82 ms just before): the decorate pass's walk of 24 records that open no file is inside it. Slice 7 adds the timer
 table's set-up and the interrupt's look at it, and measures 1,974,401 to 1,975,590 cycles = 493.60 to 493.90 ms; the
-test also fails over 494.00 ms (ruling 182). That leaves 410 cycles, and code that only moves the drawing loops across
-page boundaries can cost more than that. The clock's first drawing comes after the test's end point.
+test also fails over 494.00 ms (ruling 182). That left 410 cycles. Since bd_6502kern-4o3 (the blit ramp is a ROM
+table) it measures 1,969,121 to 1,970,317 cycles = 492.28 to 492.58 ms, which leaves 5,683 cycles under 494.00 ms;
+code that only moves the drawing loops across page boundaries can cost about that much. The clock's first drawing
+comes after the test's end point.
 
 **Where the start-up goes (bd_6502kern-e6r).** Printed by
 `StartUpProfileTest.DesksStartUpCyclesAreSplitByPart` (`tests/test_gui_desk.cpp`), for the same entry, end point, 24-entry
-root and 8 frame phases as the slice 4 row, on the module as slice 7 left it. A part runs from the program counter's
+root and 8 frame phases as the slice 4 row, on the module as bd_6502kern-4o3 left it. A part runs from the program counter's
 arrival at its first instruction to its arrival at the next part's, so it includes the call that leaves it. Interrupts,
 from entry to `RTI`, are on their own line and in no part. Every part measured the same in all 8 runs; only the
-interrupts differ (26,397 to 27,586), so the column below is the slowest run's, and it adds up to that run's total. This
+interrupts differ (26,434 to 27,630), so the column below is the slowest run's, and it adds up to that run's total. This
 table supersedes the one-off figures in the slice 4 paragraph above.
 
 | Part | Cycles | ms | Share |
 |---|---|---|---|
-| The font load (`GUI_LOAD_FONT`) | 397,951 | 99.49 | 20.1% |
+| The font load (`GUI_LOAD_FONT`) | 397,951 | 99.49 | 20.2% |
 | The rest of `GUI_SETUP` (and `GUI_INIT` before it) | 544 | 0.14 | 0.0% |
-| The `GLYPH_RAMP` fill | 3,361 | 0.84 | 0.2% |
-| The desktop painted around the window | 85,124 | 21.28 | 4.3% |
-| The menu bar (pixels and colours) | 33,372 | 8.34 | 1.7% |
+| The desktop painted around the window | 84,923 | 21.23 | 4.3% |
+| The menu bar (pixels and colours) | 33,363 | 8.34 | 1.7% |
 | `GUI_PRESENT` (the cell plane) | 80,071 | 20.02 | 4.1% |
-| The pointer | 2,053 | 0.51 | 0.1% |
+| The pointer | 2,042 | 0.51 | 0.1% |
 | The timer table's set-up and the band handler's install | 246 | 0.06 | 0.0% |
 | The directory read (`WIN_LIST`) | 164,494 | 41.12 | 8.3% |
-| The window's frame (`WIN_DRAW`) | 175,261 | 43.82 | 8.9% |
-| The 24 icons | 50,652 | 12.66 | 2.6% |
-| The 24 labels | 919,500 | 229.88 | 46.5% |
-| The count line | 29,618 | 7.40 | 1.5% |
+| The window's frame (`WIN_DRAW`, from `WIN_OPEN`) | 175,166 | 43.79 | 8.9% |
+| The 24 icons | 50,194 | 12.55 | 2.5% |
+| The 24 labels | 918,334 | 229.58 | 46.6% |
+| The count line | 29,602 | 7.40 | 1.5% |
 | The walk from `WIN_DECORATE` to `GUI_IDLE` | 5,757 | 1.44 | 0.3% |
-| Interrupts | 27,586 | 6.90 | 1.4% |
-| **Total** | **1,975,590** | **493.90** | **100%** |
+| Interrupts | 27,630 | 6.91 | 1.4% |
+| **Total** | **1,970,317** | **492.58** | **100%** |
 
-**Candidate cuts.** None is built. The breakdowns behind the figures (inside the font load, the directory read and the
-labels) were counted once, at the first phase, by a throwaway test that is not in the tree.
+**Candidate cuts.** The ramp's table is built; the others are not. The breakdowns behind the figures (inside the font
+load, the directory read and the labels) were counted once, at the first phase, on the module as slice 7 left it, by a
+throwaway test that is not in the tree.
 
 | Candidate | Most it could save | Measured or estimate | How the figure was reached | DOS change |
 |---|---|---|---|---|
-| `GLYPH_RAMP` as a page-aligned ROM table | 3,361 cycles | measured | The fill's own line above: a ROM table is not filled. It takes 240 bytes of ROM, plus alignment, and frees 240 bytes of the state page. Moving code to fit it can shift start-up either way (below) | no |
-| A faster font load | about 210,000 cycles | **estimate** | The 397,951 are 163,688 in `FS_OPEN` (its directory scan is the next row's), 182,959 in 1,593 `FS_GETB` calls and 51,304 in the module's loop, name copy and close. A bulk copy of the 1,592 bytes at 15 cycles a byte is 23,880; the last two figures less that is 210,383 | yes, a bulk read. Without one only the module's own 51,304 could be trimmed |
+| `GLYPH_RAMP` as a page-aligned ROM table | **built** (bd_6502kern-4o3): saved 5,273 cycles | measured | The slowest run fell from 1,975,590 to 1,970,317. The fill was 3,361 of that; the other 1,912 came from the code after it moving. The table takes 240 bytes of ROM at `$EE00`, with no padding in `CODE`, and frees 240 bytes of the state page | no |
+| A faster font load | about 210,000 cycles | **estimate** | The 397,951 are 163,688 in `FS_OPEN` (its directory scan is the next row's), 182,959 in 1,593 `FS_GETB` calls and 51,304 in the module's loop, name copy and close. A bulk copy of the 1,592 bytes at 15 cycles a byte is 23,880; the last two figures less that is 210,383. So the name copy and `FS_CLOSE` are assumed free | yes, a bulk read. Without one only the module's own 51,304 could be trimmed |
 | A directory read that does not reread the sector for each entry | about 285,000 cycles: 141,000 in `WIN_LIST` and 144,000 in the font load's `FS_OPEN` | **estimate** | The cycles spent today skipping to each entry's slot after a reread (140,120 in `WIN_LIST`, 143,246 in `FS_OPEN`) and reading the sector again (under 1,700 in both: the emulated device loads a sector at once). It assumes the DOS's new bookkeeping costs nothing. The figure depends on the disk: here `SYSTEM` is the root's last of 24 entries | yes |
-| Cheaper labels | at most 919,500 cycles (no labels at all); about 850,000 with fixed-width labels on whole cells | the bound is measured; the 850,000 is an **estimate** | The labels' line above. About 890,000 of it is `GUI_GLYPH`, about 3,800 a character for 234 characters. A character copied straight into one cell is about 300 cycles, about 70,000 in all. It changes how the labels look. What a faster proportional `GUI_GLYPH` would save is not estimated | no |
+| Cheaper labels | at most 918,334 cycles (no labels at all); about 820,000 with fixed-width labels on whole cells | the bound is measured; the 820,000 is an **estimate** | The labels' line above. About 890,000 of it is `GUI_GLYPH`, about 3,800 a character for 234 characters. A character copied straight into one cell is about 300 cycles, about 70,000 in all, so 890,000 less 70,000. It changes how the labels look. What a faster proportional `GUI_GLYPH` would save is not estimated | no |
 
 The font-load and directory rows count no cycle twice.
 
+**Left for after slice 8 (ruling 193).** The 24 labels were 46.5% of start-up as bd_6502kern-e6r measured it. A later
+bead is to make proportional text drawing faster without changing how it looks, measured first.
+
 **How far start-up moves when code only shifts.** The start-up maximum over 8 runs
-(`WindowTest.DeskEntryToTheWindowDrawnFitsTheFullRedrawBudget`), with `$EA` padding in a scratch build. Unpadded it is
-1,975,590.
+(`WindowTest.DeskEntryToTheWindowDrawnFitsTheFullRedrawBudget`), with `$EA` padding in a scratch build, measured by
+bd_6502kern-e6r before the ramp moved to ROM. Unpadded it was 1,975,590.
 
 | Padding | Before `GUI_GLYPH` | Before `ICON_PRG` |
 |---|---|---|
@@ -1670,7 +1675,8 @@ The font-load and directory rows count no cycle twice.
 | 128 bytes | 1,970,764 (-4,826) | 1,974,798 (-792) |
 
 In these six builds start-up rose by at most 24 cycles and fell by as much as 5,583. That is what these shifts did, not
-a bound: a build that falls by 5,583 shows the placement can be worth that much, and 410 cycles of headroom is far less.
+a bound: a build that falls by 5,583 shows the placement can be worth that much, and the 5,683 cycles of headroom left
+now are little more.
 
 **The largest dialog whose colour writes fit the blanking lines.** The open writes the dialog's colours just after
 it switches the bands, and the close restores them just after it switches back; both start at line 400 and must end
