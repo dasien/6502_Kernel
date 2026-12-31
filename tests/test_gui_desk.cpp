@@ -4477,6 +4477,137 @@ namespace
         EXPECT_LE(hi, 1'976'000u) << "over the 494.00 ms start-up ceiling (ruling 182)";
     }
 
+    // ---- where the start-up goes (GUI slice 8, bd_6502kern-e6r) ----------------------
+    class StartUpProfileTest : public WindowTest {};
+
+    // DESK's entry ($B000) to GUI_IDLE, the same root and frame phases as
+    // WindowTest.DeskEntryToTheWindowDrawnFitsTheFullRedrawBudget, split into parts at the
+    // program counter's arrival at each boundary. Every instruction's cycles go to the part
+    // current when it started, except an interrupt's (its entry to its RTI), which go to the
+    // interrupt line. So a part includes the JSR that leaves it and the few instructions
+    // between it and the next boundary.
+    TEST_F(StartUpProfileTest, DesksStartUpCyclesAreSplitByPart)
+    {
+        enum Part
+        {
+            kFont, kSetup, kRamp, kAround, kMenuBar, kPresent, kPointer, kTimer, kDirRead, kFrame,
+            kIcons, kLabels, kCountLine, kWalk, kParts
+        };
+        static const char *const kNames[kParts] = {
+            "the font load (GUI_LOAD_FONT)",
+            "the rest of GUI_SETUP (and GUI_INIT before it)",
+            "the GLYPH_RAMP fill",
+            "the desktop painted around the window",
+            "the menu bar (pixels and colours)",
+            "GUI_PRESENT (the cell plane)",
+            "the pointer",
+            "the timer table and the band handler's install",
+            "the directory read (WIN_LIST)",
+            "the window's frame (WIN_DRAW)",
+            "the 24 icons",
+            "the 24 labels",
+            "the count line",
+            "the walk from WIN_DECORATE to GUI_IDLE"};
+
+        const std::vector<Fat16File> more = fillers(22);
+        ASSERT_NO_FATAL_FAILURE(bootWindow(more));
+        auto *cpu = box_.getCpu();
+
+        // The ramp fill has no label of its own: find its loop in the ROM
+        // (LDX #0 / TXA / STA GLYPH_RAMP,X / INX / CPX #240 / BNE), which must be there once.
+        const std::vector<uint8_t> rom = readFile(GUI_ROM_PATH);
+        const std::vector<uint8_t> loop = {0xA2, 0x00, 0x8A, 0x9D, 0x00, 0x05, 0xE8, 0xE0, 0xF0, 0xD0, 0xF7};
+        const auto found = std::search(rom.begin(), rom.end(), loop.begin(), loop.end());
+        ASSERT_TRUE(found != rom.end()) << "the GLYPH_RAMP fill loop is not in the ROM";
+        ASSERT_TRUE(std::search(found + 1, rom.end(), loop.begin(), loop.end()) == rom.end());
+        const uint16_t ramp = uint16_t(0xB000 + (found - rom.begin()));
+
+        // The boundaries, in the order DESK must reach them: where, and the part that starts.
+        constexpr uint16_t kFontReturn = 0;       // taken from the stack when the load is called
+        std::vector<std::pair<uint16_t, Part>> marks = {
+            {labels_.at("GUI_LOAD_FONT"), kFont},
+            {kFontReturn, kSetup},
+            {ramp, kRamp},
+            {uint16_t(ramp + loop.size()), kSetup},
+            {labels_.at("GUI_PAINT_AROUND"), kAround},
+            {labels_.at("GUI_MENUBAR"), kMenuBar},
+            {labels_.at("GUI_PRESENT"), kPresent},
+            {labels_.at("GUI_BAR_CELLS"), kMenuBar},
+            {labels_.at("GUI_POINTER"), kPointer},
+            {labels_.at("CLK_INIT"), kTimer},
+            {labels_.at("GUI_DIR_WINDOW"), kDirRead},
+            {labels_.at("WIN_OPEN"), kFrame},
+            {labels_.at("WIN_SHOW_LIST"), kIcons}};
+        for (int k = 0; k < 24; ++k)
+        {
+            marks.push_back({labels_.at("WIN_SLOT"), kIcons});
+            marks.push_back({labels_.at("WIN_LABEL"), kLabels});
+        }
+        marks.push_back({labels_.at("WIN_INFO"), kCountLine});
+        marks.push_back({labels_.at("WIN_DECORATE"), kWalk});
+
+        uint64_t lo[kParts], hi[kParts] = {}, irqLo = ~0ull, irqHi = 0, totalLo = ~0ull, totalHi = 0;
+        std::fill(std::begin(lo), std::end(lo), ~0ull);
+        for (int k = 0; k < 8; ++k)
+        {
+            SCOPED_TRACE("run " + std::to_string(k));
+            ASSERT_NO_FATAL_FAILURE(enterDeskAtPhase(k, "DESK\r"));
+            const uint64_t t0 = cpu->getCycles();
+            uint64_t part[kParts] = {}, irq = 0, last = t0;
+            Part now = kSetup;
+            size_t next = 0;
+            uint16_t fontReturn = 0;
+            bool wasInIrq = false;
+            onTick_ = [&]
+            {
+                const uint64_t c = cpu->getCycles();
+                if (inIrq_ || wasInIrq) irq += c - last;
+                else part[now] += c - last;
+                last = c;
+                wasInIrq = inIrq_;
+                if (inIrq_ || next == marks.size()) return;
+                const uint16_t at = marks[next].first == kFontReturn ? fontReturn : marks[next].first;
+                if (cpu->reg.PC != at) return;
+                if (marks[next].second == kFont)
+                {
+                    const uint8_t sp = cpu->reg.SP;
+                    fontReturn = uint16_t((peek(uint16_t(0x0100 + uint8_t(sp + 1))) |
+                                           (peek(uint16_t(0x0100 + uint8_t(sp + 2))) << 8)) + 1);
+                }
+                now = marks[next++].second;
+            };
+            ASSERT_NO_FATAL_FAILURE(runToIdle());
+            onTick_ = nullptr;
+            const uint64_t total = cpu->getCycles() - t0;
+            ASSERT_EQ(next, marks.size()) << "boundary " << next << " was never reached";
+            EXPECT_EQ(peek(WIN_N), 24);
+
+            uint64_t sum = irq;
+            for (int p = 0; p < kParts; ++p) sum += part[p];
+            const uint64_t gap = sum > total ? sum - total : total - sum;
+            EXPECT_LE(gap, total / 100) << "the parts and the interrupts add up to " << sum
+                                        << " cycles, the run took " << total;
+            for (int p = 0; p < kParts; ++p)
+            {
+                EXPECT_GT(part[p], 0u) << kNames[p];
+                lo[p] = std::min(lo[p], part[p]);
+                hi[p] = std::max(hi[p], part[p]);
+            }
+            irqLo = std::min(irqLo, irq);
+            irqHi = std::max(irqHi, irq);
+            totalLo = std::min(totalLo, total);
+            totalHi = std::max(totalHi, total);
+        }
+        auto line = [](const char *name, uint64_t a, uint64_t b)
+        {
+            std::printf("[ MEASURE ] start-up, %s: %llu to %llu cycles = %.2f to %.2f ms\n", name,
+                        static_cast<unsigned long long>(a), static_cast<unsigned long long>(b), a / 4000.0, b / 4000.0);
+        };
+        for (int p = 0; p < kParts; ++p) line(kNames[p], lo[p], hi[p]);
+        line("interrupts (in no part)", irqLo, irqHi);
+        line("total, entry to GUI_IDLE, 8 runs", totalLo, totalHi);
+    }
+
     // ---- drawers: open by double-click, back by the close box, restore on quit -------
     // (GUI slice 4, bd_6502kern-dgx; rulings 112 and 113)
 
