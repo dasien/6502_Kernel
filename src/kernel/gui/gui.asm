@@ -178,6 +178,7 @@ WIN_DEF_CW       = 76
 WIN_DEF_CH       = 20
 WIN_ATTR         = $F0          ; its body and info line: foreground 0 on background 15
 WIN_TITLE_ATTR   = $1F          ; its title row: foreground 15 on background 1
+SEL_ATTR         = $0F          ; the selected icon's name row: foreground 15 on background 0
 WIN_MAY_CLOSE    = $80          ; WIN_FLAGS: draw a close box in the title row
 SLOT_COLS        = 6            ; icon slots: 6 across, 4 down (24, a page of records)
 SLOT_W           = 12           ;   each 12 cells wide (96 pixels)
@@ -362,6 +363,7 @@ DEC_N            = $0485        ; icon bytes streamed, then the display name's k
 DEC_W            = $0486        ; their width in pixels
 DEC_REC          = $0487        ; the next record WIN_FILL_STEP looks at; WIN_N or more: all done
 RUN_QUIT         = $0488        ; non-zero: GUI_RUN returns (GUI_END_RUN sets it, GUI_RUN clears it)
+SEL_SLOT         = $0489        ; the selected icon's slot, $FF none (GUI_WIN_CLICK)
 ; The open dialog, $0490-$04CF (GUI_DLG_OPEN and GUI_DLG_CLOSE; see "Dialogs" below).
 DLG_FIRST        = $0490        ; (the first byte of the block, for the asserts)
 DLG_TBL          = $0490        ; 2  the open dialog's table
@@ -420,7 +422,7 @@ WIN_REC          = $0680        ; 384 B: the listing, 24 records of 16 bytes (Qu
 WIN_MAX          = 24
 WIN_RECSZ        = 16
 
-; Free: $0489-$048F and $0500-$05FF, 263 bytes.
+; Free: $048A-$048F and $0500-$05FF, 262 bytes.
 ; Nothing new overlaps what was there, and the build fails if it does. The state page runs BAND_SET ($0400) ...
 ; BAR_X ($0472-$0481), the bar's table ($0482-$0483), then the dialog block, the window's,
 ; the free page at $0500, and the copy buffer; zero page
@@ -433,6 +435,7 @@ WIN_RECSZ        = 16
 .assert BAR_TBL + 2 <= DEC_I && DEC_W < DLG_FIRST, error, "the decorate counters overlap"
 .assert DEC_REC > DEC_W && DEC_REC < DLG_FIRST, error, "the decorate pass's record number overlaps"
 .assert RUN_QUIT > DEC_W && RUN_QUIT <> DEC_REC && RUN_QUIT < DLG_FIRST, error, "the quit flag overlaps"
+.assert SEL_SLOT > DEC_W && SEL_SLOT > DEC_REC && SEL_SLOT > RUN_QUIT && SEL_SLOT < DLG_FIRST, error, "the selected slot overlaps"
 .assert HDR_CODE <= DLG_BUF_SIZE, error, "a GUI header does not fit the buffer WIN_HEADER reads it into"
 .assert BAR_X + MENU_MAX_TITLES + 1 = BAR_TBL, error, "the title limit's end sentinel is not BAR_X's last byte"
 .assert MENU_MAX_ITEMS / 3 + 1 <= DLG_MAX_BANDS, error, "a full drop-down touches more bands than there are spare sets"
@@ -3057,8 +3060,12 @@ BTN_LABEL_HI:   .byte   >STR_OK, >STR_CANCEL
 ; drawer's name in a drawer), draw it and show the listing in it.
 ; A drawer's view sets the window's WIN_MAY_CLOSE (its close box goes back to root); the
 ; root's leaves it clear. The close box is drawn and hit-tested from that flag alone.
-; Run at start-up and again after every change of directory (GUI_CHDIR).
+; Run at start-up and again after every change of directory (GUI_CHDIR), and a new listing
+; has nothing selected: this store starts the byte as well as ending the last selection. The
+; window's cells are all repainted below, so the old highlight goes with them.
 GUI_DIR_WINDOW:
+        LDA #$FF
+        STA SEL_SLOT
         JSR WIN_LIST            ; the enumerate pass first, whole (no FS_OPEN between)
         LDA #<STR_DISK
         LDX #>STR_DISK
@@ -3078,12 +3085,17 @@ GUI_DIR_WINDOW:
 ; ----------------------------------------------------------------
 ; GUI_WIN_CLICK - a press at (HIT_X, HIT_Y) with no menu open and off the bar's titles.
 ;   on the close box (only while WIN_FLAGS has WIN_MAY_CLOSE): back to root
-;   on a drawer's icon, the second press on it within DBL_CLICK_JIFFIES: open the drawer
-;   on a .PRG's icon, the same: run the program (GUI_LAUNCH)
-;   on a drawer's or a .PRG's icon otherwise: remember it and when (DC_SLOT, DC_TIME)
-;   anywhere else (another file's icon, the body, the desktop): forget any first press
-; A single press opens nothing, and nothing is highlighted. Hit tests are on the icons'
-; 2x2 cells and the close box's cell, through GUI_INREGION.
+;   on an icon or its name: select it (SEL_SELECT), and then
+;     a drawer's, the second press on it within DBL_CLICK_JIFFIES: open the drawer
+;     a .PRG's, the same: run the program (GUI_LAUNCH)
+;     a drawer's or a .PRG's otherwise: remember it and when (DC_SLOT, DC_TIME)
+;     any other file's: forget any first press
+;   anywhere else (the body, the title row, the info line, the desktop): select nothing
+;     (SEL_CLEAR) and forget any first press
+; A single press opens nothing. One icon at most is selected, and it stays so until another
+; is, a press clears it, or a listing is shown (GUI_DIR_WINDOW): a press on a menu or a
+; dialog never gets here. Hit tests are on the icon's 2x2 cells, its slot's name row (12
+; cells) and the close box's cell, through GUI_INREGION.
 ; ----------------------------------------------------------------
 GUI_WIN_CLICK:
         BIT WIN_FLAGS
@@ -3101,6 +3113,7 @@ GUI_WIN_CLICK:
         BEQ @icons
         LDA #$FF
         STA DC_SLOT
+        JSR SEL_CLEAR
         LDA #<STR_ROOT          ; an empty name: root
         LDX #>STR_ROOT
         JMP GUI_CHDIR
@@ -3122,9 +3135,12 @@ GUI_WIN_CLICK:
         JSR GUI_REGION_FROM_RC
         JSR GUI_INREGION
         BNE @hit
+        JSR SEL_NAME_HIT
+        BNE @hit
         INC WIN_I
         BRA @slot
-@hit:   JSR WIN_REC_AT          ; MENU_PTR = record WIN_I (no menu is open)
+@hit:   JSR SEL_SELECT
+        JSR WIN_REC_AT          ; MENU_PTR = record WIN_I (no menu is open)
         LDY #REC_ATTR
         LDA (MENU_PTR),Y
         AND #ATTR_DRAWER
@@ -3132,7 +3148,7 @@ GUI_WIN_CLICK:
         JSR WIN_KIND
         CMP #KIND_PRG
         BEQ @dc                 ; a .PRG: a double-click runs it
-        JMP @miss               ; any other file: no double-click to finish
+        BRA @forget             ; any other file: no double-click to finish
 @dc:    JSR K_GET_JIFFIES
         STA WTMP
         STX WTMP+1
@@ -3170,7 +3186,9 @@ GUI_WIN_CLICK:
         JMP GUI_CHDIR
 @prg:   JMP GUI_LAUNCH          ; a .PRG (the only file kind that gets here)
 @r:     RTS
-@miss:  LDA #$FF
+@miss:  JSR SEL_CLEAR
+@forget:
+        LDA #$FF
         STA DC_SLOT
         RTS
 
@@ -4119,6 +4137,72 @@ PROC_MASK:
         .byte   1 << I
         .endrepeat
 
+; ----------------------------------------------------------------
+; The selection (GUI_WIN_CLICK's): SEL_SLOT's icon, shown by its name row's 12 cells in
+; SEL_ATTR. Colour only, and not the icon's cells: a program's icon has colours of its own
+; that are only in its file. WIN_HEADER draws a name's pixels and leaves its row's colours,
+; so a file filled in after it was selected stays highlighted.
+; ----------------------------------------------------------------
+
+; SEL_ROW_RC - RC_* = the name row's cells of the slot at WIN_SX, WIN_SY (WIN_SLOT).
+SEL_ROW_RC:
+        LDA WIN_SX
+        STA RC_X
+        LDA WIN_SY
+        INC A
+        INC A
+        STA RC_Y
+        LDA #SLOT_W
+        STA RC_W
+        LDA #1
+        STA RC_H
+        RTS
+
+; SEL_NAME_HIT - is (HIT_X, HIT_Y) on that row? Z clear if so, as GUI_INREGION.
+SEL_NAME_HIT:
+        JSR SEL_ROW_RC
+        JSR GUI_REGION_FROM_RC
+        JMP GUI_INREGION
+
+; SEL_CLEAR - nothing selected, the old name row back in the window's colours. Keeps WIN_I.
+; A slot past the listing is not painted: a program's display (GUI_OPEN) has WIN_N 0 and
+; never sets SEL_SLOT, which may hold anything.
+SEL_CLEAR:
+        LDA SEL_SLOT
+        CMP WIN_N
+        BCS @none
+        LDX WIN_I
+        PHX
+        STA WIN_I
+        LDA #WIN_ATTR
+        JSR SEL_PAINT
+        PLX
+        STX WIN_I
+@none:  LDA #$FF
+        STA SEL_SLOT
+        RTS
+
+; SEL_SELECT - select slot WIN_I, in place of any other.
+SEL_SELECT:
+        LDA WIN_I
+        CMP SEL_SLOT
+        BEQ @r                  ; it is already
+        JSR SEL_CLEAR
+        LDA WIN_I
+        STA SEL_SLOT
+        LDA #SEL_ATTR
+        BRA SEL_PAINT
+@r:     RTS
+
+; SEL_PAINT - slot WIN_I's name row to attribute A.
+SEL_PAINT:
+        PHA
+        JSR WIN_SLOT
+        JSR SEL_ROW_RC
+        PLA
+        JMP GUI_RECT_COLOURS
+
+.export SEL_ROW_RC, SEL_NAME_HIT, SEL_CLEAR, SEL_SELECT, SEL_PAINT, SEL_SLOT
 .export GUI_DESKTOP, GUI_OPEN, GUI_CLOSE      ; and GUI_DIALOG, below: the entry table's
 .export GUI_SHOW_BAR, GUI_RUN, GUI_END_RUN    ; the entry table's too
 .export GUI_IDLE, GUI_GLYPH, GUI_TEXT, GUI_MENUBAR, GUI_LOAD_FONT, MENU_TAB, FILE_MENU, EDIT_MENU, GUI_MAP, GUI_SEEK, GUI_SETPATTERN, GUI_PAINT_DESKTOP, GUI_BAND_IRQ
@@ -4133,7 +4217,7 @@ PROC_MASK:
 .export WIN_SLOT, WIN_LABEL, WIN_INFO   ;   the start-up profile's boundaries (bd_6502kern-e6r)
 .export GUI_DIR_WINDOW, WIN_OPEN, WIN_DRAW, WIN_ERASE, WIN_LIST, WIN_SHOW_LIST
 .export ICON_PRG, ICON_TXT, ICON_BAS, ICON_FILE, ICON_FOLDER, STR_DISK
-.export GUI_LAUNCH, WIN_DECORATE
+.export GUI_LAUNCH, WIN_DECORATE, WIN_FILL_STEP
 .export HDR_JMP, HDR_MAGIC, HDR_VERSION, HDR_FLAGS, HDR_ICON_W, HDR_ICON_H, HDR_ATTRS, HDR_GLYPHS
 .export HDR_NAME, HDR_CODE, HDR_FORMAT, HDR_CELLS
 .export GUI_PROC_INIT, GUI_PROCS_RUN, GUI_PROC_TICK, GUI_CLOCK, GUI_CLOCK_SHOWN
