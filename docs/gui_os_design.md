@@ -201,9 +201,10 @@ menu state, held there by `.assert`s of their own:
 | `$0472-$0481` | `BAR_X` | 16 | the cell each title's slot starts at, then the end of the last slot: at most 15 titles |
 | `$0482-$0483` | `BAR_TBL` | 2 | the bar's horizontal menu table (DESK's is `MENU_TAB`) |
 | `$0488` | `RUN_QUIT` | 1 | non-zero makes `GUI_RUN` return: `GUI_END_RUN` sets it, `GUI_RUN` clears it on entry |
+| `$0489` | `SEL_SLOT` | 1 | the selected icon's slot, `$FF` none (question 5, "The selection") |
 
 The bar's rectangle is not recorded: it is always cell row 0, all 80 cells. `$0484-$0486` hold the decorate pass's
-counters and `$0487` (`DEC_REC`) the next record it looks at (question 5). Free in the whole page: `$0489-$048F` and `$0500-$05FF`, 263 bytes.
+counters and `$0487` (`DEC_REC`) the next record it looks at (question 5). Free in the whole page: `$048A-$048F` and `$0500-$05FF`, 262 bytes.
 
 Two consequences. A **STOP** key press maps the monitor over the window, and `Q` returns to
 the DOS prompt, not the desktop: the GUI is dropped, and that is acceptable for a debugger
@@ -1162,6 +1163,24 @@ any time:
 A press is still one flag with no queue (question 3), so two presses made while one file is being read count as
 one.
 
+**The selection** (slice 8, bd_6502kern-vj4). One press on an icon selects it, and at most one icon is selected. Its
+slot's name row, all 12 cells, changes from the window's `$F0` (black on white) to `$0F` (white on black). Only colour
+changes, and the icon's own four cells keep theirs: a program's icon has colours of its own that are only in its file, so
+DESK could not put them back.
+
+- A press on the icon's 2 x 2 cells or anywhere on the name row selects it, and counts toward a double-click. A
+  press on another icon moves the selection.
+- A press on the window's empty body, its title row or info line, or outside the window clears it. So does a new
+  listing: another drawer, the close box, or the desktop coming back from a program.
+- A press on a menu title, or anywhere while a menu or a dialog is open, leaves it as it is.
+- A double-click opens a drawer or runs a `.PRG` as before. If that fails, or on any other file, the icon stays
+  selected.
+- An icon can be selected before the fill reaches it: `WIN_HEADER` redraws the name row's pixels and leaves its
+  colours, so the highlight stays.
+
+`SEL_SLOT` (`$0489`) holds the slot, or `$FF`. `GUI_DIR_WINDOW`, where every listing is shown, stores the `$FF`, which
+is also the byte's start value and all the selection adds to start-up (6 cycles, ruling 193).
+
 Drawers (the DOS's one level of subdirectories, attribute `$10`) show as folder icons and do not nest.
 Entering one calls `FS_CHDIR` (shipped in DOS 1.27); going back calls it with an empty name. On entry the desktop
 reads the current drawer's name (`DOS_CWD_NAME`, 9 bytes in `dos.asm`, exported by `mfc.inc` since DOS 1.27) and on quit
@@ -1254,8 +1273,8 @@ reads the source into user RAM and writes it out), so the desktop does the same 
 and `FS_PUTB` in a loop, within the 32 KB limit, and reports `FILE TOO BIG` as the shell does. New drawer
 is `FS_NEWDRAWER` and deleting an empty drawer is `FS_DROPDRAWER` (DOS 1.29). Both work only from root, and
 a refusal gives its reason in A, so the desktop can say which it was. Slice 8 (question 7)
-builds the file menu. It also needs a selection to act on, since
-today a single press highlights nothing. Copying between drawers is left for later: slice 8's copy is a
+builds the file menu. It also needs a selection to act on, which
+a single press makes ("The selection", above). Copying between drawers is left for later: slice 8's copy is a
 duplicate under a new name in the same drawer. Nothing it writes is
 a format the DOS cannot read back, so a disk edited on the desktop mounts on the host like any other.
 
@@ -1622,8 +1641,10 @@ characters, or a slower enumerate, would pass the 500 ms budget. Since bd_6502ke
 492.82 ms just before): the decorate pass's walk of 24 records that open no file is inside it. Slice 7 adds the timer
 table's set-up and the interrupt's look at it, and measures 1,974,401 to 1,975,590 cycles = 493.60 to 493.90 ms; the
 test also fails over 494.00 ms (ruling 182). That left 410 cycles. Since bd_6502kern-4o3 (the blit ramp is a ROM
-table) it measures 1,969,121 to 1,970,317 cycles = 492.28 to 492.58 ms, which leaves 5,683 cycles under 494.00 ms;
-code that only moves the drawing loops across page boundaries can cost about that much. The clock's first drawing
+table) it measures 1,969,121 to 1,970,317 cycles = 492.28 to 492.58 ms. Since bd_6502kern-vj4 (the selection) it
+measures 1,969,539 to 1,970,735 cycles = 492.38 to 492.68 ms, which leaves 5,265 cycles under 494.00 ms: 6 of the 418
+more are the selection byte's store, and the rest is the code after it moving. Code that only moves the drawing loops
+across page boundaries can cost about that headroom. The clock's first drawing
 comes after the test's end point.
 
 **Where the start-up goes (bd_6502kern-e6r).** Printed by
@@ -1679,8 +1700,8 @@ bd_6502kern-e6r before the ramp moved to ROM. Unpadded it was 1,975,590.
 | 128 bytes | 1,970,764 (-4,826) | 1,974,798 (-792) |
 
 In these six builds start-up rose by at most 24 cycles and fell by as much as 5,583. That is what these shifts did, not
-a bound: a build that falls by 5,583 shows the placement can be worth that much, and the 5,683 cycles of headroom left
-now are little more.
+a bound: a build that falls by 5,583 shows the placement can be worth that much, and the 5,265 cycles of headroom left
+now are less than that.
 
 **The largest dialog whose colour writes fit the blanking lines.** The open writes the dialog's colours just after
 it switches the bands, and the close restores them just after it switches back; both start at line 400 and must end

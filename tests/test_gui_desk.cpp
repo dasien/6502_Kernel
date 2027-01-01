@@ -21,6 +21,7 @@
 #include <functional>
 #include <iterator>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -4748,6 +4749,19 @@ namespace
             EXPECT_TRUE(b.planes == a.planes) << "the window (font sets 0-8, glyphs or colours) changed";
         }
 
+        // As expectSame, for `a` taken with no icon selected and slot k pressed since: the 12
+        // cells of k's name row, and no others, may be in the highlight's colour.
+        static constexpr uint8_t kSelAttr = 0x0F;
+        static size_t attrAt(int cx, int cy) { return size_t(9) * 4096 + size_t(cy * 80 + cx) * 2 + 1; }
+        void expectSameButHighlight(const Shot &a, int k)
+        {
+            Shot want = a;
+            const std::vector<uint8_t> now = shot().planes;
+            for (int cx = slotX(k); cx < slotX(k) + kSlotW; ++cx)
+                if (now[attrAt(cx, slotY(k) + 2)] == kSelAttr) want.planes[attrAt(cx, slotY(k) + 2)] = kSelAttr;
+            expectSame(want);
+        }
+
         // Root: DESK.PRG, HELLO.TXT, GAME.PRG, SYSTEM, TOOLS (5); TOOLS holds 2, GAMES 1.
         const std::vector<Fat16File> more_ = {
             {"HELLO.TXT", blob(30), ""}, {"GAME.PRG", blob(40), ""},
@@ -4795,7 +4809,7 @@ namespace
         click(iconX(kTools), iconY(kTools));
         runFrames(interval() + 30);
         EXPECT_EQ(peek(lbl("DC_SLOT")), kTools) << "the press was not seen on the drawer";
-        expectSame(before);
+        expectSameButHighlight(before, kTools);
     }
 
     // Criterion 2: the second press `gap` jiffies after the first, as K_GET_JIFFIES reads
@@ -4839,7 +4853,7 @@ namespace
         const Shot before = shot();
         ASSERT_NO_FATAL_FAILURE(pressPair(interval() + 1));
         EXPECT_EQ(gapSeen_, interval() + 1) << "the presses were not interval + 1 jiffies apart";
-        expectSame(before);
+        expectSameButHighlight(before, kTools);
     }
 
     // The boundary, the positive side: exactly the interval apart opens.
@@ -4880,18 +4894,19 @@ namespace
         expectSame(before);
     }
 
-    // Criterion 5: a double-click on a file's icon (.TXT, .PRG) changes nothing.
+    // Criterion 5: a double-click on a file's icon (.TXT, .PRG) changes nothing but the
+    // selection's highlight.
     TEST_F(DrawerTest, ADoubleClickOnAFileChangesNothing)
     {
         ASSERT_NO_FATAL_FAILURE(bootWindow(more_));
+        const Shot before = shot();
         for (int k : {kHello, kGame})
         {
             SCOPED_TRACE("slot " + std::to_string(k));
-            const Shot before = shot();
             ASSERT_NO_FATAL_FAILURE(doubleClick(k));
             runFrames(40);
             EXPECT_EQ(peek(lbl("DC_SLOT")), 0xFF);
-            expectSame(before);
+            expectSameButHighlight(before, k);
         }
     }
 
@@ -4920,7 +4935,7 @@ namespace
         onTick_ = nullptr;
         EXPECT_TRUE(called) << "FS_CHDIR was not called";
         EXPECT_TRUE(carry) << "FS_CHDIR did not fail";
-        expectSame(before);
+        expectSameButHighlight(before, kTools);
     }
 
     // Criteria 7 (1): started in root, into a drawer, File > Quit: root at the ] prompt.
@@ -5269,7 +5284,8 @@ namespace
         }
 
         // Whether a double-click on slot k reached GUI_LAUNCH, and what it changed:
-        // the screen and font sets 0-8, the bands, user RAM and GUI_RETURN all as before.
+        // the screen and font sets 0-8 (but for slot k's highlight), the bands, user RAM and
+        // GUI_RETURN all as before.
         void expectRefused(int k)
         {
             const Shot before = shot();
@@ -5291,7 +5307,7 @@ namespace
             for (uint32_t a = 0x0800; a <= 0x87FF; ++a) ram2.push_back(peek(uint16_t(a)));
             EXPECT_EQ(bands2, bands) << "BAND_SET changed";
             EXPECT_TRUE(ram2 == ram) << "user RAM $0800-$87FF changed";
-            expectSame(before);
+            expectSameButHighlight(before, k);
         }
 
         // Root: DESK.PRG, SYSTEM, TOOLS, GAMES. TOOLS: NOTES.TXT; GAMES: the program.
@@ -5438,15 +5454,15 @@ namespace
         bool loader = false;
         const uint16_t at = lbl("GUI_LAUNCH");
         onTick_ = [&] { if (box_.getCpu()->reg.PC == at) loader = true; };
+        const Shot before = shot();
         for (int k : {1, 2, 3})
         {
             SCOPED_TRACE("slot " + std::to_string(k));
-            const Shot before = shot();
             ASSERT_NO_FATAL_FAILURE(doubleClick(k));
             runFrames(40);
             EXPECT_EQ(peek(lbl("DC_SLOT")), 0xFF);
             EXPECT_EQ(peek(GUI_RETURN), 0);
-            expectSame(before);
+            expectSameButHighlight(before, k);
         }
         EXPECT_FALSE(loader) << "a double-click on a file that is not a .PRG reached GUI_LAUNCH";
         ASSERT_NO_FATAL_FAILURE(doubleClick(5));             // DESK.PRG, 3 files, SYSTEM, TOOLS
@@ -6097,6 +6113,461 @@ namespace
             expectHeader(i + 1, more_[size_t(i)].data, "APP " + std::to_string(i));
         }
         expectDefault(0, "DESK.PRG");
+    }
+
+    // ---- the selected icon -------------------------------------------------------------
+    // GUI slice 8, bd_6502kern-vj4: a press on an icon or its name selects it, and its slot's
+    // name row (12 cells) is shown in $0F (docs/gui_os_design.md, Question 5, "The selection").
+    class SelectTest : public FillClickTest
+    {
+    protected:
+        // Any point of slot k's name row: `dx` pixels in from its left edge.
+        static int nameX(int k, int dx = kSlotW * 4) { return slotX(k) * 8 + dx; }
+        static int nameY(int k, int dy = 8) { return (slotY(k) + 2) * 16 + dy; }
+
+        // Long enough that the next press is not the second of a double-click.
+        void settle()
+        {
+            runFrames(interval() + 10);
+            ASSERT_NO_FATAL_FAILURE(runToIdle());
+        }
+        void press(int x, int y)
+        {
+            click(x, y);
+            ASSERT_NO_FATAL_FAILURE(settle());
+        }
+        void pressIcon(int k) { press(iconX(k), iconY(k)); }
+
+        bool highlighted(int k) { return rectIs(slotX(k), slotY(k) + 2, kSlotW, 1, kSelAttr); }
+        // No cell of any slot's name row is in the highlight's colour.
+        bool noneHighlighted()
+        {
+            for (int k = 0; k < 24; ++k)
+                for (int cx = slotX(k); cx < slotX(k) + kSlotW; ++cx)
+                    if (colour(cx, slotY(k) + 2) == kSelAttr) return false;
+            return true;
+        }
+        // The whole screen is `plain` (planes() with nothing selected) with slot k's name row
+        // in $0F, or `plain` itself for k = -1: every other cell's colour and every pixel the same.
+        void expectSelected(const std::vector<uint8_t> &plain, int k)
+        {
+            ASSERT_NO_FATAL_FAILURE(runToIdle());
+            std::vector<uint8_t> want = plain;
+            if (k >= 0)
+            {
+                EXPECT_TRUE(highlighted(k)) << "slot " << k << "'s name row is not all in $0F";
+                for (int cx = slotX(k); cx < slotX(k) + kSlotW; ++cx) want[attrAt(cx, slotY(k) + 2)] = kSelAttr;
+            }
+            const std::vector<uint8_t> now = planes();
+            ASSERT_EQ(now.size(), want.size());
+            long wrong = 0;
+            for (size_t i = 0; i < now.size(); ++i)
+                if (now[i] != want[i] && wrong++ < 4)
+                {
+                    if (i < size_t(9) * 4096) ADD_FAILURE() << "font byte " << i << " changed";
+                    else
+                        ADD_FAILURE() << "cell " << (i - 9 * 4096) / 2 % 80 << "," << (i - 9 * 4096) / 160 << " is $"
+                                      << std::hex << int(now[i]) << ", not $" << int(want[i]);
+                }
+            EXPECT_EQ(wrong, 0) << "the screen is not the unselected one plus the highlight of slot " << k;
+        }
+
+        // Root: DESK.PRG, PLAIN.PRG, HELLO.TXT, PAINT.PRG (headed), SYSTEM, TOOLS. TOOLS has a
+        // file in every slot up to its own slot in the root.
+        static constexpr int kPlain = 1, kTxt = 2, kHeaded = 3, kDrawer = 5;
+        void bootSelect()
+        {
+            more_ = {{"PLAIN.PRG", prg(0x0800, markBody(true)), ""}, {"HELLO.TXT", blob(30), ""},
+                     {"PAINT.PRG", headed("Paint Shop", 1), ""}};
+            for (int i = 0; i <= kDrawer; ++i) more_.push_back({"IN" + std::to_string(i) + ".TXT", blob(3), "TOOLS"});
+            ASSERT_NO_FATAL_FAILURE(bootWindow(more_));
+            ASSERT_NO_FATAL_FAILURE(runToIdle());
+            plain_ = planes();
+            ASSERT_EQ(peek(WIN_N), kDrawer + 1);
+            ASSERT_TRUE(noneHighlighted());
+        }
+        // Select slot k, and see it highlighted.
+        void select(int k)
+        {
+            ASSERT_NO_FATAL_FAILURE(pressIcon(k));
+            ASSERT_TRUE(highlighted(k)) << "slot " << k << " was not highlighted by a press";
+        }
+        // With a slot selected, a press at (x, y) leaves the screen with none.
+        void expectPressClears(int x, int y)
+        {
+            ASSERT_NO_FATAL_FAILURE(select(kTxt));
+            ASSERT_NO_FATAL_FAILURE(press(x, y));
+            EXPECT_EQ(peek(MENU_OPEN), 0);
+            expectSelected(plain_, -1);
+        }
+        // SEL_SLOT, or -1 from a module that has none.
+        int selectedSlot() { return labels_.count("SEL_SLOT") ? peek(lbl("SEL_SLOT")) : -1; }
+        // Nothing is selected in the listing shown, and that is not only the colour: a press on
+        // slot k, selected in the listing before it, highlights it.
+        void expectFreshListing(int k)
+        {
+            ASSERT_NO_FATAL_FAILURE(runToIdle());
+            EXPECT_TRUE(noneHighlighted()) << "the new listing shows a highlight";
+            const int selected = selectedSlot();
+            const std::vector<uint8_t> plain = planes();
+            ASSERT_NO_FATAL_FAILURE(pressIcon(k));
+            expectSelected(plain, k);
+            EXPECT_EQ(selected, 0xFF) << "the new listing started with a selection";
+        }
+        // Run DESK from its entry with every byte of $0400-$07FF set to v.
+        void startWithStatePage(uint8_t v)
+        {
+            ASSERT_NO_FATAL_FAILURE(enterDeskAtPhase(0, "DESK\r"));
+            for (uint16_t a = 0x0400; a < 0x0800; ++a) poke(a, v);
+            ASSERT_NO_FATAL_FAILURE(runToIdle());
+            runFrames(3);
+            ASSERT_NO_FATAL_FAILURE(runToIdle());
+            EXPECT_TRUE(noneHighlighted());
+            const int selected = selectedSlot();
+            ASSERT_NO_FATAL_FAILURE(pressIcon(0));          // slot 0: what a zero byte would name
+            expectSelected(plain_, 0);
+            ASSERT_NO_FATAL_FAILURE(pressIcon(kPlain));
+            expectSelected(plain_, kPlain);
+            EXPECT_EQ(selected, 0xFF) << "DESK started with a selection";
+        }
+
+        std::vector<uint8_t> plain_;
+    };
+
+    // Criterion 1, for each kind of entry.
+    TEST_F(SelectTest, APressOnADrawerHighlightsItsNameRowAndNothingElse)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootSelect());
+        ASSERT_NO_FATAL_FAILURE(pressIcon(kDrawer));
+        expectSelected(plain_, kDrawer);
+        EXPECT_EQ(cwdClus(), 0) << "a single press opened it";
+    }
+
+    TEST_F(SelectTest, APressOnAPlainPrgHighlightsItsNameRowAndNothingElse)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootSelect());
+        ASSERT_NO_FATAL_FAILURE(pressIcon(kPlain));
+        expectSelected(plain_, kPlain);
+    }
+
+    TEST_F(SelectTest, APressOnATxtHighlightsItsNameRowAndNothingElse)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootSelect());
+        ASSERT_NO_FATAL_FAILURE(pressIcon(kTxt));
+        expectSelected(plain_, kTxt);
+    }
+
+    TEST_F(SelectTest, APressOnAHeadedPrgHighlightsItsNameRowAndKeepsItsIconsColours)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootSelect());
+        expectHeader(kHeaded, more_[size_t(kHeaded - 1)].data, "Paint Shop");
+        ASSERT_NO_FATAL_FAILURE(pressIcon(kHeaded));
+        expectSelected(plain_, kHeaded);
+        expectHeader(kHeaded, more_[size_t(kHeaded - 1)].data, "Paint Shop");
+    }
+
+    // Criterion 2: the name row, its four corners included, selects.
+    TEST_F(SelectTest, APressAnywhereOnTheNameRowSelectsTheIcon)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootSelect());
+        const int w = kSlotW * 8 - 1;
+        struct At { int k, dx, dy; };
+        for (const At a : {At{kTxt, 48, 8}, At{kPlain, 0, 0}, At{kTxt, w, 0}, At{kPlain, 0, 15}, At{kDrawer, w, 15}})
+        {
+            SCOPED_TRACE("slot " + std::to_string(a.k) + " at " + std::to_string(a.dx) + "," + std::to_string(a.dy));
+            ASSERT_NO_FATAL_FAILURE(press(nameX(a.k, a.dx), nameY(a.k, a.dy)));
+            expectSelected(plain_, a.k);
+        }
+    }
+
+    TEST_F(SelectTest, TwoPressesOnADrawersNameOpenIt)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootSelect());
+        click(nameX(kDrawer), nameY(kDrawer));
+        click(nameX(kDrawer), nameY(kDrawer));
+        ASSERT_NO_FATAL_FAILURE(runToIdle());
+        EXPECT_EQ(cwdName(), "TOOLS") << "the drawer did not open";
+        EXPECT_EQ(peek(WIN_N), kDrawer + 1);
+    }
+
+    TEST_F(SelectTest, TwoPressesOnAPrgsNameRunIt)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootSelect());
+        poke(kMark, 0);
+        click(nameX(kPlain), nameY(kPlain));
+        click(nameX(kPlain), nameY(kPlain));
+        runFrames(60);
+        EXPECT_EQ(peek(kMark), 0x77) << "the program did not run";
+    }
+
+    // Criterion 3: one at a time, and what clears it.
+    TEST_F(SelectTest, APressOnAnotherIconMovesTheHighlight)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootSelect());
+        for (int k : {kTxt, kHeaded, kDrawer, kPlain, kTxt})
+        {
+            SCOPED_TRACE("slot " + std::to_string(k));
+            ASSERT_NO_FATAL_FAILURE(pressIcon(k));
+            expectSelected(plain_, k);
+        }
+    }
+
+    TEST_F(SelectTest, APressOnTheWindowsEmptyBodyClearsTheSelection)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootSelect());
+        ASSERT_NO_FATAL_FAILURE(expectPressClears(iconX(20), iconY(20)));       // an empty slot's icon
+        ASSERT_NO_FATAL_FAILURE(expectPressClears(nameX(20), nameY(20)));       // and its name row
+        ASSERT_NO_FATAL_FAILURE(expectPressClears(nameX(kTxt), nameY(kTxt, 16))); // the gap under a name
+        ASSERT_NO_FATAL_FAILURE(expectPressClears(nameX(kTxt, 4), iconY(kTxt)));  // beside an icon
+    }
+
+    TEST_F(SelectTest, APressOnTheTitleRowClearsTheSelection)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootSelect());
+        ASSERT_NO_FATAL_FAILURE(expectPressClears(320, kWinCy * 16 + 8));
+    }
+
+    TEST_F(SelectTest, APressOnTheInfoLineClearsTheSelection)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootSelect());
+        ASSERT_NO_FATAL_FAILURE(expectPressClears(40, (kWinCy + 1) * 16 + 8));
+    }
+
+    TEST_F(SelectTest, APressOnTheDesktopAroundTheWindowClearsTheSelection)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootSelect());
+        ASSERT_NO_FATAL_FAILURE(expectPressClears(320, 380));
+        ASSERT_NO_FATAL_FAILURE(expectPressClears(4, 200));
+    }
+
+    // Criterion 4: presses on the menus.
+    TEST_F(SelectTest, PressesOnTheMenusLeaveTheSelection)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootSelect());
+        ASSERT_NO_FATAL_FAILURE(select(kTxt));
+        press(titleX(0), 8);                                // a title: drops its menu
+        ASSERT_NE(peek(MENU_OPEN), 0);
+        EXPECT_TRUE(highlighted(kTxt)) << "after a press on a title";
+        press(titleX(1), 8);                                // another, with one open
+        ASSERT_NE(peek(MENU_OPEN), 0);
+        EXPECT_TRUE(highlighted(kTxt)) << "after a press on another title";
+        press(edit_.left + 16, edit_.top + 8);              // an item (Undo: does nothing)
+        ASSERT_EQ(peek(MENU_OPEN), 0);
+        expectSelected(plain_, kTxt);
+        struct At { const char *what; int x, y; };
+        for (const At &a : {At{"another icon", iconX(kDrawer), iconY(kDrawer)}, At{"the empty body", iconX(20), iconY(20)},
+                            At{"the desktop", 600, 380}})
+        {
+            SCOPED_TRACE(a.what);
+            press(titleX(0), 8);
+            ASSERT_NE(peek(MENU_OPEN), 0);
+            press(a.x, a.y);
+            ASSERT_EQ(peek(MENU_OPEN), 0);
+            expectSelected(plain_, kTxt);
+        }
+    }
+
+    // Criterion 5: a new listing has nothing selected.
+    TEST_F(SelectTest, OpeningADrawerStartsWithNothingSelected)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootSelect());
+        ASSERT_NO_FATAL_FAILURE(select(kDrawer));
+        ASSERT_NO_FATAL_FAILURE(doubleClick(kDrawer));
+        ASSERT_EQ(cwdName(), "TOOLS");
+        expectFreshListing(kDrawer);
+    }
+
+    TEST_F(SelectTest, TheCloseBoxStartsTheRootWithNothingSelected)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootSelect());
+        ASSERT_NO_FATAL_FAILURE(doubleClick(kDrawer));
+        ASSERT_EQ(cwdName(), "TOOLS");
+        ASSERT_NO_FATAL_FAILURE(select(kTxt));
+        ASSERT_NO_FATAL_FAILURE(press(kBoxX, kBoxY));
+        ASSERT_EQ(cwdClus(), 0);
+        EXPECT_TRUE(planes() == plain_) << "the root is not as it was first shown";
+        expectFreshListing(kTxt);
+    }
+
+    TEST_F(SelectTest, TheDesktopComesBackFromASelectedProgramWithNothingSelected)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootSelect());
+        ASSERT_NO_FATAL_FAILURE(select(kPlain));
+        int atEntry = -1;
+        const Run r = launchSlot(kPlain, 0x0800, 0x0805, [&] { atEntry = peek(lbl("SEL_SLOT")); });
+        ASSERT_TRUE(r.entered && r.exited && r.reentered);
+        EXPECT_EQ(atEntry, kPlain) << "the icon was not selected as its program started";
+        expectFreshListing(kPlain);
+    }
+
+    // Criterion 6: a double-click that opens nothing leaves its icon selected, and no more.
+    TEST_F(SelectTest, ADoubleClickOnATxtLeavesItSelected)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootSelect());
+        ASSERT_NO_FATAL_FAILURE(doubleClick(kTxt));
+        ASSERT_NO_FATAL_FAILURE(settle());
+        expectSelected(plain_, kTxt);
+    }
+
+    TEST_F(SelectTest, ARefusedPrgIsLeftSelected)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootWindow({{"LOW.PRG", prg(0x07FF, markBody(true)), ""}}));
+        ASSERT_NO_FATAL_FAILURE(runToIdle());
+        const std::vector<uint8_t> plain = planes();
+        bool loader = false;
+        const uint16_t at = lbl("GUI_LAUNCH");
+        onTick_ = [&] { if (box_.getCpu()->reg.PC == at) loader = true; };
+        ASSERT_NO_FATAL_FAILURE(doubleClick(1));
+        ASSERT_NO_FATAL_FAILURE(settle());
+        onTick_ = nullptr;
+        EXPECT_TRUE(loader) << "the double-click never reached GUI_LAUNCH";
+        EXPECT_EQ(bank(), 2);
+        expectSelected(plain, 1);
+    }
+
+    TEST_F(SelectTest, ADrawerThatCannotBeOpenedIsLeftSelected)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootSelect());
+        const long at = drawerEntry("TOOLS");
+        ASSERT_GE(at, 0);
+        {
+            std::fstream f(image_, std::ios::binary | std::ios::in | std::ios::out);
+            f.seekp(at);
+            f.put(char(0xE5));                  // deleted
+        }
+        bool called = false;
+        const uint16_t chdir = lbl("GUI_CHDIR");
+        onTick_ = [&] { if (box_.getCpu()->reg.PC == chdir) called = true; };
+        ASSERT_NO_FATAL_FAILURE(doubleClick(kDrawer));
+        ASSERT_NO_FATAL_FAILURE(settle());
+        onTick_ = nullptr;
+        EXPECT_TRUE(called) << "the double-click never reached GUI_CHDIR";
+        EXPECT_EQ(cwdClus(), 0);
+        expectSelected(plain_, kDrawer);
+    }
+
+    // Criterion 7: selected before the fill reaches it, a headed file keeps its highlight when
+    // its own icon and name are drawn.
+    TEST_F(SelectTest, AFileSelectedBeforeItsIconIsFilledInKeepsItsHighlight)
+    {
+        constexpr int kFiles = 22;                          // DESK.PRG, 22 files, SYSTEM
+        addHeaded(kFiles, "APP");
+        ASSERT_NO_FATAL_FAILURE(startFill());
+        ASSERT_NO_FATAL_FAILURE(clickMidFill(iconX(kFiles), iconY(kFiles), kFiles));
+        EXPECT_TRUE(highlighted(kFiles)) << "the press did not select at once";
+        ASSERT_NO_FATAL_FAILURE(runTo(lbl("WIN_FILL_STEP")));      // between two files
+        ASSERT_LT(filled_, kFiles) << "the file's turn had come";
+        expectDefault(kFiles, "APP21.PRG");                 // not filled in yet
+        ASSERT_NO_FATAL_FAILURE(runToIdle());
+        onTick_ = nullptr;
+        EXPECT_EQ(filled_, kFiles);
+        expectHeader(kFiles, more_[size_t(kFiles - 1)].data, "APP 21");
+        EXPECT_TRUE(highlighted(kFiles)) << "the fill took the highlight away";
+        for (int k = 0; k < 24; ++k)
+            if (k != kFiles) EXPECT_TRUE(rectIs(slotX(k), slotY(k) + 2, kSlotW, 1, kWinAttr)) << "slot " << k;
+    }
+
+    // Criterion 8: what opens over a selected icon puts it back.
+    TEST_F(SelectTest, EachDropDownOpensAndClosesWithAnIconSelected)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootSelect());
+        ASSERT_NO_FATAL_FAILURE(select(0));
+        const std::vector<uint8_t> before = planes();
+        for (int i = 0; i < bar_.count; ++i)
+        {
+            SCOPED_TRACE("title " + bar_.items[size_t(i)].text);
+            press(titleX(i), 8);
+            ASSERT_NE(peek(MENU_OPEN), 0);
+            EXPECT_FALSE(planes() == before) << "the drop-down drew nothing";
+            press(600, 380);
+            ASSERT_EQ(peek(MENU_OPEN), 0);
+            EXPECT_TRUE(planes() == before) << "the screen after the close";
+        }
+    }
+
+    // DESK's own drop-downs end above the first name row, so one of ten items covers it here.
+    TEST_F(SelectTest, ADropDownOverTheHighlightPutsItBack)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootSelect());
+        ASSERT_NO_FATAL_FAILURE(select(0));
+        const std::vector<uint8_t> before = planes();
+        const Menu m = placed(pokeMenu(std::vector<std::string>(10, "An item")), slotX(0));
+        ASSERT_LE(m.top / 16, slotY(0));
+        ASSERT_GE(m.bottom / 16, slotY(0) + 2) << "the drop-down does not cover the name row";
+        callAX(lbl("GUI_OPEN_MENU"), kTable & 0xFF, kTable >> 8, uint8_t(slotX(0)));
+        ASSERT_EQ(box_.getCpu()->reg.P & 0x01, 0) << "refused";
+        EXPECT_EQ(colour(slotX(0), slotY(0) + 2), kMenuAttr) << "the menu does not cover the highlight";
+        callAX(lbl("GUI_CLOSE_MENU"), 0, 0);
+        ASSERT_EQ(peek(MENU_OPEN), 0);
+        EXPECT_TRUE(planes() == before) << "the screen after the close";
+    }
+
+    TEST_F(SelectTest, TheDialogOverTheHighlightPutsItBack)
+    {
+        constexpr int kUnder = 9;                           // second row, fourth column
+        ASSERT_NO_FATAL_FAILURE(bootWindow(fillers(22)));
+        ASSERT_NO_FATAL_FAILURE(select(kUnder));
+        const std::vector<uint8_t> before = planes();
+        const Layout l = layoutOf(readDialog(readFile(GUI_ROM_PATH), lbl("DEMO_DLG")));
+        const int row = slotY(kUnder) + 2;
+        ASSERT_TRUE(l.cy <= slotY(kUnder) && row < l.cy + l.ch && l.cx <= slotX(kUnder) &&
+                    slotX(kUnder) + kSlotW <= l.cx + l.cw) << "the dialog does not cover the slot";
+        ASSERT_NO_FATAL_FAILURE(openFromMenu());
+        EXPECT_FALSE(highlighted(kUnder)) << "the dialog does not cover the highlight";
+        click(l.btn[1] * 8 + 32, (l.cy + l.ch - 2) * 16 + 8);
+        ASSERT_NO_FATAL_FAILURE(runToIdle());
+        ASSERT_EQ(peek(DLG_OPEN), 0);
+        EXPECT_TRUE(planes() == before) << "the screen after the close";
+    }
+
+    // Criterion 9: whatever the state page held, nothing is selected at the start.
+    TEST_F(SelectTest, WithTheStatePageFullOfFFNothingStartsSelectedAndAPressSelects)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootSelect());
+        startWithStatePage(0xFF);
+    }
+
+    TEST_F(SelectTest, WithTheStatePageFullOfZeroNothingStartsSelectedAndAPressSelects)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootSelect());
+        startWithStatePage(0x00);
+    }
+
+    TEST_F(SelectTest, AfterAProgramThatFilledTheStatePageNothingIsSelectedAndAPressSelects)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootWindow({{"RTS.PRG", prg(0x0800, trashBody(true)), ""}}));
+        bool trashed = false;
+        const Run r = launchSlot(1, 0x0800, 0x0818, nullptr, [&] {
+            trashed = true;
+            for (uint16_t a = 0x0400; a < 0x0800; ++a) trashed = trashed && peek(a) == kTrash;
+        });
+        ASSERT_TRUE(r.entered && r.exited && r.reentered);
+        ASSERT_TRUE(trashed) << "the program did not overwrite all of $0400-$07FF";
+        runFrames(3);
+        expectFreshListing(1);
+    }
+
+    // Criterion 16 (ruling 193): DESK's start-up, $B000 to GUI_IDLE, runs none of the
+    // selection's routines. A press then does, so the watch can see them.
+    TEST_F(SelectTest, StartUpRunsNoneOfTheSelectionsRoutines)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootSelect());
+        ASSERT_NO_FATAL_FAILURE(select(kTxt));
+        std::map<uint16_t, std::string> routines;
+        for (const char *n : {"SEL_ROW_RC", "SEL_NAME_HIT", "SEL_CLEAR", "SEL_SELECT", "SEL_PAINT"}) routines[lbl(n)] = n;
+        ASSERT_EQ(routines.size(), 5u);
+        std::set<std::string> ran;
+        const auto watch = [&] {
+            const auto it = routines.find(box_.getCpu()->reg.PC);
+            if (it != routines.end()) ran.insert(it->second);
+        };
+        ASSERT_NO_FATAL_FAILURE(restartWatching(watch));
+        EXPECT_TRUE(ran.empty()) << "start-up reached " << *ran.begin();
+        ran.clear();
+        onTick_ = watch;
+        ASSERT_NO_FATAL_FAILURE(pressIcon(kTxt));
+        onTick_ = nullptr;
+        EXPECT_EQ(ran.size(), 5u) << "the watch did not see every routine on a press";
     }
 
     // ---- the toolkit opened by a program ----------------------------------------------
