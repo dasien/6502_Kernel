@@ -202,9 +202,17 @@ menu state, held there by `.assert`s of their own:
 | `$0482-$0483` | `BAR_TBL` | 2 | the bar's horizontal menu table (DESK's is `MENU_TAB`) |
 | `$0488` | `RUN_QUIT` | 1 | non-zero makes `GUI_RUN` return: `GUI_END_RUN` sets it, `GUI_RUN` clears it on entry |
 | `$0489` | `SEL_SLOT` | 1 | the selected icon's slot, `$FF` none (question 5, "The selection") |
+| `$048A` | `FLD_ON` | 1 | non-zero: the open dialog has a text field. Every dialog's open writes it |
+| `$0500-$0501` | `FLD_BUF` | 2 | the text field's buffer (question 3, "Dialogs"). These and the rest of the block are written only by a dialog with a field |
+| `$0502` | `FLD_LEN` | 1 | the characters in it, 0 to 12 |
+| `$0503-$0504` | `FLD_CX`, `FLD_CY` | 2 | the field's first cell: column and row |
+| `$0505-$0506` | `FLD_PEN` | 2 | the caret's pixel column |
+| `$0507` | `FLD_ESC` | 1 | how far into an `ESC [` key sequence the keys are |
+| `$0508` | `FLD_I` | 1 | the drawing loop's character |
 
 The bar's rectangle is not recorded: it is always cell row 0, all 80 cells. `$0484-$0486` hold the decorate pass's
-counters and `$0487` (`DEC_REC`) the next record it looks at (question 5). Free in the whole page: `$048A-$048F` and `$0500-$05FF`, 262 bytes.
+counters and `$0487` (`DEC_REC`) the next record it looks at (question 5). Free in the whole page: `$048B-$048F` and `$0509-$05FF`, 252 bytes
+(`$05FF` stays free: the tests use it as a launched program's mark).
 
 Two consequences. A **STOP** key press maps the monitor over the window, and `Q` returns to
 the DOS prompt, not the desktop: the GUI is dropped, and that is acceptable for a debugger
@@ -777,20 +785,32 @@ byte. Every part has a fixed size, so a C program can write a table as structs.
 | `DB_OK` | 1 | 0 (not read) | an OK button |
 | `DB_CANCEL` | 2 | 0 (not read) | a Cancel button |
 | `DBTXTSTR` | 11 | string address | a line of text; the lines go down in table order |
+| `DB_GETSTRING` | 13 | address of a 13-byte buffer in RAM | a text field for a file name, one to a table. 13 is GEOS's `DBGETSTRING`; the word's meaning is MFC's |
 | `DB_TITLE` | `$20` | string address | the title, on the top row |
 
 A button does not run a routine: the dialog returns which button was clicked (`GUI_DIALOG`: `DLG_R_OK` or
 `DLG_R_CANCEL` in A, carry clear). Return stands for OK, or for Cancel when there is no OK button.
 `GUI_DLG_OPEN` sizes and places the dialog:
 
-- *Size from content.* The title row, a blank row, one row per text line, a blank row, the button row
-  and a blank row: 5 rows and one for each text line. The title's row and the blank one under it are there
-  with no `DB_TITLE` too. As wide as the widest of the title, the text lines and the button row, plus two
-  cells each side, rounded up to whole cells. The title and the text start two cells in, left aligned.
+- *Size from content.* The title row, a blank row, one row per text line or field, a blank row, the button row
+  and a blank row: 5 rows and one for each text line and field. The title's row and the blank one under it are there
+  with no `DB_TITLE` too. As wide as the widest of the title, the text lines, the field (14 cells) and the button
+  row, plus two cells each side, rounded up to whole cells. The title, the text and the field start two cells in, left
+  aligned.
 - *Buttons* go in one row, in table order, each `DLG_BUTTON_W` (8) cells and `DLG_BUTTON_GAP` (2) cells
   apart, because two adjacent buttons in the same colours would look like one. The group is centred in the
   dialog, rounded down to a cell. There is one button of each kind: a repeated `DB_OK` or `DB_CANCEL` adds
   nothing.
+- *The text field* (`DB_GETSTRING`, bd_6502kern-kd4) takes its row in table order, as a line of text does, and is 14
+  cells wide: an outline drawn in pixels, in the dialog's own colours, so it adds no colour write. The buffer holds up to
+  12 characters (an 8.3 name with its dot) and a NUL. Its text at the open is the field's **initial text** (ruling
+  190), shown as it is; a buffer with no NUL in its 13 bytes is cut to its first 12 characters. The buffer is
+  kept up to date as keys are typed, always with its NUL, so after the close, by any button, it holds the text as typed.
+  Editing is at the end only: a character is added, or Backspace (`$08` or `$7F`) takes the last one off. It takes
+  letters (made capitals, as the DOS stores them), digits, the dot and ``! # $ % & ' ( ) - @ ^ _ ` { } ~``, which are the
+  characters a DOS name may hold. Any other key does nothing, a lone ESC included. An arrow key arrives as `ESC [`
+  and a letter, and is skipped whole. The field does not check that the text is a valid name: the command that asked does.
+  The caret stands just after the last character ("Processes and timers" has its blink).
 - *Position.* `DEF_DB_POS` centres it on the screen, rounded down to the cell grid. `SET_DB_POS` puts its
   top-left cell at the column and row given. One that would pass column 79 or row 24 moves left or up until
   it ends there.
@@ -798,15 +818,15 @@ A button does not run a routine: the dialog returns which button was clicked (`G
   41 to 60 and 9 at 61 to 80 (`DLG_ROWS_40`, `DLG_ROWS_60`, `DLG_ROWS_80`): the sizes whose colour writes fit
   the blanking lines ("The largest dialog whose colour writes fit the blanking lines", under the slice 0
   measurements). 17 rows never touch more than 7 bands, so these also keep a dialog to the 7 spare font sets.
-  At least one button, no command byte but the four above, and the `0` within the table's first 256 bytes,
+  At least one button, at most one text field, no command byte but the five above, and the `0` within the table's first 256 bytes,
   as far as its 8-bit offset reads. Over any of them, or with a dialog already open, it is refused the same
   way as a menu: carry set and a reason code in A, with no byte of the state page, font set or cell changed.
   Since the toolkit computes the size, it checks the size it computed, so a program finds out from the
   refusal rather than from a corrupted screen.
 
 Each refusal has its own code here too (ruling 157), named in `gui.asm`. `GUI_DLG_OPEN` and `GUI_DIALOG`
-both return them. A table with more than one fault gets the first of: already open; the first bad command
-or the missing end; no button; too wide; too tall.
+both return them. A table with more than one fault gets the first of: already open; the first bad command,
+second field or missing end, in table order; no button; too wide; too tall.
 
 | Name | C name (`mfcgui.h`) | Value | Meaning |
 |---|---|---|---|
@@ -816,8 +836,9 @@ or the missing end; no button; too wide; too tall.
 | `DLG_E_NOEND` | `GUI_E_NOEND` | `$23` | no end byte: no `0` within the table's first 256 bytes |
 | `DLG_E_WIDE` | `GUI_E_WIDE` | `$24` | wider than 80 columns |
 | `DLG_E_OPEN` | `GUI_E_OPEN` | `$25` | a dialog is already open |
+| `DLG_E_FIELDS` | `GUI_E_FIELDS` | `$26` | more than one text field |
 
-Later controls (a text field, a list, a user routine) join as more commands that take part in the same
+Later controls (a list, a user routine) join as more commands that take part in the same
 row layout. None of them carries coordinates.
 
 **What changes in DESK.** The first five slices followed the GEOS format, with geometry in the tables.
@@ -957,15 +978,24 @@ the interrupt and the main loop cannot lose each other's marks.
 - A routine may use what a click's routine may, but it can run while a menu or a dialog is open, so it must leave
   their state alone.
 
-*The clock* (`GUI_CLOCK`) is DESK's one process, every 30 frames. It latches the RTC and, if the hour or the minute
+*The clock* (`GUI_CLOCK`) is DESK's first process, every 30 frames. It latches the RTC and, if the hour or the minute
 is not the one shown, clears cells 74-79 of row 0 and draws `HH:MM`, 24-hour, in the bar's colours. A drop-down starts
 at row 1 and DESK's dialog is centred, so neither covers it. A dialog that touched rows 0-2 would be a problem: a
 minute that changed under it would be drawn in the band's spare copy, and be lost at the close until the next one.
 DESK has no such dialog.
 
-*Whose they are.* The clock and the table are DESK's only (ruling 182). `GUI_OPEN` leaves every process frozen, so a
-program's display has no clock and no running process, and the entry table has no slot for them. Sleep and delays are
-not built. The blinking caret is slice 8's, in its text field (question 7).
+*The caret* (`GUI_CARET`, bd_6502kern-kd4) is the second, of a dialog's text field: every 30 frames it flips the caret's
+12 pixels, so the caret is shown for 30 frames and hidden for 30. It runs only while a dialog with a field is open. Its interval
+in `DESK_PROCS` is 0, so `GUI_PROC_INIT` leaves it frozen and not pending, and start-up neither counts nor runs it (ruling
+193). The open draws the field with its caret shown, sets the interval and the count and clears the `PROC_FROZEN` bit
+(`FLD_START`); the close sets the bit again before it puts the screen back (`FLD_CLOSE`). A key that changes the text
+redraws the field with the caret shown and starts the 30 frames again. The process draws through `GUI_MAP`, which while the
+dialog is open gives the spare sets that show, so the close throws its pixels away with the rest of the dialog.
+
+*Whose they are.* The clock, the caret's blink and the table are DESK's only (ruling 182). `GUI_OPEN` leaves every process
+frozen and clears `PROC_TBL`'s high byte, and `FLD_START` starts the caret only when `PROC_TBL` is `DESK_PROCS`. So a
+program's display has no clock and no running process, and in a program's dialog the field's caret is shown but does not
+blink. The entry table has no slot for processes. Sleep and delays are not built.
 
 ### Desktop and file manager
 
@@ -1001,7 +1031,7 @@ fit.
 **State page budget** (`$0400-$07FF`, 1,024 bytes, **estimate**): pointer and flags 24, menu stack and
 records 64, window records 8 x 16 = 128, band-to-set table 16, directory page of 24 entries x 16 bytes =
 384, dirty rectangles 32, process table 13 and the clock 2 (as built, for 4 processes; "Processes and
-timers"), the font-set copy buffer 128. What was built also keeps the open dialog's state here, and leaves 263
+timers"), the font-set copy buffer 128. What was built also keeps the open dialog's state here, and leaves 252
 bytes free (question 1's state page table). The blit ramp (240 bytes) is in the module's ROM.
 
 ## Question 4: Kernel ABI
@@ -1333,7 +1363,7 @@ C name in `programs/common/mfcgui.h` differs from `mfc.inc`.
 | `$B000` | `GUI_DESKTOP` | none | The desktop itself, as `DESK.PRG` starts it. It does not return |
 | `$B003` | `GUI_OPEN` | none | Carry clear: the plain desktop shows (no menu bar, window or icons), with the pointer on it and the nine bands running. Carry set: `SYSTEM/DESK.FNT` is missing or not a font, and the text screen, the bands and the font sets are as they were |
 | `$B006` | `GUI_CLOSE` | none | The raster interrupt off, the pointer hidden and the mouse released, CP437 in every font set, and the text screen cleared in the default colours with the cursor home |
-| `$B009` | `GUI_DIALOG` | A/X = the address (low/high) of a dialog table (question 3, "Dialogs") in RAM | Carry clear: A = `DLG_R_OK` or `DLG_R_CANCEL`, the button clicked. Return is OK, or Cancel in a dialog with no OK button. Carry set: A = the reason it was refused (`DLG_E_*`), with nothing changed |
+| `$B009` | `GUI_DIALOG` | A/X = the address (low/high) of a dialog table (question 3, "Dialogs") in RAM | Carry clear: A = `DLG_R_OK` or `DLG_R_CANCEL`, the button clicked. Return is OK, or Cancel in a dialog with no OK button. A text field's buffer holds the text as typed; its caret does not blink in a program's dialog. Carry set: A = the reason it was refused (`DLG_E_*`), with nothing changed |
 | `$B00C` | `GUI_SHOW_BAR` | A/X = the address (low/high) of a menu bar table (question 3, "Menus") in RAM | Carry clear, A = 0: the bar is drawn and coloured on row 0. Carry set: A = the reason it was refused (`MENU_E_*`), with nothing changed |
 | `$B00F` | `GUI_RUN` | none | The event loop, the desktop's own: a press drops a title's menu or runs an item's routine, with the menu closed first. It returns once a routine has called `GUI_END_RUN` |
 | `$B012` | `GUI_END_RUN` | none | `GUI_RUN` returns when the routine calling this returns |
@@ -1643,7 +1673,9 @@ table's set-up and the interrupt's look at it, and measures 1,974,401 to 1,975,5
 test also fails over 494.00 ms (ruling 182). That left 410 cycles. Since bd_6502kern-4o3 (the blit ramp is a ROM
 table) it measures 1,969,121 to 1,970,317 cycles = 492.28 to 492.58 ms. Since bd_6502kern-vj4 (the selection) it
 measures 1,969,539 to 1,970,735 cycles = 492.38 to 492.68 ms, which leaves 5,265 cycles under 494.00 ms: 6 of the 418
-more are the selection byte's store, and the rest is the code after it moving. Code that only moves the drawing loops
+more are the selection byte's store, and the rest is the code after it moving. Since bd_6502kern-kd4 (the text field,
+none of which runs at start-up) it measures 1,968,629 to 1,969,819 cycles = 492.16 to 492.45 ms, which leaves 6,181
+cycles: the 916 fewer come only from code moving. Code that only moves the drawing loops
 across page boundaries can cost about that headroom. The clock's first drawing
 comes after the test's end point.
 
@@ -1700,8 +1732,8 @@ bd_6502kern-e6r before the ramp moved to ROM. Unpadded it was 1,975,590.
 | 128 bytes | 1,970,764 (-4,826) | 1,974,798 (-792) |
 
 In these six builds start-up rose by at most 24 cycles and fell by as much as 5,583. That is what these shifts did, not
-a bound: a build that falls by 5,583 shows the placement can be worth that much, and the 5,265 cycles of headroom left
-now are less than that.
+a bound: a build that falls by 5,583 shows the placement can be worth that much, and the 6,181 cycles of headroom left
+now are little more than that.
 
 **The largest dialog whose colour writes fit the blanking lines.** The open writes the dialog's colours just after
 it switches the bands, and the close restores them just after it switches back; both start at line 400 and must end

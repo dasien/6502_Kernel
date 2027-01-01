@@ -230,7 +230,7 @@ if(TARGET gui_desk_tests AND CL65_FOUND)
     set(_hdr ${_dir}/hello_hdr.o)
     mfc_cc65_object(${_hdr} SOURCE ${CMAKE_SOURCE_DIR}/programs/hello/hello_hdr.s)
     set(_prgs "")
-    foreach(_name menutest heaptest)
+    foreach(_name menutest heaptest fieldtest)
         set(_obj ${_dir}/${_name}.o)
         mfc_cc65_object(${_obj} SOURCE ${CMAKE_SOURCE_DIR}/tests/programs/${_name}.c
                         INCLUDE ${CMAKE_SOURCE_DIR}/programs/common)

@@ -125,24 +125,31 @@ MENU_E_ORIENT    = $14          ; a bar that is not HORIZONTAL, a drop-down that
 ;   DB_OK       1   0: an OK button (the word is not read)
 ;   DB_CANCEL   2   0: a Cancel button, drawn the same (the word is not read)
 ;   DBTXTSTR    11  string: a line of proportional text, on the next text row
+;   DB_GETSTRING 13 buffer: a text field for a file name, on the next text row ("The text
+;                   field", below; GEOS spells it DBGETSTRING). The word is the address of
+;                   FLD_MAX + 1 bytes of RAM, the text and its NUL: what is there at the open
+;                   is the field's initial text, and what is there after the close is what
+;                   was typed.
 ;   DB_TITLE    $20 string: the title, in the dialog's top cell row, which takes colours of
 ;                   its own. GEOS has no title command, so $20 is MFC's own, clear of
 ;                   const.inc's numbers (OK 1 ... DB_USR_ROUT 19)
-; The layout, in cell rows: the title's, a blank one, one for each DBTXTSTR in table order, a
-; blank one, the buttons', a blank one (the first two are there with no title too). The width
-; is the widest of the title, the text lines and the button row, plus DLG_MARGIN cells each
-; side, rounded up to whole cells. Title and text start DLG_MARGIN cells in. The buttons are
+; The layout, in cell rows: the title's, a blank one, one for each DBTXTSTR and DB_GETSTRING in
+; table order, a blank one, the buttons', a blank one (the first two are there with no title
+; too). The width is the widest of the title, the text lines, the field (FLD_CELLS) and the
+; button row, plus DLG_MARGIN cells each side, rounded up to whole cells. Title, text and field
+; start DLG_MARGIN cells in. The buttons are
 ; DLG_BUTTON_W cells each, DLG_BUTTON_GAP apart, in table order, the group centred (rounded
 ; down to a cell). There is one button of each kind: a repeated DB_OK or DB_CANCEL adds
 ; nothing. A repeated title draws over the first.
 ; The limits: 80 columns, and by width the rows of DLG_ROWS_40 / _60 / _80 (the largest whose
-; colours fit the blanking lines); at least one button; no other command byte; the 0 within
+; colours fit the blanking lines); at least one button; one field; no other command byte; the 0 within
 ; the table's first 256 bytes, which is as far as the 8-bit offset reads.
 SET_DB_POS       = $00          ; form byte (const.inc): the position is the table's
 DEF_DB_POS       = $80          ;   centred
 DB_OK            = 1            ; GEOS const.inc: OK = 1
 DB_CANCEL        = 2            ; GEOS const.inc: CANCEL = 2
 DBTXTSTR         = 11           ; GEOS const.inc: DBTXTSTR = 11
+DB_GETSTRING     = 13           ; GEOS const.inc: DBGETSTRING = 13
 DB_TITLE         = $20          ; MFC's own (GEOS has none)
 DLG_HDR          = 3            ; header bytes: form, column, row
 DLG_CMD_SIZE     = 3            ; bytes a command: the command, a word
@@ -168,8 +175,17 @@ DLG_E_COMMAND    = $22          ; an unknown command byte
 DLG_E_NOEND      = $23          ; no 0 byte within the 8-bit table offset
 DLG_E_WIDE       = $24          ; wider than 80 columns
 DLG_E_OPEN       = $25          ; a dialog is already open
+DLG_E_FIELDS     = $26          ; more than one DB_GETSTRING
 DLG_MAX_BANDS    = 7            ; there are seven spare sets
 SPARE_FIRST      = 9            ; the spare font sets are 9-15 (sets 0-8 hold the plane)
+FLD_CELLS        = 14           ; a text field's width in cells: 12 of the font's widest glyphs
+                                ;   (9 pixels), the caret and the outline fit in 112 pixels
+FLD_MAX          = 12           ; the most characters: an 8.3 name with its dot
+CARET_FRAMES     = 30           ; the caret is shown, then hidden, for this long
+CARET_TOP        = 2            ; its first pixel row in the field's cell row,
+CARET_ROWS       = 12           ;   and how many it has
+CARET_PROC       = 1            ; its entry in DESK_PROCS
+CARET_BIT        = 1 << CARET_PROC
 
 ; ---- the directory window (slice 4; see "The directory window" below) ----
 WIN_DEF_CX       = 2            ; DESK's window: cells 2-77 by rows 2-21, below the bar
@@ -271,9 +287,10 @@ DCK_FIRST        = MAP_Y+1      ;    the left one: 0 OK, 1 Cancel
 DCK_CX           = MAP_SET      ;    the dialog's rectangle in cells
 DCK_CY           = MAP_GLYPH
 DCK_CW           = MAP_ROW
-DCK_CH           = MAP_BIT      ;    (while the table is read: its text lines)
+DCK_CH           = MAP_BIT      ;    (while the table is read: its text rows)
 DCK_CMD          = MAP_FONT     ;    offset of the command being read
 DCK_GROUP        = MAP_FONT+1   ;    the button row's width in cells
+DCK_FLD          = MAP_TMP      ;    non-zero: the table has a text field
 
 ; ---- state page $0400-$07FF ----
 BAND_SET         = $0400        ; 16 B: font set of each band, indexed by band (9 used)
@@ -364,6 +381,7 @@ DEC_W            = $0486        ; their width in pixels
 DEC_REC          = $0487        ; the next record WIN_FILL_STEP looks at; WIN_N or more: all done
 RUN_QUIT         = $0488        ; non-zero: GUI_RUN returns (GUI_END_RUN sets it, GUI_RUN clears it)
 SEL_SLOT         = $0489        ; the selected icon's slot, $FF none (GUI_WIN_CLICK)
+FLD_ON           = $048A        ; non-zero: the open dialog has a text field (every open writes it)
 ; The open dialog, $0490-$04CF (GUI_DLG_OPEN and GUI_DLG_CLOSE; see "Dialogs" below).
 DLG_FIRST        = $0490        ; (the first byte of the block, for the asserts)
 DLG_TBL          = $0490        ; 2  the open dialog's table
@@ -418,14 +436,24 @@ WIN_STR          = $04E6        ; 16 B: a label, or the count line, NUL-terminat
 WIN_W            = $04F6        ; 2  the label's width in pixels
 WIN_LAST         = $04F7        ; (the last byte of the block)
 PAT_BUF          = $04F8        ; 8 B: GUI_PAINT_DESKTOP's copy of the current pattern
+; The open dialog's text field ("The text field" below): written only by a dialog that has one.
+FLD_FIRST        = $0500        ; (the first byte of the block, for the asserts)
+FLD_BUF          = $0500        ; 2  the caller's buffer
+FLD_LEN          = $0502        ; the characters in it, 0 to FLD_MAX
+FLD_CX           = $0503        ; the field's first cell: column
+FLD_CY           = $0504        ;   and row
+FLD_PEN          = $0505        ; 2  the caret's pixel column, just after the last character
+FLD_ESC          = $0507        ; keys: 0 none, 1 after an ESC, 2 inside an ESC [ sequence
+FLD_I            = $0508        ; FLD_DRAW: the character being drawn
+FLD_LAST         = $0508        ; (the last byte of the block)
 WIN_REC          = $0680        ; 384 B: the listing, 24 records of 16 bytes (Question 5)
 WIN_MAX          = 24
 WIN_RECSZ        = 16
 
-; Free: $048A-$048F and $0500-$05FF, 262 bytes.
+; Free: $048B-$048F and $0509-$05FF, 252 bytes.
 ; Nothing new overlaps what was there, and the build fails if it does. The state page runs BAND_SET ($0400) ...
 ; BAR_X ($0472-$0481), the bar's table ($0482-$0483), then the dialog block, the window's,
-; the free page at $0500, and the copy buffer; zero page
+; the text field's at $0500 and the free bytes after it, and the copy buffer; zero page
 ; is unchanged ($45-$5A: the dialog reads its table through MENU_PTR and draws through
 ; MAP_* and TXT_PTR, and never runs with a menu table in hand -- the menu closes before
 ; an item's routine runs). An open drop-down keeps what it covers through the dialog
@@ -436,6 +464,9 @@ WIN_RECSZ        = 16
 .assert DEC_REC > DEC_W && DEC_REC < DLG_FIRST, error, "the decorate pass's record number overlaps"
 .assert RUN_QUIT > DEC_W && RUN_QUIT <> DEC_REC && RUN_QUIT < DLG_FIRST, error, "the quit flag overlaps"
 .assert SEL_SLOT > DEC_W && SEL_SLOT > DEC_REC && SEL_SLOT > RUN_QUIT && SEL_SLOT < DLG_FIRST, error, "the selected slot overlaps"
+.assert FLD_ON > SEL_SLOT && FLD_ON < DLG_FIRST, error, "the text field's flag overlaps"
+.assert FLD_FIRST > PAT_BUF + 7 && FLD_BUF = FLD_FIRST && FLD_BUF + 2 = FLD_LEN && FLD_LEN + 1 = FLD_CX && FLD_CX + 1 = FLD_CY && FLD_CY + 1 = FLD_PEN && FLD_PEN + 2 = FLD_ESC && FLD_ESC + 1 = FLD_I && FLD_I = FLD_LAST, error, "the text field's block is mis-sized or overlaps PAT_BUF"
+.assert FLD_LAST < $05FF && FLD_LAST < DLG_BUF, error, "the text field's state overlaps the tests' mark at $05FF or the copy buffer"
 .assert HDR_CODE <= DLG_BUF_SIZE, error, "a GUI header does not fit the buffer WIN_HEADER reads it into"
 .assert BAR_X + MENU_MAX_TITLES + 1 = BAR_TBL, error, "the title limit's end sentinel is not BAR_X's last byte"
 .assert MENU_MAX_ITEMS / 3 + 1 <= DLG_MAX_BANDS, error, "a full drop-down touches more bands than there are spare sets"
@@ -574,6 +605,7 @@ GUI_OPEN:
         STZ BAR_N               ; no bar, no icons and no close box for GUI_ON_CLICK to
         STZ WIN_N               ;   find: the state page may hold anything
         STZ WIN_FLAGS
+        STZ PROC_TBL+1          ; nor the desktop's processes for a dialog's caret to join
         JSR GUI_PAINT_DESKTOP
         JSR GUI_PRESENT
         JSR GUI_POINTER         ; before the handler, as in GUI_INIT
@@ -2165,7 +2197,7 @@ GUI_DEMO_DIALOG:
 ; clicked (or Return: OK, or Cancel in a dialog with no OK button) and close it. Entry
 ; table slot $B009. Returns A = DLG_R_OK or DLG_R_CANCEL, carry clear; a refused dialog
 ; returns A = its DLG_E_* at once, carry set, no loop. Clobbers X, Y. ESC does
-; nothing (no key but Return acts). Its own loop in GUI_IDLE's shape, with VEC_MOUSE and VEC_MAIN swapped
+; nothing (no key but Return acts, but for a text field's). Its own loop in GUI_IDLE's shape, with VEC_MOUSE and VEC_MAIN swapped
 ; for its life: a press anywhere but OK or Cancel does nothing, other keys are drained,
 ; nothing runs per pass but the processes. Run from an item's routine, so the menu is already closed.
 ; ----------------------------------------------------------------
@@ -2198,9 +2230,13 @@ GUI_DLG_IDLE:
         JSR GUI_CALL_MOUSE
 @keys:  JSR K_GET_KEYSTROKE
         BCC @main
-        CMP #$0D                ; Return: the default button. Every other key
-        BNE @keys               ;   (ESC included) is drained and does nothing
-        LDA #DLG_R_OK
+        CMP #$0D                ; Return: the default button
+        BEQ @cr
+        LDX FLD_ON              ; every other key is the text field's, or with no field
+        BEQ @keys               ;   is drained and does nothing
+        JSR FLD_KEY
+        BRA @keys
+@cr:    LDA #DLG_R_OK
         LDX DLG_BTNH
         BNE @ret
         LDA #DLG_R_CANCEL       ; no OK button: Cancel is the only one there is
@@ -2420,7 +2456,8 @@ DLG_CHECK:
         STZ DCK_W
         STZ DCK_W+1
         STZ DCK_BTNS
-        STZ DCK_CH              ; counts the text lines
+        STZ DCK_CH              ; counts the text rows: the lines and the field
+        STZ DCK_FLD
         LDY #DLG_HDR
 @cmd:   LDA (MENU_PTR),Y
         BEQ @end
@@ -2437,9 +2474,22 @@ DLG_CHECK:
         BEQ @str
         CMP #DBTXTSTR
         BEQ @line
+        CMP #DB_GETSTRING
+        BEQ @field
         LDA #DLG_E_COMMAND
         SEC
         RTS
+@two:   LDA #DLG_E_FIELDS
+        SEC
+        RTS
+@field: LDA DCK_FLD
+        BNE @two
+        INC DCK_FLD
+        INC DCK_CH
+        LDA #FLD_CELLS * 8
+        STA STR_W
+        STZ STR_W+1
+        BRA @widest
 @noend: LDA #DLG_E_NOEND
         SEC
         RTS
@@ -2454,6 +2504,7 @@ DLG_CHECK:
 @str:   INY
         JSR MENU_TEXT           ; TXT_PTR = the command's word
         JSR GUI_STR_WIDTH
+@widest:
         LDA DCK_W               ; the widest so far?
         CMP STR_W
         LDA DCK_W+1
@@ -2565,6 +2616,7 @@ DLG_CHECK:
 GUI_DLG_CLOSE:
         LDA DLG_OPEN
         BEQ @out
+        JSR FLD_CLOSE           ; (before the wait: what follows it is timed)
         JSR DLG_WAIT_BLANK
         PHP
         SEI
@@ -2981,6 +3033,7 @@ DLG_FILL_COLOURS:
 ; DLG_CX..DLG_CH and DLG_BTNX/Y are set, and DLG_CHECK has passed every command byte.
 ; ----------------------------------------------------------------
 DLG_COMMANDS:
+        STZ FLD_ON              ; no field yet
         LDA #DLG_HDR
         STA DLG_CMD
         LDA DLG_CY              ; the first text line: under the title row and a blank one
@@ -2998,6 +3051,8 @@ DLG_COMMANDS:
         BEQ @btn
         CMP #DB_TITLE
         BEQ @title
+        CMP #DB_GETSTRING
+        BEQ @field
         LDX DLG_ROW             ; DBTXTSTR: the next text row
         INC DLG_ROW
         BRA @str
@@ -3012,12 +3067,14 @@ DLG_COMMANDS:
         INY
         JSR MENU_TEXT           ; TXT_PTR = the command's word
 @draw:  JSR GUI_TEXT
-        LDA DLG_CMD
+@done:  LDA DLG_CMD
         CLC
         ADC #DLG_CMD_SIZE
         STA DLG_CMD
         BRA @cmd
 @end:   RTS
+@field: JSR FLD_OPEN
+        BRA @done
 @btn:   STX DLG_N               ; (no fill is running: DLG_N is free here)
         LDY DLG_BTNX,X
         LDA DLG_BTNY,X
@@ -4124,11 +4181,17 @@ CLK_INIT:
         LDX #>DESK_PROCS
         JMP GUI_PROC_INIT
 
-; The desktop's processes: the clock looks at the time twice a second.
+; The desktop's processes: the clock looks at the time twice a second, and the caret of a
+; dialog's text field. The caret's interval is 0 here, so GUI_PROC_INIT leaves it frozen and
+; start-up never counts it: FLD_START gives it CARET_FRAMES as a field opens, and FLD_CLOSE
+; freezes it again.
 DESK_PROCS:
         .word   GUI_CLOCK
         .byte   30
-        .res    (PROC_MAX - 1) * PROC_ENTRY, 0
+        .word   GUI_CARET
+        .byte   0
+        .res    (PROC_MAX - 2) * PROC_ENTRY, 0
+.assert CARET_PROC = 1, error, "the caret is not DESK_PROCS' second entry"
 .assert * - DESK_PROCS = PROC_MAX * PROC_ENTRY, error, "DESK_PROCS is not a whole table"
 
 ; A process's bit in PROC_DUE, PROC_FROZEN and PROC_PEND.
@@ -4201,6 +4264,270 @@ SEL_PAINT:
         JSR SEL_ROW_RC
         PLA
         JMP GUI_RECT_COLOURS
+
+; ----------------------------------------------------------------
+; The text field (DB_GETSTRING): one row of a dialog, FLD_CELLS wide, that a file name is typed
+; in. The text lives in the caller's buffer, NUL-terminated at every moment the caller can see
+; it; FLD_LEN is its length. Editing is at the end only: a character is added, or Backspace
+; takes the last off. The outline, the text and the caret are pixels in the dialog's own
+; colours, so the field adds no colour write to the blanking lines'.
+;
+; The open draws through GUI_MAP into the bands' copies, as the rest of the dialog; after it,
+; BAND_SET names the copies, so the same code draws on what shows, and the close throws it all
+; away. Everything here runs from the main line, the caret's process included. None of it runs
+; at start-up, or for a dialog with no field (but FLD_CLOSE's look at FLD_ON).
+; ----------------------------------------------------------------
+
+; FLD_OPEN - DLG_COMMANDS' field: take the command at DLG_CMD's buffer and the next text row,
+; draw the field with the buffer's text, and start the caret. A buffer with no NUL in its
+; first FLD_MAX + 1 bytes is cut to FLD_MAX characters, here, with a NUL.
+FLD_OPEN:
+        LDA #1
+        STA FLD_ON
+        STZ FLD_ESC
+        LDA DLG_CX
+        CLC
+        ADC #DLG_MARGIN
+        STA FLD_CX
+        LDA DLG_ROW
+        STA FLD_CY
+        INC DLG_ROW
+        LDY DLG_CMD
+        INY
+        JSR MENU_TEXT           ; TXT_PTR = the command's word
+        LDA TXT_PTR
+        STA FLD_BUF
+        LDA TXT_PTR+1
+        STA FLD_BUF+1
+        LDY #0
+@len:   LDA (TXT_PTR),Y
+        BEQ @got
+        INY
+        CPY #FLD_MAX
+        BNE @len
+        LDA #0
+        STA (TXT_PTR),Y
+@got:   STY FLD_LEN
+        JSR FLD_DRAW
+        ; falls through
+
+; FLD_START - let the caret's process go. Only under the desktop's own table: a program's
+; display has no processes (GUI_OPEN clears PROC_TBL), and there the caret stands still.
+FLD_START:
+        LDA PROC_TBL
+        CMP #<DESK_PROCS
+        BNE @r
+        LDA PROC_TBL+1
+        CMP #>DESK_PROCS
+        BNE @r
+        LDA #CARET_FRAMES
+        STA PROC_IVAL + CARET_PROC
+        JSR FLD_RESTART
+        LDA #CARET_BIT
+        TRB PROC_FROZEN
+@r:     RTS
+
+; FLD_RESTART - the caret was just drawn: a whole interval until it changes. (The count first:
+; the interrupt cannot then mark it due again after the TRB.)
+FLD_RESTART:
+        LDA #CARET_FRAMES
+        STA PROC_COUNT + CARET_PROC
+        LDA #CARET_BIT
+        TRB PROC_DUE
+        RTS
+
+; FLD_CLOSE - freeze the caret's process, if the dialog being closed has a field.
+FLD_CLOSE:
+        LDA FLD_ON
+        BEQ @r
+        LDA #CARET_BIT
+        TSB PROC_FROZEN         ; (first: the interrupt then marks it no more)
+        TRB PROC_DUE
+@r:     RTS
+
+; FLD_KEY - the key A, typed with a field open (any but Return). An arrow, Home, End or a page
+; key arrives as ESC [, perhaps digits, and a last byte of $40 or more that may be a letter or
+; a tilde: all of it is skipped, so it types nothing. An ESC followed by anything but [ was a
+; lone one and does nothing. A key read after the one that ended the dialog is not for it.
+FLD_KEY:
+        LDX DLG_DONE
+        BNE @r
+        CMP #$1B
+        BEQ @esc
+        LDX FLD_ESC
+        BEQ @plain
+        DEX
+        BNE @seq
+        STZ FLD_ESC
+        CMP #'['
+        BNE @plain              ; the ESC was a lone one
+        LDA #2
+        STA FLD_ESC
+@r:     RTS
+@esc:   LDA #1
+        STA FLD_ESC
+        RTS
+@seq:   CMP #$40
+        BCS @last
+        CMP #$20
+        BCS @r                  ; a digit or a semicolon: more to come
+        STZ FLD_ESC             ; a control key: there was no sequence
+        BRA @plain
+@last:  STZ FLD_ESC
+        RTS
+@plain: CMP #$08                ; Backspace, either way it arrives
+        BEQ @back
+        CMP #$7F
+        BEQ @back
+        BCS @r
+        CMP #'a'
+        BCC @fold
+        CMP #'z' + 1
+        BCS @fold
+        SBC #$20 - 1            ; (carry clear) a capital, as the DOS stores it
+@fold:  CMP #$21
+        BCC @r                  ; a space or a control key
+        LDX #FLD_BAD_N - 1
+@bad:   CMP FLD_BAD,X
+        BEQ @r
+        DEX
+        BPL @bad
+        LDY FLD_LEN
+        CPY #FLD_MAX
+        BCS @r                  ; full
+        JSR FLD_PTR
+        STA (TXT_PTR),Y
+        INY
+        BRA @cut
+@back:  LDY FLD_LEN
+        BEQ @r                  ; empty
+        JSR FLD_PTR
+        DEY
+@cut:   LDA #0
+        STA (TXT_PTR),Y         ; the text ends here now
+        STY FLD_LEN
+        JSR FLD_DRAW
+        JMP FLD_RESTART
+
+; The printable characters no DOS name holds, but the space.
+FLD_BAD:        .byte   $22, "*+,/:;<=>?[", $5C, "]|"
+FLD_BAD_N       = * - FLD_BAD
+
+; FLD_PTR - TXT_PTR = the field's buffer. Keeps A and Y.
+FLD_PTR:
+        LDX FLD_BUF
+        STX TXT_PTR
+        LDX FLD_BUF+1
+        STX TXT_PTR+1
+        RTS
+
+; FLD_DRAW - the whole field, its caret shown: the cells cleared, the outline's sides, the text
+; (by FLD_LEN), then the outline's top and bottom, which the glyphs' cells would wipe out.
+FLD_DRAW:
+        LDA FLD_CX
+        STA RC_X
+        LDA FLD_CY
+        STA RC_Y
+        LDA #FLD_CELLS
+        STA RC_W
+        LDA #1
+        STA RC_H
+        LDA #0
+        JSR GUI_RECT_PIXELS     ; (leaves MAP_FONT at the first cell's top byte)
+        JSR GUI_SEEK
+        LDA #$80
+        JSR @side
+        LDA MAP_FONT
+        CLC
+        ADC #(FLD_CELLS - 1) * 16
+        STA MAP_FONT
+        BCC @nc
+        INC MAP_FONT+1
+@nc:    JSR GUI_SEEK
+        LDA #$01
+        JSR @side
+        LDA FLD_CX
+        LDX FLD_CY
+        JSR GUI_PEN_AT
+        LDA #2                  ; the text starts two pixels in
+        TSB MAP_X
+        JSR FLD_PTR
+        STZ FLD_I
+@ch:    LDY FLD_I
+        CPY FLD_LEN
+        BEQ @lines
+        LDA (TXT_PTR),Y
+        JSR GUI_GLYPH           ; (leaves TXT_PTR)
+        INC FLD_I
+        BRA @ch
+@lines: LDA MAP_X
+        STA FLD_PEN
+        LDA MAP_X+1
+        STA FLD_PEN+1
+        LDA FLD_CX
+        LDX FLD_CY
+        JSR GUI_PEN_AT
+        JSR GUI_MAP
+        JSR GUI_SEEK
+        LDX #FLD_CELLS
+@line:  LDA #$FF
+        STA VREG_FONT_DATA      ; the cell's top row,
+        LDA #15
+        TSB MAP_FONT
+        JSR GUI_SEEK
+        LDA #$FF
+        STA VREG_FONT_DATA      ;   and its last: the port is then at the next cell's top
+        INC MAP_FONT
+        BNE @next
+        INC MAP_FONT+1
+@next:  DEX
+        BNE @line
+        BRA GUI_CARET           ; its column is blank: this shows it
+@side:  LDX #16
+@s:     STA VREG_FONT_DATA
+        DEX
+        BNE @s
+        RTS
+
+; ----------------------------------------------------------------
+; GUI_CARET - the caret's process: show it if it is hidden and hide it if it shows, by flipping
+; its pixels, CARET_ROWS of them at FLD_PEN. No character's ink is ever in that column.
+; ----------------------------------------------------------------
+GUI_CARET:
+        LDA #0
+        LDX FLD_CY
+        JSR GUI_PEN_AT          ; MAP_Y = the field's cell row
+        LDA #CARET_TOP
+        TSB MAP_Y
+        LDA FLD_PEN
+        STA MAP_X
+        LDA FLD_PEN+1
+        STA MAP_X+1
+        JSR GUI_MAP
+        LDA #0
+        LDX MAP_BIT
+        SEC
+@bit:   ROL
+        DEX
+        BPL @bit
+        STA MAP_TMP             ; the pixel in its byte
+        LDX #CARET_ROWS
+@row:   JSR GUI_SEEK
+        LDA VREG_FONT_DATA
+        EOR MAP_TMP
+        PHA
+        JSR GUI_SEEK            ; the read moved the port on
+        PLA
+        STA VREG_FONT_DATA
+        INC MAP_FONT            ; (inside the cell: no carry)
+        DEX
+        BNE @row
+        RTS
+.assert CARET_TOP >= 1 && CARET_TOP + CARET_ROWS <= 15, error, "the caret is not inside the outline"
+.assert 2 + FLD_MAX * 9 < FLD_CELLS * 8 - 1, error, "a full field's caret does not fit inside the outline"
+
+.export DB_GETSTRING, DLG_E_FIELDS, FLD_ON, FLD_FIRST, FLD_LAST
+.export FLD_OPEN, FLD_START, FLD_RESTART, FLD_CLOSE, FLD_KEY, FLD_PTR, FLD_DRAW, GUI_CARET, DESK_PROCS
 
 .export SEL_ROW_RC, SEL_NAME_HIT, SEL_CLEAR, SEL_SELECT, SEL_PAINT, SEL_SLOT
 .export GUI_DESKTOP, GUI_OPEN, GUI_CLOSE      ; and GUI_DIALOG, below: the entry table's

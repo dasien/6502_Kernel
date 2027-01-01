@@ -28,8 +28,8 @@ file(MAKE_DIRECTORY "${bundle}/GAMES")
 # is where the defect lived. Two drawer files so the layout is not degenerate.
 file(WRITE "${bundle}/HELLO.TXT" "hello from the host\n")
 file(WRITE "${bundle}/README.TXT" "second root file\n")
-file(WRITE "${bundle}/GAMES/ONE.PRG" "\x00\x08first\n")
-file(WRITE "${bundle}/GAMES/TWO.PRG" "\x00\x08second\n")
+file(WRITE "${bundle}/GAMES/ONE.PRG" "first\n")
+file(WRITE "${bundle}/GAMES/TWO.PRG" "second\n")
 file(WRITE "${bundle}/diskmap.txt"
      "HELLO.TXT\nREADME.TXT\nGAMES/ONE.PRG\nGAMES/TWO.PRG\n")
 
