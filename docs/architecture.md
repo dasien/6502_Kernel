@@ -647,6 +647,12 @@ undefined (`mfc.inc`, the comment above the table). Only one file is open at a t
 | `$AF1E` | `DOS_WARM` | none | re-enter the shell without the banner; does not return. With `GUI_RETURN` non-zero it first sets it to 2 and runs `"/DESK.PRG"` from root (DOS 1.28) |
 | `$AF21` | `FS_RENAME` | A/X = old name, `DOS_PTR2` (`$3E-$3F`) = new name | C set = old name not found or not mounted |
 | `$AF24` | `FS_CHDIR` | A/X = drawer name (resolved in root); empty name = root | C clear = changed `DOS_CWD_CLUS`/`DOS_CWD_NAME`; C set = not mounted, not found or not a drawer (state unchanged); prints nothing |
+| `$AF27` | `FS_NEWDRAWER` | A/X = name of a drawer to make in root (DOS 1.29) | C clear = made; C set = refused, A = the reason: `FS_E_NAME` (1, the name is empty or `"."`), `FS_E_NOTROOT` (2, a drawer is open), `FS_E_EXISTS` (3, root has a file or drawer of that name), `FS_E_WRITE` (6, disk or root directory full, not mounted, or a device error); prints nothing |
+| `$AF2A` | `FS_DROPDRAWER` | A/X = name of an empty drawer in root (DOS 1.29) | C clear = removed; C set = refused, A = the reason: `FS_E_NAME` (1), `FS_E_NOTROOT` (2), `FS_E_NOTFOUND` (4, no such drawer, or it is a file), `FS_E_NOTEMPTY` (5), `FS_E_WRITE` (6, not mounted or a write failed); prints nothing |
+
+`FS_NEWDRAWER` and `FS_DROPDRAWER` move the shared directory cursor and use the state a file
+being written keeps, so call them with no file open and restart any directory walk afterwards.
+They are the only `FS_*` entries that give a reason in A.
 
 `DOS_ENTRY` (the 32-byte current directory entry, name in the first 11 bytes) and
 `DOS_CWD_NAME` (9 bytes, the current drawer's name) are DOS variables in `dos.asm`, not

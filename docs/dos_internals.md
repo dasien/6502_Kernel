@@ -61,6 +61,20 @@ work surfaced and fixed a latent overlap where `DOS_TMP2` aliased `DOS_ENTRY+0`,
 which was harmless until subdirectory enumeration interleaved a FAT read with
 entry inspection.
 
+DOS v1.29 put making and removing a drawer in the ABI, as `FS_NEWDRAWER` at `$AF27`
+and `FS_DROPDRAWER` at `$AF2A`. Each takes a name in A/X, works only with root as the
+current directory, prints nothing and leaves `DOS_CWD_CLUS` and `DOS_CWD_NAME` alone.
+A refusal sets carry and puts the reason in A, one of six `FS_E_*` codes that `dos.asm`
+and `mfc.inc` both name: no name, not in root, name exists, no such drawer, not empty,
+or a write error. The last covers a full disk, a full root directory, a volume that
+will not mount and a device error, which the DOS does not tell apart. `FS_NEWDRAWER`
+allocates and fills the drawer's cluster before it looks for a root slot, and frees
+the cluster again if there is none. `FS_DROPDRAWER` frees the drawer's whole cluster
+chain, then marks its root entry deleted. `NEWDRAWER` and `DROPDRAWER` call the same
+two routines and turn the code into a message, so `DROPDRAWER` now reports a failed
+write of that mark, and `NEWDRAWER .`, which used to make a drawer with a blank name,
+is refused.
+
 Drawers phase 2 in DOS v1.3 added cross-drawer file motion. `COPY` takes qualified
 paths on either side, as in `COPY GAMES/CHESS.PRG,/CHESS.PRG`, and it gets this
 for free because path resolution lives in `_FS_OPEN`. `MOVE SRC,DST` shares COPY's
