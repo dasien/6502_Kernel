@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -210,12 +211,12 @@ TEST_F(DosStartupTest, ThePromptPutsTheClockBackToFullSpeed)
 /* VERSION states the shipped number. A version bump changes this line with it.
    The sign-on box shows the same text, indented inside its border; only VERSION
    prints it at column 0. */
-TEST_F(DosStartupTest, VersionPrintsOnePointTwentyEight)
+TEST_F(DosStartupTest, VersionPrintsOnePointTwentyNine)
 {
     bootWith("");
     for (char c : std::string("VERSION\r")) box_.getPia()->addKeypress(c);
     box_.runInstructions(100000);
-    EXPECT_NE(screen().find("\nMFC/OS 1.28"), std::string::npos) << screen();
+    EXPECT_NE(screen().find("\nMFC/OS 1.29"), std::string::npos) << screen();
 }
 
 /* HELP lists RESTART and SHUTDOWN. SHUTDOWN's help line was written when the verb
@@ -402,6 +403,126 @@ TEST_F(DosStartupTest, AThemeSurvivesADiskWrite)
     box_.getVideoChip()->paletteColor(2, r, g, b);
     EXPECT_EQ(r, 0xff); EXPECT_EQ(g, 0xcc); EXPECT_EQ(b, 0x2f)
         << "a disk write reverted the theme -- DOS_THEME is sharing an address";
+}
+
+/* NEWDRAWER and DROPDRAWER at the prompt. They call the same routines as
+   FS_NEWDRAWER and FS_DROPDRAWER, which print nothing, so what each refusal says
+   here is the shell's own doing. */
+class DosDrawerVerbTest : public DosStartupTest {
+protected:
+    void type(const std::string &line)
+    {
+        for (char c : line + "\r") box_.getPia()->addKeypress(c);
+    }
+    /* Run one command on a cleared screen; returns the screen. */
+    std::string run(const std::string &line)
+    {
+        type("CLS");
+        box_.runInstructions(200000);
+        type(line);
+        box_.runInstructions(1000000);
+        return screen();
+    }
+    std::vector<uint8_t> image()
+    {
+        std::ifstream f(image_path_, std::ios::binary);
+        return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
+    }
+    /* `line` prints `message` and leaves the disk alone. */
+    void expectRefusal(const std::string &line, const std::string &message)
+    {
+        const auto before = image();
+        const std::string s = run(line);
+        EXPECT_NE(s.find(line), std::string::npos) << s;        // it was typed
+        EXPECT_NE(s.find("\n" + message), std::string::npos) << line << "\n" << s;
+        EXPECT_TRUE(image() == before) << line << " changed the disk";
+    }
+};
+
+TEST_F(DosDrawerVerbTest, EachRefusalPrintsItsMessage)
+{
+    bootWith("# makes the SYSTEM drawer\r\n");
+    expectRefusal("NEWDRAWER", "USAGE:");
+    expectRefusal("NEWDRAWER SYSTEM", "NAME EXISTS");
+    expectRefusal("NEWDRAWER README.TXT", "NAME EXISTS");
+    expectRefusal("DROPDRAWER", "USAGE:");
+    expectRefusal("DROPDRAWER NOPE", "NO SUCH DRAWER");
+    expectRefusal("DROPDRAWER README.TXT", "NO SUCH DRAWER");
+    expectRefusal("DROPDRAWER .", "NO SUCH DRAWER");
+    expectRefusal("DROPDRAWER SYSTEM", "DRAWER NOT EMPTY");
+
+    // An open drawer is reported before a missing argument is.
+    run("OPEN SYSTEM");
+    expectRefusal("NEWDRAWER", "NOT IN ROOT");
+    expectRefusal("NEWDRAWER GAMES", "NOT IN ROOT");
+    expectRefusal("DROPDRAWER", "NOT IN ROOT");
+    expectRefusal("DROPDRAWER SYSTEM", "NOT IN ROOT");
+}
+
+TEST_F(DosDrawerVerbTest, SuccessPrintsCreatedAndDropped)
+{
+    bootWith("");
+    std::string s = run("NEWDRAWER GAMES");
+    EXPECT_NE(s.find("\nDRAWER CREATED"), std::string::npos) << s;
+    s = run("DROPDRAWER GAMES");
+    EXPECT_NE(s.find("\nDRAWER DROPPED"), std::string::npos) << s;
+}
+
+/* "." parses to a name of only spaces. It used to make a drawer nothing could open. */
+TEST_F(DosDrawerVerbTest, NewdrawerDotIsRefusedAndMakesNothing)
+{
+    bootWith("");
+    expectRefusal("NEWDRAWER .", "USAGE:");
+}
+
+/* A disk that will not mount: each verb says what it always has. */
+TEST_F(DosDrawerVerbTest, AnUnmountableDiskPrintsTheSameMessagesAsBefore)
+{
+    bootWith("");
+    {
+        std::ofstream f(image_path_, std::ios::binary | std::ios::trunc);
+        f << std::string(4096, '\0');
+    }
+    box_.getMemory()->write(0x0300, 0);             // DOS_MOUNTED: make it look again
+    expectRefusal("NEWDRAWER GAMES", "WRITE ERROR (DISK FULL?)");
+    expectRefusal("DROPDRAWER GAMES", "NO SUCH DRAWER");
+}
+
+/* The write of the deleted mark fails: the drawer is still in the directory, so
+   DRAWER DROPPED would be a lie. The machine is stepped until the drawer's cluster is
+   free on the disk and the block device is pointed back at the root directory; the
+   image is then put out of reach, so only the mark's write fails. */
+TEST_F(DosDrawerVerbTest, DropdrawerReportsAFailedDeletedMark)
+{
+    bootWith("");
+    run("NEWDRAWER GAMES");
+    mfcdos_test::Fat16ImageReader::Entry e{};
+    ASSERT_TRUE(mfcdos_test::Fat16ImageReader(image()).find("GAMES", e));
+    const auto img = image();
+    const int root_lba = (img[0x0E] | (img[0x0F] << 8)) +
+                         img[0x10] * (img[0x16] | (img[0x17] << 8));
+
+    type("DROPDRAWER GAMES");
+    bool cut = false, was_at_root = false;
+    for (int i = 0; i < 1000000 && !cut; i++) {
+        box_.runInstructions(1);
+        const int lba = box_.getMemory()->read(0xFE24) |        // BLK_LBA
+                        (box_.getMemory()->read(0xFE25) << 8);
+        const bool at_root = lba == root_lba;
+        if (at_root && !was_at_root &&
+            mfcdos_test::Fat16ImageReader(image()).fatEntry(e.firstCluster) == 0) {
+            box_.getBlockDevice()->setImagePath(image_path_ + ".gone/disk.img");
+            cut = true;
+        }
+        was_at_root = at_root;
+    }
+    ASSERT_TRUE(cut) << "the command never went back to the root to mark the entry";
+    box_.runInstructions(1000000);
+
+    EXPECT_TRUE(mfcdos_test::Fat16ImageReader(image()).find("GAMES", e));
+    const std::string s = screen();
+    EXPECT_NE(s.find("\nWRITE ERROR (DISK FULL?)"), std::string::npos) << s;
+    EXPECT_EQ(s.find("DRAWER DROPPED"), std::string::npos) << s;
 }
 
 } // namespace

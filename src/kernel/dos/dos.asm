@@ -250,6 +250,15 @@ ATTR_DIRECTORY   = $10                  ; subdirectory ("drawer") bit
 DIRENT_END       = $00                  ; name[0]: end of directory
 DIRENT_DELETED   = $E5                  ; name[0]: deleted entry
 
+; Why FS_NEWDRAWER / FS_DROPDRAWER refused (A, with carry set). mfc.inc carries the
+; same names; DOS_DRAWER_MSGS is in this order.
+FS_E_NAME        = $01                  ; no name ("" or ".")
+FS_E_NOTROOT     = $02                  ; a drawer is open; drawers are one level deep
+FS_E_EXISTS      = $03                  ; root already has the name
+FS_E_NOTFOUND    = $04                  ; no such drawer, or it is a file
+FS_E_NOTEMPTY    = $05                  ; the drawer has something in it
+FS_E_WRITE       = $06                  ; disk or directory full, not mounted, device error
+
 .segment "CODE"
 
 ; ----------------------------------------------------------------
@@ -351,8 +360,12 @@ DOS_SIGNATURE:
 ;   1.28 DOS_WARM relaunches the desktop: with GUI_RETURN non-zero it sets it
 ;        to 2 ("returning") and runs "/DESK.PRG" from root (the current drawer
 ;        is untouched); if that load fails it clears the flag and lands at ]
+;   1.29 FS_NEWDRAWER ($AF27) and FS_DROPDRAWER ($AF2A): a program makes a drawer
+;        or removes an empty one, and a refusal gives its reason in A (FS_E_*).
+;        The shell's two verbs use them, so DROPDRAWER reports a failed write
+;        and "NEWDRAWER ." is refused
 DOS_VERSION:
-    .BYTE $01, $1C                      ; version 1.28 (major, minor)
+    .BYTE $01, $1D                      ; version 1.29 (major, minor)
 
 ; ================================================================
 ; DOS SHELL (CCP) - the MFC/OS front door
@@ -1944,65 +1957,28 @@ _DOS_DO_MEM:
 ; _DOS_DO_NEWDRAWER - NEWDRAWER name: create a drawer in root
 ; ----------------------------------------------------------------
 _DOS_DO_NEWDRAWER:
-    LDA DOS_CWD_CLUS                    ; one level: only from root
-    ORA DOS_CWD_CLUS+1
-    BEQ :+
-    JMP @notroot
+    JSR _DOS_ARGSTART
+    BCC :+
+    LDY MON_CMDLEN                      ; no argument: pass an empty name
 :
-    JSR _DOS_ARG_OR_USAGE
-    JSR _DOS_ARG_TO_NAME83              ; null-terminate at EOL, Y -> DOS_NAME83
-    JSR _FS_ENSURE_MOUNT
-    BCS @diskerr
-    STZ DOS_TGT_CLUS                    ; reject if the name already exists in root
-    STZ DOS_TGT_CLUS+1
-    JSR _DOS_DIR_FIND_EXISTING
-    BCC @exists
-    JSR _DOS_ALLOC_CLUSTER              ; allocate the drawer's first cluster
-    BCS @diskerr
-    LDA DOS_ARG_CLUS
-    STA DOS_NEW_CLUS
-    STA DOS_DIR_CLUS
-    LDA DOS_ARG_CLUS+1
-    STA DOS_NEW_CLUS+1
-    STA DOS_DIR_CLUS+1
-    JSR _DOS_DIRCLUS_TO_LBA
-    JSR _DOS_INIT_DRAWER_CLUSTER        ; write '.'/'..' + zero-fill
-    BCS @freeerr
-    STZ DOS_TGT_CLUS                    ; create the root entry (attr $10)
-    STZ DOS_TGT_CLUS+1
-    JSR _DOS_DIR_FIND_FOR_WRITE
-    BCS @freeerr                        ; root full -> free the orphan cluster
-    LDA DOS_NEW_CLUS
-    STA DOS_W_FIRST_CLUS
-    LDA DOS_NEW_CLUS+1
-    STA DOS_W_FIRST_CLUS+1
-    STZ DOS_W_SIZE
-    STZ DOS_W_SIZE+1
-    STZ DOS_W_SIZE+2
-    STZ DOS_W_SIZE+3
-    LDA #ATTR_DIRECTORY
-    STA DOS_W_ATTR
-    JSR _DOS_DIR_WRITE_ENTRY
-    BCS @freeerr
+    JSR _DOS_ARGPTR
+    JSR _FS_NEWDRAWER
+    BCS _DOS_PERR_DRAWER
     LDA #<MSG_DOS_DRAWER_NEW
     LDX #>MSG_DOS_DRAWER_NEW
     JMP _DOS_PERR
-@freeerr:
-    LDA DOS_NEW_CLUS                    ; free the orphaned cluster
-    STA DOS_ARG_CLUS
-    LDA DOS_NEW_CLUS+1
-    STA DOS_ARG_CLUS+1
-    JSR _DOS_FREE_CHAIN
-@diskerr:
-    JMP _DOS_PERR_WRITE
-@exists:
-    LDA #<MSG_DOS_EXISTS
-    LDX #>MSG_DOS_EXISTS
+
+; _DOS_PERR_DRAWER - print the message for a drawer entry's refusal.
+; In: A = FS_E_* code. Tail-calls the shared printer.
+_DOS_PERR_DRAWER:
+    ASL A
+    TAY
+    LDX DOS_DRAWER_MSGS-1,Y             ; the codes start at 1, so entry n is at
+    LDA DOS_DRAWER_MSGS-2,Y             ;   (n-1)*2
     JMP _DOS_PERR
-@notroot:
-    LDA #<MSG_DOS_NOTROOT
-    LDX #>MSG_DOS_NOTROOT
-    JMP _DOS_PERR
+DOS_DRAWER_MSGS:                        ; in FS_E_* order
+    .WORD MSG_DOS_USAGE, MSG_DOS_NOTROOT, MSG_DOS_EXISTS
+    .WORD MSG_DOS_NODRAWER, MSG_DOS_NOTEMPTY, MSG_DOS_WRITEERR
 
 ; ----------------------------------------------------------------
 ; _DOS_DO_OPEN - OPEN name: enter a drawer (resolves in root)
@@ -2041,51 +2017,30 @@ _DOS_DO_CLOSE:
 ; _DOS_DO_DROPDRAWER - DROPDRAWER name: remove an empty drawer
 ; ----------------------------------------------------------------
 _DOS_DO_DROPDRAWER:
-    LDA DOS_CWD_CLUS                    ; one level: only from root
-    ORA DOS_CWD_CLUS+1
-    BNE @notroot
-    JSR _DOS_ARG_OR_USAGE
-    JSR _DOS_ARG_TO_NAME83
-    STZ DOS_TGT_CLUS
-    STZ DOS_TGT_CLUS+1
-    JSR _DOS_DIR_FIND_EXISTING          ; find the drawer entry in root
+    JSR _DOS_ARGSTART
+    BCS @noarg
+    PHY                                 ; the shell says NO SUCH DRAWER for a
+    JSR _FS_ENSURE_MOUNT                ; volume that will not mount; the entry
+    PLY                                 ; says FS_E_WRITE, so look here first
     BCS @nodrawer
-    LDA DOS_ENTRY+DIR_ATTR
-    AND #ATTR_DIRECTORY
-    BEQ @nodrawer
-    LDA DOS_ENTRY+DIR_CLUSTER_LO        ; stash the drawer's first cluster
-    STA DOS_NEW_CLUS
-    STA DOS_TGT_CLUS
-    LDA DOS_ENTRY+DIR_CLUSTER_LO+1
-    STA DOS_NEW_CLUS+1
-    STA DOS_TGT_CLUS+1
-    JSR _DOS_DRAWER_EMPTY               ; only '.'/'..' inside?
-    BCS @notempty
-    STZ DOS_TGT_CLUS                    ; re-find the root entry (empty-scan moved state)
-    STZ DOS_TGT_CLUS+1
-    JSR _DOS_DIR_FIND_EXISTING
-    BCS @nodrawer
-    LDA DOS_NEW_CLUS                    ; free the drawer's cluster chain
-    STA DOS_ARG_CLUS
-    LDA DOS_NEW_CLUS+1
-    STA DOS_ARG_CLUS+1
-    JSR _DOS_FREE_CHAIN
-    JSR _DOS_MARK_DELETED               ; delete the root entry
+    JSR _DOS_ARGPTR
+    JSR _FS_DROPDRAWER
+    BCS @refused
     LDA #<MSG_DOS_DRAWER_DROP
     LDX #>MSG_DOS_DRAWER_DROP
     JMP _DOS_PERR
-@notempty:
-    LDA #<MSG_DOS_NOTEMPTY
-    LDX #>MSG_DOS_NOTEMPTY
-    JMP _DOS_PERR
+@refused:
+    CMP #FS_E_NAME                      ; "DROPDRAWER ." names no drawer; usage is
+    BNE @say                            ; only for a missing argument
 @nodrawer:
-    LDA #<MSG_DOS_NODRAWER
-    LDX #>MSG_DOS_NODRAWER
-    JMP _DOS_PERR
-@notroot:
-    LDA #<MSG_DOS_NOTROOT
-    LDX #>MSG_DOS_NOTROOT
-    JMP _DOS_PERR
+    LDA #FS_E_NOTFOUND
+@say:
+    JMP _DOS_PERR_DRAWER
+@noarg:
+    LDY MON_CMDLEN                      ; an empty name is always refused
+    JSR _DOS_ARGPTR
+    JSR _FS_DROPDRAWER
+    BRA @say
 
 ; _DOS_ARG_TO_NAME83 - In: Y = arg start index in MON_CMDBUF. Null-terminates the
 ; line, points DOS_PTR at the arg, parses it to DOS_NAME83. Preserves nothing.
@@ -4733,6 +4688,134 @@ _DOS_DEC_LEFT:
     RTS
 
 ; ================================================================
+; FILESYSTEM: MAKING AND REMOVING DRAWERS (FS_NEWDRAWER, FS_DROPDRAWER)
+; ================================================================
+; Last in the segment, so the routines a program's start-up calls do not move when
+; this changes. Both take A/X = NUL-terminated name, resolve it in root, print
+; nothing and leave DOS_CWD_* alone. Out: carry clear = done; carry set = refused,
+; A = an FS_E_* code. Both use the directory cursor and the DOS_W_* state, so
+; neither may be called while a file is open.
+
+; _DOS_DRAWER_ARG - the checks both entries start with. In: A/X = name.
+; Out: carry clear with DOS_NAME83 parsed, the volume mounted and DOS_TGT_CLUS =
+; root; or carry set, A = FS_E_NOTROOT, FS_E_NAME or FS_E_WRITE.
+_DOS_DRAWER_ARG:
+    STA DOS_PTR
+    STX DOS_PTR+1
+    LDA DOS_CWD_CLUS                    ; one level: only from root
+    ORA DOS_CWD_CLUS+1
+    BNE @notroot
+    JSR _DOS_PARSE_NAME83
+    JSR _DOS_NAME83_EMPTY               ; "" and "." both parse to all spaces
+    BCS @noname
+    STZ DOS_TGT_CLUS                    ; drawers live in root
+    STZ DOS_TGT_CLUS+1
+    JSR _FS_ENSURE_MOUNT
+    BCS @diskerr
+    RTS
+@notroot:
+    LDA #FS_E_NOTROOT
+    SEC
+    RTS
+@noname:
+    LDA #FS_E_NAME                      ; carry is already set, here and below
+    RTS
+@diskerr:
+    LDA #FS_E_WRITE
+    RTS
+
+; _FS_NEWDRAWER - make a drawer in root.
+_FS_NEWDRAWER:
+    JSR _DOS_DRAWER_ARG
+    BCS @ret
+    JSR _DOS_DIR_FIND_EXISTING          ; refuse a name root already has
+    BCC @exists
+    JSR _DOS_ALLOC_CLUSTER              ; allocate the drawer's first cluster
+    BCS @diskerr
+    LDA DOS_ARG_CLUS
+    STA DOS_NEW_CLUS
+    STA DOS_DIR_CLUS
+    LDA DOS_ARG_CLUS+1
+    STA DOS_NEW_CLUS+1
+    STA DOS_DIR_CLUS+1
+    JSR _DOS_DIRCLUS_TO_LBA
+    JSR _DOS_INIT_DRAWER_CLUSTER        ; write '.'/'..' + zero-fill
+    BCS @freeerr
+    STZ DOS_TGT_CLUS                    ; create the root entry (attr $10)
+    STZ DOS_TGT_CLUS+1
+    JSR _DOS_DIR_FIND_FOR_WRITE
+    BCS @freeerr                        ; root full -> free the orphan cluster
+    LDA DOS_NEW_CLUS
+    STA DOS_W_FIRST_CLUS
+    LDA DOS_NEW_CLUS+1
+    STA DOS_W_FIRST_CLUS+1
+    STZ DOS_W_SIZE
+    STZ DOS_W_SIZE+1
+    STZ DOS_W_SIZE+2
+    STZ DOS_W_SIZE+3
+    LDA #ATTR_DIRECTORY
+    STA DOS_W_ATTR
+    JSR _DOS_DIR_WRITE_ENTRY
+    BCS @freeerr
+@ret:
+    RTS
+@freeerr:
+    LDA DOS_NEW_CLUS                    ; free the orphaned cluster
+    STA DOS_ARG_CLUS
+    LDA DOS_NEW_CLUS+1
+    STA DOS_ARG_CLUS+1
+    JSR _DOS_FREE_CHAIN
+@diskerr:
+    LDA #FS_E_WRITE
+    SEC
+    RTS
+@exists:
+    LDA #FS_E_EXISTS
+    SEC
+    RTS
+
+; _FS_DROPDRAWER - remove an empty drawer from root.
+_FS_DROPDRAWER:
+    JSR _DOS_DRAWER_ARG
+    BCS @ret
+    JSR _DOS_DIR_FIND_EXISTING          ; find the drawer entry in root
+    BCS @nodrawer
+    LDA DOS_ENTRY+DIR_ATTR
+    AND #ATTR_DIRECTORY
+    BEQ @nodrawer                       ; exists but is a file
+    LDA DOS_ENTRY+DIR_CLUSTER_LO        ; stash the drawer's first cluster
+    STA DOS_NEW_CLUS
+    STA DOS_TGT_CLUS
+    LDA DOS_ENTRY+DIR_CLUSTER_LO+1
+    STA DOS_NEW_CLUS+1
+    STA DOS_TGT_CLUS+1
+    JSR _DOS_DRAWER_EMPTY               ; only '.'/'..' inside?
+    BCS @notempty
+    STZ DOS_TGT_CLUS                    ; re-find the root entry (empty-scan moved state)
+    STZ DOS_TGT_CLUS+1
+    JSR _DOS_DIR_FIND_EXISTING
+    BCS @nodrawer
+    LDA DOS_NEW_CLUS                    ; free the drawer's cluster chain
+    STA DOS_ARG_CLUS
+    LDA DOS_NEW_CLUS+1
+    STA DOS_ARG_CLUS+1
+    JSR _DOS_FREE_CHAIN
+    JSR _DOS_MARK_DELETED               ; delete the root entry
+    BCS @diskerr
+@ret:
+    RTS
+@diskerr:
+    LDA #FS_E_WRITE
+    RTS                                 ; carry is set on every path to here
+@notempty:
+    LDA #FS_E_NOTEMPTY
+    RTS
+@nodrawer:
+    LDA #FS_E_NOTFOUND
+    SEC                                 ; the not-a-drawer test leaves carry clear
+    RTS
+
+; ================================================================
 ; DOS ABI JUMP TABLE ($AF00) - the stable entry points
 ; ================================================================
 ; Callers (the kernel BIOS, the monitor, user programs) bind to these fixed
@@ -4754,3 +4837,5 @@ FS_DELETE:        JMP _FS_DELETE         ; $AF1B
 DOS_WARM:         JMP _DOS_WARM          ; $AF1E - re-enter the shell (no banner)
 FS_RENAME:        JMP _FS_RENAME         ; $AF21 - A/X = old, DOS_PTR2 = new
 FS_CHDIR:         JMP _FS_CHDIR          ; $AF24 - A/X = drawer name; "" = root
+FS_NEWDRAWER:     JMP _FS_NEWDRAWER      ; $AF27 - A/X = name; C set: A = FS_E_*
+FS_DROPDRAWER:    JMP _FS_DROPDRAWER     ; $AF2A - A/X = name; C set: A = FS_E_*

@@ -1113,15 +1113,19 @@ and its state fits the 23 free bytes. The pointer, cell and font routines pass. 
 
 ### DOS-side changes (outside the kernel ABI)
 
-Two additions to the DOS ROM, both shipped; neither touches the kernel ROM.
+Three additions to the DOS ROM, all shipped; none touches the kernel ROM.
 
-- The `DOS_WARM` hook (question 5), shipped in DOS 1.28: 30 bytes (20 of code and the 10-byte `"/DESK.PRG"` string), plus the 3-byte `STZ MODULE_BANK` that DOS 1.26 already carries on `DOS_WARM` entry. `dos.map` (map) gives `CODE` `$8800-$AA72`
-  (`$2273`) and `DOSJUMP` sits at `$AF00`, so `$AF00 - $AA73 = $048D` = **1,165 bytes** free.
+- The `DOS_WARM` hook (question 5), shipped in DOS 1.28: 30 bytes (20 of code and the 10-byte `"/DESK.PRG"` string), plus the 3-byte `STZ MODULE_BANK` that DOS 1.26 already carries on `DOS_WARM` entry.
 - `FS_CHDIR`, shipped in DOS 1.27, appended to the DOS ABI at `$AF24` (the table ended at `$AF23`): about
   30 bytes (`_DOS_DO_OPEN` less its shell argument parsing). Shipped with it: `mfc.inc` exports
   `DOS_CWD_NAME` and the `DOS_ENTRY` field offsets.
+- `FS_NEWDRAWER` at `$AF27` and `FS_DROPDRAWER` at `$AF2A`, shipped in DOS 1.29 (the table now ends at
+  `$AF2C`): 73 bytes, 67 of code and 6 of table, against an estimate of about 40. The work moved out of the
+  shell's `NEWDRAWER` and `DROPDRAWER`, which now call it; the growth is the reason codes and the shell's
+  table from code to message. Shipped with it: `mfc.inc` exports the six `FS_E_*` codes and `DOS_PTR2`.
 
-Both together are 63 of the 1,165 bytes of DOS free space, about 5.4%.
+The three together are 136 bytes. With DOS 1.29, `dos.map` (map) gives `CODE` `$8800-$AAB5` (`$22B6`) and
+`DOSJUMP` sits at `$AF00`, so `$AF00 - $AAB6 = $044A` = **1,098 bytes** free.
 
 ## Question 5: Filesystem integration
 
@@ -1263,13 +1267,13 @@ Consequences:
 ### Writing and managing files
 
 The file menu (rename, delete, new drawer, copy) uses the existing calls. `FS_DELETE` and `FS_RENAME`
-(`A/X` = old name, `DOS_PTR2` = new) are in the DOS ABI. `mfc.inc` names `FS_RENAME` but does not export
-`DOS_PTR2` (`$3E-$3F`, `dos.asm`), so the desktop's source defines it, or `mfc.inc` gains it
-(**proposed**). COPY has no ABI entry (it is a shell command that
+(`A/X` = old name, `DOS_PTR2` = new) are in the DOS ABI, and `mfc.inc` names both the entry and
+`DOS_PTR2` (`$3E-$3F`). COPY has no ABI entry (it is a shell command that
 reads the source into user RAM and writes it out), so the desktop does the same with `FS_OPEN`, `FS_GETB`
 and `FS_PUTB` in a loop, within the 32 KB limit, and reports `FILE TOO BIG` as the shell does. New drawer
-has no ABI entry either and is a follow-up for the same DOS ABI family as `FS_CHDIR`. Slice 8 (question 7)
-builds the file menu. It also needs `FS_DROPDRAWER` to delete a drawer, and a selection to act on, which
+is `FS_NEWDRAWER` and deleting an empty drawer is `FS_DROPDRAWER` (DOS 1.29). Both work only from root, and
+a refusal gives its reason in A, so the desktop can say which it was. Slice 8 (question 7)
+builds the file menu. It also needs a selection to act on, which
 a single press makes ("The selection", above). Copying between drawers is left for later: slice 8's copy is a
 duplicate under a new name in the same drawer. Nothing it writes is
 a format the DOS cannot read back, so a disk edited on the desktop mounts on the host like any other.
