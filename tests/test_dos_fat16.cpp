@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -1174,5 +1175,318 @@ TEST_F(DosChdirTest, PrintsNothing) {
     EXPECT_TRUE(chdir("NOPE"));
     EXPECT_EQ(screen(), before);
 }
+
+// ---- FS_NEWDRAWER ($AF27) and FS_DROPDRAWER ($AF2A) --------------------------
+
+// Host-side geometry of an image, for looking at sectors the reader does not expose.
+struct ImageLayout {
+    explicit ImageLayout(const std::vector<uint8_t> &img) {
+        fat_lba = img[0x0E] | (img[0x0F] << 8);
+        num_fats = img[0x10];
+        root_entries = img[0x11] | (img[0x12] << 8);
+        fat_sectors = img[0x16] | (img[0x17] << 8);
+        root_lba = fat_lba + num_fats * fat_sectors;
+        data_lba = root_lba + (root_entries * 32 + 511) / 512;
+    }
+    size_t cluster(uint16_t c) const { return (data_lba + (c - 2)) * 512; } // 1 sector each
+    size_t fat_lba, num_fats, root_entries, fat_sectors, root_lba, data_lba;
+};
+
+class DosDrawerTest : public DosChdirTest {
+protected:
+    // What a call returned: FS_E_* when refused, 0 when done.
+    static constexpr int kDone = 0;
+
+    int callNamed(uint16_t entry, const std::string &name) {
+        for (size_t i = 0; i < name.size(); ++i)
+            mem_->write(kNameAddr + i, static_cast<uint8_t>(name[i]));
+        mem_->write(kNameAddr + name.size(), 0);
+        bool carry = true;
+        EXPECT_TRUE(callRoutine(entry, carry, kNameAddr & 0xFF, kNameAddr >> 8));
+        return carry ? cpu_->reg.A : kDone;
+    }
+    int newDrawer(const std::string &name) { return callNamed(MFC_FS_NEWDRAWER, name); }
+    int dropDrawer(const std::string &name) { return callNamed(MFC_FS_DROPDRAWER, name); }
+
+    // The call must refuse with `code` and leave every byte of the image alone.
+    void expectRefused(uint16_t entry, const std::string &name, int code) {
+        SCOPED_TRACE("name \"" + name + "\"");
+        const auto before = readImageFile();
+        EXPECT_EQ(callNamed(entry, name), code);
+        EXPECT_TRUE(readImageFile() == before) << "a refusal changed the disk image";
+    }
+
+    std::vector<uint8_t> rootBytes() {
+        const auto img = readImageFile();
+        const ImageLayout at(img);
+        return {img.begin() + at.root_lba * 512, img.begin() + at.data_lba * 512};
+    }
+    int allocated() { return Fat16ImageReader(readImageFile()).allocatedClusters(); }
+    uint16_t firstCluster(const std::string &name) {
+        Fat16ImageReader::Entry e{};
+        EXPECT_TRUE(Fat16ImageReader(readImageFile()).find(name, e)) << name;
+        return e.firstCluster;
+    }
+
+    // 30 files then a drawer, so both looked-for names are past root's 24th entry.
+    void writeLongRoot() {
+        std::vector<Fat16File> files;
+        for (int i = 0; i < 30; ++i)
+            files.push_back({"F" + std::to_string(i) + ".TXT", std::vector<uint8_t>(4, 'z')});
+        files.push_back({"IN.TXT", std::vector<uint8_t>(4, 'i'), "DEEP"});
+        writeImage(files);
+        const auto entries = Fat16ImageReader(readImageFile()).entries();
+        ASSERT_EQ(entries.size(), 31u);
+        ASSERT_EQ(entries[29].name, "F29.TXT");
+        ASSERT_EQ(entries[30].name, "DEEP");
+    }
+};
+
+TEST_F(DosDrawerTest, NewDrawerMakesAnEmptyDrawerInRoot) {
+    const int before = allocated();
+    ASSERT_EQ(newDrawer("TOOLS"), kDone);
+
+    const auto img = readImageFile();
+    const Fat16ImageReader reader(img);
+    Fat16ImageReader::Entry e{};
+    ASSERT_TRUE(reader.find("TOOLS", e));
+    EXPECT_EQ(e.attr, 0x10);
+    EXPECT_EQ(reader.allocatedClusters(), before + 1);
+    EXPECT_GE(reader.fatEntry(e.firstCluster), 0xFFF8);
+
+    // "." and ".." and then nothing: the rest of the cluster is zeros.
+    const uint8_t *dir = &img[ImageLayout(img).cluster(e.firstCluster)];
+    EXPECT_EQ(std::string(dir, dir + 11), ".          ");
+    EXPECT_EQ(dir[0x0B], 0x10);
+    EXPECT_EQ(dir[0x1A] | (dir[0x1B] << 8), e.firstCluster);
+    EXPECT_EQ(std::string(dir + 32, dir + 43), "..         ");
+    EXPECT_EQ(dir[32 + 0x0B], 0x10);
+    EXPECT_EQ(dir[32 + 0x1A] | (dir[32 + 0x1B] << 8), 0);
+    EXPECT_TRUE(std::all_of(dir + 64, dir + 512, [](uint8_t b) { return b == 0; }));
+
+    EXPECT_FALSE(chdir("TOOLS"));
+    EXPECT_EQ(cwdClus(), e.firstCluster);
+    EXPECT_EQ(cwdName(), "TOOLS");
+}
+
+TEST_F(DosDrawerTest, NewDrawerRefusesNoName) {
+    expectRefused(MFC_FS_NEWDRAWER, "", MFC_FS_E_NAME);
+    expectRefused(MFC_FS_NEWDRAWER, ".", MFC_FS_E_NAME);
+}
+
+TEST_F(DosDrawerTest, NewDrawerRefusesInsideADrawer) {
+    ASSERT_FALSE(chdir("GAMES"));
+    expectRefused(MFC_FS_NEWDRAWER, "TOOLS", MFC_FS_E_NOTROOT);
+}
+
+TEST_F(DosDrawerTest, NewDrawerRefusesATakenName) {
+    expectRefused(MFC_FS_NEWDRAWER, "GAMES", MFC_FS_E_EXISTS);
+    expectRefused(MFC_FS_NEWDRAWER, "ROOT.TXT", MFC_FS_E_EXISTS);
+}
+
+TEST_F(DosDrawerTest, NewDrawerRefusesATakenNamePastThe24thEntry) {
+    ASSERT_NO_FATAL_FAILURE(writeLongRoot());
+    expectRefused(MFC_FS_NEWDRAWER, "DEEP", MFC_FS_E_EXISTS);
+    expectRefused(MFC_FS_NEWDRAWER, "F29.TXT", MFC_FS_E_EXISTS);
+}
+
+TEST_F(DosDrawerTest, NewDrawerOnAFullDiskChangesNothing) {
+    writeImageWithClusters({{"BIG.DAT", pattern(4 * 512, 0x31)}}, 4);
+    ASSERT_EQ(allocated(), 4) << "the volume must have no free cluster";
+    const auto root = rootBytes();
+
+    EXPECT_EQ(newDrawer("TOOLS"), MFC_FS_E_WRITE);
+    EXPECT_EQ(rootBytes(), root);
+    EXPECT_EQ(allocated(), 4);
+}
+
+TEST_F(DosDrawerTest, NewDrawerInAFullRootFreesItsCluster) {
+    std::vector<Fat16File> files;
+    for (int i = 0; i < 16; ++i)
+        files.push_back({"F" + std::to_string(i) + ".TXT", std::vector<uint8_t>(4, 'z')});
+    writeImage(files, /*rootEntries=*/16);
+    const auto root = rootBytes();
+    const int before = allocated();
+
+    EXPECT_EQ(newDrawer("TOOLS"), MFC_FS_E_WRITE);
+    EXPECT_EQ(rootBytes(), root);
+    EXPECT_EQ(allocated(), before) << "the new drawer's cluster was not freed";
+}
+
+TEST_F(DosDrawerTest, DropDrawerRemovesAnEmptyDrawer) {
+    const int before = allocated();
+    ASSERT_EQ(newDrawer("TOOLS"), kDone);
+    const uint16_t clus = firstCluster("TOOLS");
+    ASSERT_EQ(allocated(), before + 1);
+
+    EXPECT_EQ(dropDrawer("TOOLS"), kDone);
+    const Fat16ImageReader reader(readImageFile());
+    Fat16ImageReader::Entry e{};
+    EXPECT_FALSE(reader.find("TOOLS", e));
+    EXPECT_EQ(reader.fatEntry(clus), 0);
+    EXPECT_EQ(reader.allocatedClusters(), before);
+    EXPECT_TRUE(reader.find("GAMES", e)) << "another drawer went with it";
+}
+
+TEST_F(DosDrawerTest, DropDrawerFreesTheSecondClusterOfAGrownDrawer) {
+    const int before = allocated();
+    ASSERT_EQ(newDrawer("TOOLS"), kDone);
+    const uint16_t first = firstCluster("TOOLS");
+
+    // 14 files fill the first cluster beside "." and ".."; the 15th grows the drawer.
+    ASSERT_FALSE(chdir("TOOLS"));
+    for (int i = 0; i < 15; ++i)
+        ASSERT_TRUE(fsWriteFile("F" + std::to_string(i), {'x'}));
+    const uint16_t second = Fat16ImageReader(readImageFile()).fatEntry(first);
+    ASSERT_GE(second, 2);
+    ASSERT_LT(second, 0xFFF8) << "the drawer did not grow";
+    for (int i = 0; i < 15; ++i) ASSERT_TRUE(fsDelete("F" + std::to_string(i)));
+    ASSERT_FALSE(chdir(""));
+    ASSERT_EQ(allocated(), before + 2) << "an emptied drawer keeps both its clusters";
+
+    EXPECT_EQ(dropDrawer("TOOLS"), kDone);
+    const Fat16ImageReader reader(readImageFile());
+    Fat16ImageReader::Entry e{};
+    EXPECT_FALSE(reader.find("TOOLS", e));
+    EXPECT_EQ(reader.fatEntry(first), 0);
+    EXPECT_EQ(reader.fatEntry(second), 0);
+    EXPECT_EQ(reader.allocatedClusters(), before);
+}
+
+TEST_F(DosDrawerTest, DropDrawerRefusesADrawerHoldingAFile) {
+    expectRefused(MFC_FS_DROPDRAWER, "GAMES", MFC_FS_E_NOTEMPTY);
+}
+
+TEST_F(DosDrawerTest, DropDrawerRefusesAMissingNameAndAFile) {
+    expectRefused(MFC_FS_DROPDRAWER, "NOPE", MFC_FS_E_NOTFOUND);
+    expectRefused(MFC_FS_DROPDRAWER, "ROOT.TXT", MFC_FS_E_NOTFOUND);
+}
+
+TEST_F(DosDrawerTest, DropDrawerRefusesInsideADrawer) {
+    ASSERT_EQ(newDrawer("TOOLS"), kDone);           // empty, so only the open drawer refuses it
+    ASSERT_FALSE(chdir("GAMES"));
+    expectRefused(MFC_FS_DROPDRAWER, "TOOLS", MFC_FS_E_NOTROOT);
+}
+
+TEST_F(DosDrawerTest, NeitherEntryPrintsOrMovesTheCurrentDrawer) {
+    const auto before = screen();
+    auto expectQuiet = [&](uint16_t entry, const std::string &name, int code) {
+        SCOPED_TRACE("name \"" + name + "\"");
+        const uint16_t clus = cwdClus();
+        const auto cwd = cwdBytes();
+        EXPECT_EQ(callNamed(entry, name), code);
+        EXPECT_EQ(cwdClus(), clus);
+        EXPECT_EQ(cwdBytes(), cwd);
+        EXPECT_EQ(screen(), before);
+    };
+    expectQuiet(MFC_FS_NEWDRAWER, "TOOLS", kDone);
+    expectQuiet(MFC_FS_NEWDRAWER, "TOOLS", MFC_FS_E_EXISTS);
+    expectQuiet(MFC_FS_NEWDRAWER, "", MFC_FS_E_NAME);
+    expectQuiet(MFC_FS_DROPDRAWER, "GAMES", MFC_FS_E_NOTEMPTY);
+    expectQuiet(MFC_FS_DROPDRAWER, "NOPE", MFC_FS_E_NOTFOUND);
+
+    ASSERT_FALSE(chdir("GAMES"));
+    expectQuiet(MFC_FS_NEWDRAWER, "MORE", MFC_FS_E_NOTROOT);
+    expectQuiet(MFC_FS_DROPDRAWER, "TOOLS", MFC_FS_E_NOTROOT);
+    ASSERT_FALSE(chdir(""));
+
+    expectQuiet(MFC_FS_DROPDRAWER, "TOOLS", kDone);
+
+    // A write that fails is a refusal too.
+    writeImageWithClusters({{"BIG.DAT", pattern(4 * 512, 0x31)}}, 4);
+    mem_->write(0x0300, 0);                         // DOS_MOUNTED: a different volume
+    expectQuiet(MFC_FS_NEWDRAWER, "TOOLS", MFC_FS_E_WRITE);
+}
+
+/* Only the write of the deleted mark fails here. The call is stepped until the
+ * drawer's cluster is free on the disk and the block device is pointed at the root
+ * directory again, which is the mark; the image is then moved out of reach, so that
+ * write -- and nothing before it -- reports an error. */
+TEST_F(DosDrawerTest, DropDrawerReportsAFailedDeletedMark) {
+    ASSERT_EQ(newDrawer("TOOLS"), kDone);
+    const uint16_t clus = firstCluster("TOOLS");
+    const size_t root_lba = ImageLayout(readImageFile()).root_lba;
+
+    const std::string name = "TOOLS";
+    for (size_t i = 0; i < name.size(); ++i)
+        mem_->write(kNameAddr + i, static_cast<uint8_t>(name[i]));
+    mem_->write(kNameAddr + name.size(), 0);
+    cpu_->reg.SP = 0xFF;
+    cpu_->pushByte(0xFF);
+    cpu_->pushByte(0xFF);
+    cpu_->reg.PC = MFC_FS_DROPDRAWER;
+    cpu_->reg.A = kNameAddr & 0xFF;
+    cpu_->reg.X = kNameAddr >> 8;
+
+    bool cut = false, was_at_root = false, returned = false;
+    for (int i = 0; i < 2000000 && !returned; ++i) {
+        ASSERT_TRUE(cpu_->executeSingleInstruction());
+        const uint16_t pc = cpu_->reg.PC;
+        returned = pc < Memory::kDosRomStart || pc > Memory::kDosRomEnd;
+        const size_t lba = mem_->read(0xFE24) | (mem_->read(0xFE25) << 8);  // BLK_LBA
+        const bool at_root = lba == root_lba;
+        if (!cut && at_root && !was_at_root &&
+            Fat16ImageReader(readImageFile()).fatEntry(clus) == 0) {
+            computer.getBlockDevice()->setImagePath(image_path_ + ".gone/disk.img");
+            cut = true;
+        }
+        was_at_root = at_root;
+    }
+    ASSERT_TRUE(returned);
+    ASSERT_TRUE(cut) << "the call never came back to the root to mark the entry";
+
+    // The image as the failed write left it: the entry is still there.
+    Fat16ImageReader::Entry e{};
+    EXPECT_TRUE(Fat16ImageReader(readImageFile()).find("TOOLS", e));
+    EXPECT_TRUE(cpu_->getFlag(CPU6502::kCarry)) << "a failed mark was reported as done";
+    EXPECT_EQ(cpu_->reg.A, MFC_FS_E_WRITE);
+}
+
+/* Make a drawer, use it, empty it and drop it on the two-FAT, host-sized volume a
+ * host tool would format; the host's own checker must find nothing to say. */
+TEST_F(DosDrawerTest, TheDiskStaysHostCleanAfterMakingAndDroppingADrawer) {
+    const auto img = Fat16ImageBuilder::build({{"KEEP.TXT", pattern(700, 0x12)}},
+                                              Fat16ImageBuilder::kHostFat16Clusters,
+                                              /*numFats=*/2);
+    {
+        std::ofstream f(image_path_, std::ios::binary | std::ios::trunc);
+        f.write(reinterpret_cast<const char *>(img.data()),
+                static_cast<std::streamsize>(img.size()));
+    }
+    const int before = allocated();
+    ASSERT_EQ(newDrawer("TOOLS"), kDone);
+    ASSERT_FALSE(chdir("TOOLS"));
+    ASSERT_TRUE(fsWriteFile("T.DAT", pattern(1500, 0x21)));
+    ASSERT_TRUE(fsDelete("T.DAT"));
+    ASSERT_FALSE(chdir(""));
+    ASSERT_EQ(dropDrawer("TOOLS"), kDone);
+
+    const auto out = readImageFile();
+    const ImageLayout at(out);
+    ASSERT_EQ(at.num_fats, 2u);
+    const auto fat1 = out.begin() + at.fat_lba * 512;
+    const auto bytes = at.fat_sectors * 512;
+    EXPECT_TRUE(std::equal(fat1, fat1 + bytes, fat1 + bytes)) << "the two FATs disagree";
+    EXPECT_EQ(allocated(), before);
+
+#if !defined(MFC_FSCK_FAT) || defined(_WIN32)
+    GTEST_SKIP() << "fsck.fat not found - install dosfstools";
+#else
+    // The same findings verifyImageHostClean (test_monitor_integration.cpp) rejects.
+    const std::string cmd = std::string(MFC_FSCK_FAT) + " -n \"" + image_path_ + "\" 2>&1";
+    FILE *pipe = popen(cmd.c_str(), "r");
+    ASSERT_NE(pipe, nullptr);
+    std::string report;
+    char buf[256];
+    while (std::fgets(buf, sizeof(buf), pipe) != nullptr) report += buf;
+    EXPECT_EQ(pclose(pipe), 0) << report;
+    for (const char *p : {"clearing", "Auto-removing", "auto-removing", "differ", "Corrupt",
+                          "corrupt", "Invalid", "invalid", "Unexpected"})
+        EXPECT_EQ(report.find(p), std::string::npos) << report;
+#endif
+}
+
+// FS_RENAME's second argument is part of the ABI mfc.inc gives a program.
+static_assert(MFC_DOS_PTR2 == 0x3E, "mfc.inc must name DOS_PTR2 at $3E");
 
 } // namespace

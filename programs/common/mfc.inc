@@ -72,7 +72,7 @@ CELL_H             = $02F3      ;   height in rows
 GUI_RETURN         = $02F4      ; non-zero: quitting relaunches the desktop
 PTR_SHOWN          = $01        ; PTR_FLAGS: the pointer is shown
 
-; ---- DOS ABI, $AF00-$AF26 --------------------------------------------------
+; ---- DOS ABI, $AF00-$AF2C --------------------------------------------------
 ; The FS_ entries report failure in carry and leave X undefined.
 DOS_COLD           = $AF00      ; shell cold entry
 FS_OPEN            = $AF03      ; A/X = name ptr, Y = mode (0 read, 1 write)
@@ -87,7 +87,18 @@ FS_DELETE          = $AF1B
 DOS_WARM           = $AF1E      ; re-enter the shell, no banner: how a .PRG exits
 FS_RENAME          = $AF21      ; A/X = old name, DOS_PTR2 = new
 FS_CHDIR           = $AF24      ; A/X = drawer name (in root); empty name = root. C set = failed
+FS_NEWDRAWER       = $AF27      ; A/X = name: make a drawer in root. C set = refused, A = FS_E_*
+FS_DROPDRAWER      = $AF2A      ; A/X = name: remove an empty drawer. C set = refused, A = FS_E_*
 
+; Why FS_NEWDRAWER or FS_DROPDRAWER refused. The other FS_ entries give no reason.
+FS_E_NAME          = $01        ; no name ("" or ".")
+FS_E_NOTROOT       = $02        ; a drawer is open; drawers are one level deep
+FS_E_EXISTS        = $03        ; root already has a file or drawer of that name
+FS_E_NOTFOUND      = $04        ; no such drawer, or it is a file
+FS_E_NOTEMPTY      = $05        ; the drawer has something in it
+FS_E_WRITE         = $06        ; disk or directory full, not mounted, or a device error
+
+DOS_PTR2           = $3E        ; $3E-$3F: FS_RENAME's second argument, the new name
 DOS_ENTRY          = $0320      ; 32-byte current directory entry (name = first 11)
 DOS_CWD_CLUS       = $0368      ; word: current drawer's first cluster, 0 = root
 DOS_CWD_NAME       = $036A      ; 9 bytes: current drawer's name, NUL-terminated; first byte 0 = root

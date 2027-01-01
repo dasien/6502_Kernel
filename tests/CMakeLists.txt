@@ -222,7 +222,8 @@ target_compile_features(dos_blockio_tests PRIVATE cxx_std_20)
 set(MFC_INC_PATH ${CMAKE_SOURCE_DIR}/programs/common/mfc.inc)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${MFC_INC_PATH})
 set(MFC_DOS_DEFINITIONS "")
-foreach(_name DOS_WARM DOS_CWD_NAME DOS_CWD_CLUS)
+foreach(_name DOS_WARM DOS_CWD_NAME DOS_CWD_CLUS DOS_PTR2 FS_NEWDRAWER FS_DROPDRAWER
+              FS_E_NAME FS_E_NOTROOT FS_E_EXISTS FS_E_NOTFOUND FS_E_NOTEMPTY FS_E_WRITE)
     file(STRINGS ${MFC_INC_PATH} _line REGEX "^${_name}[ \t]*=")
     if(NOT _line MATCHES "=[ \t]*\\$([0-9A-Fa-f]+)")
         message(FATAL_ERROR "${_name} not found in ${MFC_INC_PATH}")
@@ -1355,6 +1356,8 @@ endif()
 # Without dosfstools the check reports SKIP rather than failing the suite.
 if(FSCK_FAT_EXECUTABLE)
     target_compile_definitions(monitor_integration_tests PRIVATE
+        MFC_FSCK_FAT="${FSCK_FAT_EXECUTABLE}")
+    target_compile_definitions(dos_fat16_tests PRIVATE
         MFC_FSCK_FAT="${FSCK_FAT_EXECUTABLE}")
 endif()
 
