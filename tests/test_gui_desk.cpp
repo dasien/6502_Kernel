@@ -4490,20 +4490,19 @@ namespace
     {
         enum Part
         {
-            kFont, kSetup, kRamp, kAround, kMenuBar, kPresent, kPointer, kTimer, kDirRead, kFrame,
+            kFont, kSetup, kAround, kMenuBar, kPresent, kPointer, kTimer, kDirRead, kFrame,
             kIcons, kLabels, kCountLine, kWalk, kParts
         };
         static const char *const kNames[kParts] = {
             "the font load (GUI_LOAD_FONT)",
             "the rest of GUI_SETUP (and GUI_INIT before it)",
-            "the GLYPH_RAMP fill",
             "the desktop painted around the window",
             "the menu bar (pixels and colours)",
             "GUI_PRESENT (the cell plane)",
             "the pointer",
             "the timer table and the band handler's install",
             "the directory read (WIN_LIST)",
-            "the window's frame (WIN_DRAW)",
+            "the window's frame (WIN_DRAW; starts at WIN_OPEN)",
             "the 24 icons",
             "the 24 labels",
             "the count line",
@@ -4513,22 +4512,11 @@ namespace
         ASSERT_NO_FATAL_FAILURE(bootWindow(more));
         auto *cpu = box_.getCpu();
 
-        // The ramp fill has no label of its own: find its loop in the ROM
-        // (LDX #0 / TXA / STA GLYPH_RAMP,X / INX / CPX #240 / BNE), which must be there once.
-        const std::vector<uint8_t> rom = readFile(GUI_ROM_PATH);
-        const std::vector<uint8_t> loop = {0xA2, 0x00, 0x8A, 0x9D, 0x00, 0x05, 0xE8, 0xE0, 0xF0, 0xD0, 0xF7};
-        const auto found = std::search(rom.begin(), rom.end(), loop.begin(), loop.end());
-        ASSERT_TRUE(found != rom.end()) << "the GLYPH_RAMP fill loop is not in the ROM";
-        ASSERT_TRUE(std::search(found + 1, rom.end(), loop.begin(), loop.end()) == rom.end());
-        const uint16_t ramp = uint16_t(0xB000 + (found - rom.begin()));
-
         // The boundaries, in the order DESK must reach them: where, and the part that starts.
         constexpr uint16_t kFontReturn = 0;       // taken from the stack when the load is called
         std::vector<std::pair<uint16_t, Part>> marks = {
             {labels_.at("GUI_LOAD_FONT"), kFont},
             {kFontReturn, kSetup},
-            {ramp, kRamp},
-            {uint16_t(ramp + loop.size()), kSetup},
             {labels_.at("GUI_PAINT_AROUND"), kAround},
             {labels_.at("GUI_MENUBAR"), kMenuBar},
             {labels_.at("GUI_PRESENT"), kPresent},
@@ -4581,7 +4569,9 @@ namespace
             const uint64_t total = cpu->getCycles() - t0;
             ASSERT_EQ(next, marks.size()) << "boundary " << next << " was never reached";
             EXPECT_EQ(peek(WIN_N), 24);
+            EXPECT_GT(irq, 0u) << "no interrupt cycles were counted";
 
+            // The 1% check catches a part left out of the sum, but not a misplaced boundary.
             uint64_t sum = irq;
             for (int p = 0; p < kParts; ++p) sum += part[p];
             const uint64_t gap = sum > total ? sum - total : total - sum;
@@ -4606,6 +4596,84 @@ namespace
         for (int p = 0; p < kParts; ++p) line(kNames[p], lo[p], hi[p]);
         line("interrupts (in no part)", irqLo, irqHi);
         line("total, entry to GUI_IDLE, 8 runs", totalLo, totalHi);
+    }
+
+    // ---- the glyph ramp is a ROM table (GUI slice 8, bd_6502kern-4o3) -----------------
+    class GlyphRampTest : public WindowTest {};
+
+    TEST_F(GlyphRampTest, TheGlyphRampIsAPageAlignedTableOfTheBandsCodesInTheRom)
+    {
+        const std::map<std::string, uint16_t> labels = readLabels(GUI_LBL_PATH);
+        ASSERT_EQ(labels.count("GLYPH_RAMP"), 1u) << "GLYPH_RAMP is not exported";
+        const uint16_t at = labels.at("GLYPH_RAMP");
+        EXPECT_EQ(at & 0xFF, 0) << "the table does not start a page";
+        const std::vector<uint8_t> rom = readFile(GUI_ROM_PATH);
+        ASSERT_EQ(rom.size(), 0x4000u);
+        ASSERT_GE(at, 0xB000);
+        ASSERT_LE(at - 0xB000 + 240, 0x4000);
+        for (int i = 0; i < 240; ++i) ASSERT_EQ(rom[size_t(at - 0xB000 + i)], i) << "byte " << i;
+    }
+
+    // $0500-$05EF, where the ramp used to be built, is filled with marker bytes before DESK
+    // starts: nothing may write them, and the screen is right all the same.
+    TEST_F(GlyphRampTest, TheRampsOldPlaceInTheStatePageIsNeverWritten)
+    {
+        const auto mark = [](int i) { return uint8_t(i ^ 0x5A); };   // never i, the ramp's byte
+        const auto expectMarks = [&](const char *when)
+        {
+            int wrong = 0;
+            for (int i = 0; i < 240; ++i) wrong += peek(uint16_t(0x0500 + i)) != mark(i);
+            EXPECT_EQ(wrong, 0) << "bytes of $0500-$05EF written, " << when;
+        };
+
+        boot();
+        box_.getMouse()->setSourceAttached(true);
+        for (int i = 0; i < 240; ++i) poke(uint16_t(0x0500 + i), mark(i));
+        launch();
+        ASSERT_NO_FATAL_FAILURE(startClock());
+        ASSERT_NO_FATAL_FAILURE(runToIdle());
+        expectMarks("at GUI_IDLE");
+
+        runFrames(3);
+        const std::vector<uint8_t> rom = readFile(GUI_ROM_PATH);
+        labels_ = readLabels(GUI_LBL_PATH);
+        bar_ = readMenu(rom, labels_.at("MENU_TAB"));
+        file_ = dropOf(rom, bar_, 0);
+        ASSERT_TRUE(font_.load());
+        dlgIdle_ = labels_.at("GUI_DLG_IDLE");
+
+        // Every cell's glyph code and colour, the window's pixels and the desktop's.
+        const std::vector<Entry> root = rootOf({});
+        ASSERT_NO_FATAL_FAILURE(expectWindow(root, "Disk", int(root.size())));
+        const std::vector<uint8_t> before = planes();
+        const std::vector<uint8_t> around = colours(0, 0, 80, 25);
+
+        // The File drop-down, opened and closed.
+        click(titleX(0), 8);
+        ASSERT_NE(peek(MENU_OPEN), 0);
+        const int cx0 = file_.left / 8, cy0 = file_.top / 16;
+        const int cw = (file_.right + 1) / 8 - cx0, ch = (file_.bottom + 1) / 16 - cy0;
+        EXPECT_TRUE(rectIs(cx0, cy0, cw, ch, kMenuAttr)) << "menu cells not in the menu colours";
+        expectMenuPixels(file_, cx0, cy0, cw, ch);
+        click(600, 380);
+        ASSERT_EQ(peek(MENU_OPEN), 0);
+        ASSERT_NO_FATAL_FAILURE(runToIdle());
+        expectMarks("after the drop-down closed");
+        EXPECT_EQ(planes(), before) << "the screen after the drop-down closed";
+        ASSERT_NO_FATAL_FAILURE(expectWindow(root, "Disk", int(root.size())));
+
+        // File > Dialog (DESK's own), opened and closed with Cancel.
+        const Dialog d = readDialog(rom, labels_.at("DEMO_DLG"));
+        const Layout l = layoutOf(d);
+        ASSERT_NO_FATAL_FAILURE(openFromMenu());
+        ASSERT_NO_FATAL_FAILURE(expectShown(d, l, around));
+        expectMarks("with the dialog open");
+        click(l.btn[1] * 8 + 32, (l.cy + 4) * 16 + 8);
+        ASSERT_NO_FATAL_FAILURE(runToIdle());
+        ASSERT_EQ(peek(DLG_OPEN), 0);
+        expectMarks("after the dialog closed");
+        EXPECT_EQ(planes(), before) << "the screen after the dialog closed";
+        ASSERT_NO_FATAL_FAILURE(expectWindow(root, "Disk", int(root.size())));
     }
 
     // ---- drawers: open by double-click, back by the close box, restore on quit -------

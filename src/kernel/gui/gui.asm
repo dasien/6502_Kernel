@@ -356,7 +356,6 @@ ITEM_K           = $0470
 BAR_SEL          = $0471        ; the open title + 1, 0 none
 BAR_X            = $0472        ; 16 B: each title's slot, as a start cell; slot n is the end
 BAR_TBL          = $0482        ; 2  the bar's menu table (GUI_MENUBAR's A/X; DESK's is MENU_TAB)
-GLYPH_RAMP      = $0500        ; 240 B: 0, 1, 2 ... 239, the glyph codes of one band
 ; The decorate pass's counters (WIN_HEADER), in the gap before the dialog block.
 DEC_I            = $0484        ; a count: header bytes read, attributes, glyphs drawn
 DEC_N            = $0485        ; icon bytes streamed, then the display name's kept characters
@@ -421,10 +420,10 @@ WIN_REC          = $0680        ; 384 B: the listing, 24 records of 16 bytes (Qu
 WIN_MAX          = 24
 WIN_RECSZ        = 16
 
-; Free: $0489-$048F and $05F0-$05FF, 23 bytes.
+; Free: $0489-$048F and $0500-$05FF, 263 bytes.
 ; Nothing new overlaps what was there, and the build fails if it does. The state page runs BAND_SET ($0400) ...
-; BAR_X ($0472-$0481), the bar's table ($0482-$0483), then the dialog block, GLYPH_RAMP,
-; and the copy buffer; zero page
+; BAR_X ($0472-$0481), the bar's table ($0482-$0483), then the dialog block, the window's,
+; the free page at $0500, and the copy buffer; zero page
 ; is unchanged ($45-$5A: the dialog reads its table through MENU_PTR and draws through
 ; MAP_* and TXT_PTR, and never runs with a menu table in hand -- the menu closes before
 ; an item's routine runs). An open drop-down keeps what it covers through the dialog
@@ -439,14 +438,14 @@ WIN_RECSZ        = 16
 .assert MENU_MAX_ITEMS / 3 + 1 <= DLG_MAX_BANDS, error, "a full drop-down touches more bands than there are spare sets"
 .assert (DLG_ROWS_40 + 4) / 3 <= DLG_MAX_BANDS, error, "the tallest dialog can touch more bands than there are spare sets"
 .assert DLG_PREV + 16 = DLG_BTNX && DLG_RESULT = DLG_LAST, error, "dialog state block mis-sized"
-.assert DLG_LAST < GLYPH_RAMP, error, "dialog state overlaps GLYPH_RAMP"
-.assert GLYPH_RAMP + BAND_GLYPHS <= DLG_BUF, error, "the copy buffer overlaps GLYPH_RAMP"
+.assert DLG_LAST < $0500, error, "dialog state runs into the free page at $0500"
+.assert DLG_BUF = $0600, error, "the copy buffer does not start after the free page"
 .assert DLG_BUF + DLG_BUF_SIZE <= $0800, error, "the copy buffer leaves the state page"
 .assert DLG_BUF_SIZE <= 128, error, "the copy buffer is over 128 bytes"
 .assert MAP_X >= $45 && TXT_N <= $5A && MENU_PTR + 1 <= $5A, error, "zero page outside $45-$5A"
 ; The window block fills the gap after the dialog's, the records the page's last 384 bytes.
 .assert WIN_FIRST = DLG_LAST + 1 && WIN_W + 2 = WIN_LAST + 1, error, "window state block mis-sized"
-.assert WIN_STR + 16 = WIN_W && PAT_BUF = WIN_LAST + 1 && PAT_BUF + 8 = GLYPH_RAMP, error, "window state or PAT_BUF overlaps GLYPH_RAMP"
+.assert WIN_STR + 16 = WIN_W && PAT_BUF = WIN_LAST + 1 && PAT_BUF + 8 = $0500, error, "window state or PAT_BUF runs into the free page at $0500"
 .assert WIN_REC = DLG_BUF + DLG_BUF_SIZE, error, "the records do not follow the copy buffer"
 .assert WIN_REC + WIN_MAX * WIN_RECSZ = $0800, error, "the records are not the state page's last 384 bytes"
 .assert WIN_RECSZ = 16 && WIN_MAX = 24, error, "a record is 16 bytes and a page 24 records (Question 5)"
@@ -649,12 +648,6 @@ GUI_SETUP:
         INX
         CPX #BAND_COUNT
         BNE @bands
-        LDX #0
-@ramp:  TXA
-        STA GLYPH_RAMP,X
-        INX
-        CPX #BAND_GLYPHS
-        BNE @ramp
         LDA #PAT_GREY
         JSR GUI_SETPATTERN
         CLC
@@ -4136,7 +4129,7 @@ PROC_MASK:
 .export MENU_E_TITLES, MENU_E_BAR_WIDE, MENU_E_DROP_SIZE, MENU_E_ITEMS, MENU_E_ORIENT
 .export GUI_BAR_CELLS           ; for the tests: the bar's colours
 .export DLG_COPY_BAND           ; for the tests: the band copy, called alone (bd_6502kern-417)
-.export GUI_SETUP, GUI_PAINT_AROUND, GUI_PRESENT, GUI_POINTER, CLK_INIT   ; for the tests:
+.export GUI_PAINT_AROUND, GUI_PRESENT, GUI_POINTER, CLK_INIT   ; for the tests:
 .export WIN_SLOT, WIN_LABEL, WIN_INFO   ;   the start-up profile's boundaries (bd_6502kern-e6r)
 .export GUI_DIR_WINDOW, WIN_OPEN, WIN_DRAW, WIN_ERASE, WIN_LIST, WIN_SHOW_LIST
 .export ICON_PRG, ICON_TXT, ICON_BAS, ICON_FILE, ICON_FOLDER, STR_DISK
@@ -4146,3 +4139,18 @@ PROC_MASK:
 .export GUI_PROC_INIT, GUI_PROCS_RUN, GUI_PROC_TICK, GUI_CLOCK, GUI_CLOCK_SHOWN
 .export PROC_COUNT, PROC_IVAL, PROC_DUE, PROC_FROZEN, PROC_PEND, PROC_MAX, CLK_HOUR, CLK_MIN
 .export GUI_WIN_CLICK, GUI_CHDIR, DBL_CLICK_JIFFIES, START_NAME, DC_SLOT, DC_TIME, CLOSE_BOX
+
+; ----------------------------------------------------------------
+; The glyph codes of one band, 0, 1, 2 ... 239: GUI_BLIT_RAMP's and GUI_RECT_COLOURS'
+; source. GUI_RECT_COLOURS adds an offset of up to 239 to the low byte alone, so the
+; table starts a page; its own segment (gui_memory.cfg) puts it there with no padding
+; in CODE.
+; ----------------------------------------------------------------
+.segment "RAMP"
+GLYPH_RAMP:
+        .repeat BAND_GLYPHS, I
+        .byte   I
+        .endrepeat
+.assert <GLYPH_RAMP = 0, error, "GLYPH_RAMP does not start a page"
+.assert * - GLYPH_RAMP = BAND_GLYPHS, error, "GLYPH_RAMP is not one band's codes"
+.export GLYPH_RAMP              ; for the tests: the table in the ROM
