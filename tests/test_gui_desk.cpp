@@ -8099,4 +8099,887 @@ namespace
         EXPECT_EQ(peek(due), 0);
         EXPECT_EQ(peek(pend), 0);
     }
+
+    // ---- a dialog's text field and its caret (GUI slice 8, bd_6502kern-kd4) ---------
+    // DB_GETSTRING (13): docs/gui_os_design.md, Question 3, "Dialogs". These are over three of
+    // the fixtures above: DESK with its clock, the dialog refusals, and a program's display.
+    template <class Base>
+    class WithField : public Base
+    {
+    protected:
+        using typename Base::Cmd;
+        using typename Base::Dialog;
+        using typename Base::Layout;
+        using Base::box_;
+        using Base::dlgIdle_;
+        using Base::font_;
+        using Base::frames_;
+        using Base::idle_;
+        using Base::labels_;
+        using Base::peek;
+        using Base::poke;
+        using Base::runFrames;
+        using Base::runTo;
+        using Base::tick;
+
+        uint16_t lbl(const char *n) { return labels_.at(n); }
+
+        static constexpr int kField = 13, kLine = 11, kHead = 0x20, kOkCmd = 1, kCancelCmd = 2;
+        static constexpr int kFieldPx = 14 * 8, kMaxName = 12;
+        static constexpr uint8_t kCaretBit = 0x02;          // process 1
+        static constexpr uint8_t kGuard = 0xC3;
+        // The field's 13 bytes, with 16 marker bytes either side of them.
+        static constexpr uint16_t kBuf = 0x7D40, kBuf2 = 0x7D80;
+
+        static Dialog nameDialog(const std::string &initial = "")
+        {
+            return {{{kHead, "Rename"}, {kField, initial}, {kOkCmd, ""}, {kCancelCmd, ""}}};
+        }
+
+        void pokeBuffer(const std::string &text, uint16_t at = kBuf)
+        {
+            for (int i = -16; i < 13 + 16; ++i) poke(uint16_t(at + i), kGuard);
+            for (size_t i = 0; i < text.size() && i < 13; ++i) poke(uint16_t(at + i), uint8_t(text[i]));
+            if (text.size() < 13) poke(uint16_t(at + text.size()), 0);
+        }
+        // d at kTable: a field's text is its buffer's, the first at kBuf and the next at kBuf2.
+        void pokeFieldDialog(const Dialog &d)
+        {
+            this->pokeDialog(d);
+            uint16_t buf = kBuf;
+            for (size_t k = 0; k < d.cmds.size(); ++k)
+                if (d.cmds[k].op == kField)
+                {
+                    poke(uint16_t(Base::kTable + 3 + 3 * k + 1), uint8_t(buf & 0xFF));
+                    poke(uint16_t(Base::kTable + 3 + 3 * k + 2), uint8_t(buf >> 8));
+                    pokeBuffer(d.cmds[k].text, buf);
+                    buf = kBuf2;
+                }
+        }
+        std::string buffer(uint16_t at = kBuf)
+        {
+            std::string out;
+            for (int i = 0; i < 13 && peek(uint16_t(at + i)) != 0; ++i) out.push_back(char(peek(uint16_t(at + i))));
+            return out;                                      // 13 characters: no NUL
+        }
+        bool guardsStand(uint16_t at = kBuf)
+        {
+            for (int i = 0; i < 16; ++i)
+                if (peek(uint16_t(at - 16 + i)) != kGuard || peek(uint16_t(at + 13 + i)) != kGuard) return false;
+            return true;
+        }
+
+        // The layout rules with a field: a row, and 14 cells wide. 14 M's are a text line of
+        // exactly that (112 pixels), so its layout is the one the rules give that line.
+        static Layout fieldLayout(Dialog d)
+        {
+            for (Cmd &c : d.cmds)
+                if (c.op == kField) c = {kLine, std::string(14, 'M')};
+            return Base::layoutOf(d);
+        }
+        static int fieldRow(const Dialog &d, const Layout &l)
+        {
+            int row = l.cy + 2;
+            for (const Cmd &c : d.cmds)
+            {
+                if (c.op == kField) break;
+                row += c.op == kLine;
+            }
+            return row;
+        }
+
+        void put(std::vector<uint8_t> &bmp, int w, const std::string &text, int x, int y)
+        {
+            for (char c : text)
+            {
+                for (int row = 0; row < 16; ++row)
+                    for (int col = 0; col < std::min(font_.width(c), 8); ++col)
+                        bmp.at(size_t(y + row) * size_t(w) + size_t(x + col)) = uint8_t(font_.bit(c, col, row));
+                x += font_.width(c);
+            }
+        }
+        // The field's 112x16 pixels: the text from the third column, a one-pixel outline over
+        // it, and the caret, rows 2-13 of the column just after the last character.
+        std::vector<uint8_t> fieldImage(const std::string &text, bool caret)
+        {
+            std::vector<uint8_t> f(size_t(kFieldPx) * 16, 0);
+            put(f, kFieldPx, text, 2, 0);
+            for (int x = 0; x < kFieldPx; ++x) f[size_t(x)] = f[size_t(15 * kFieldPx + x)] = 1;
+            for (int y = 0; y < 16; ++y) f[size_t(y * kFieldPx)] = f[size_t(y * kFieldPx + kFieldPx - 1)] = 1;
+            const int pen = 2 + Base::textPx(text);
+            for (int y = 2; y < 14; ++y) f[size_t(y * kFieldPx + pen)] = caret ? 1 : 0;
+            return f;
+        }
+
+        // The open field: where it is, and its pixels as the screen shows them.
+        int fcx_ = 0, fcy_ = 0;
+        std::vector<uint8_t> shownField()
+        {
+            const std::vector<uint8_t> font = this->readSetsKeep(0, 16);
+            std::vector<uint8_t> out;
+            for (int y = 0; y < 16; ++y)
+                for (int x = 0; x < kFieldPx; ++x) out.push_back(uint8_t(this->shownPixel(font, fcx_ * 8 + x, fcy_ * 16 + y)));
+            return out;
+        }
+        bool shows(const std::string &text, bool caret) { return shownField() == fieldImage(text, caret); }
+
+        // The whole dialog, field and all, over the colours `around`.
+        void expectFieldDialog(const Dialog &d, const Layout &l, const std::vector<uint8_t> &around,
+                               const std::string &text, bool caret)
+        {
+            const int w = l.cw * 8, h = l.ch * 16;
+            std::vector<uint8_t> want(size_t(w) * size_t(h), 0);
+            int line = 0;
+            bool title = false;
+            for (const Cmd &c : d.cmds)
+            {
+                if (c.op == kHead) { put(want, w, c.text, 16, 0); title = true; }
+                if (c.op == kLine) put(want, w, c.text, 16, (2 + line) * 16);
+                if (c.op == kField)
+                {
+                    const std::vector<uint8_t> f = fieldImage(text, caret);
+                    for (int y = 0; y < 16; ++y)
+                        for (int x = 0; x < kFieldPx; ++x)
+                            want.at(size_t((2 + line) * 16 + y) * size_t(w) + size_t(16 + x)) = f[size_t(y * kFieldPx + x)];
+                }
+                line += c.op == kLine || c.op == kField;
+            }
+            if (l.btn[0] >= 0) put(want, w, "OK", (l.btn[0] - l.cx) * 8 + 24, h - 32);
+            if (l.btn[1] >= 0) put(want, w, "Cancel", (l.btn[1] - l.cx) * 8 + 16, h - 32);
+            const std::vector<uint8_t> font = this->readSetsKeep(0, 16);
+            long wrong = 0;
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < w; ++x)
+                    wrong += this->shownPixel(font, l.cx * 8 + x, l.cy * 16 + y) != want[size_t(y) * size_t(w) + size_t(x)];
+            EXPECT_EQ(wrong, 0) << "pixels that are not the dialog's with \"" << text << "\" in its field";
+            for (int y = 0; y < 25; ++y)
+                for (int x = 0; x < 80; ++x)
+                {
+                    int colour = around[size_t(y) * 80 + size_t(x)];
+                    if (x >= l.cx && x < l.cx + l.cw && y >= l.cy && y < l.cy + l.ch)
+                    {
+                        colour = y == l.cy && title ? Base::kDlgTitleAttr : Base::kDlgAttr;
+                        for (int b : l.btn)
+                            if (b >= 0 && y == l.cy + l.ch - 2 && x >= b && x < b + 8) colour = Base::kDlgButtonAttr;
+                    }
+                    ASSERT_EQ(this->colour(x, y), colour) << "cell " << x << "," << y;
+                }
+        }
+
+        // Step to the dialog loop's next pass: a clean point, one a frame.
+        void nextPass()
+        {
+            tick();
+            ASSERT_NO_FATAL_FAILURE(runTo(dlgIdle_));
+        }
+        // GUI_DIALOG on d from DESK's idle loop, to its first pass.
+        void startField(const Dialog &d)
+        {
+            this->runToIdle();
+            pokeFieldDialog(d);
+            auto *cpu = box_.getCpu();
+            const uint16_t ret = uint16_t(idle_ - 1);
+            cpu->pushByte(uint8_t(ret >> 8));
+            cpu->pushByte(uint8_t(ret & 0xFF));
+            cpu->reg.PC = lbl("GUI_DIALOG");
+            cpu->reg.A = Base::kTable & 0xFF;
+            cpu->reg.X = Base::kTable >> 8;
+            for (long n = 0; cpu->reg.PC != dlgIdle_; ++n)
+            {
+                ASSERT_LT(n, 5'000'000L) << "the dialog never opened";
+                ASSERT_NE(cpu->reg.PC, idle_) << "refused, code $" << std::hex << int(cpu->reg.A);
+                tick();
+            }
+            at(d);
+        }
+        void at(const Dialog &d)
+        {
+            const Layout l = fieldLayout(d);
+            fcx_ = l.cx + 2;
+            fcy_ = fieldRow(d, l);
+        }
+        // Keys as the host queues them, all at once; then to the pass after the last was read.
+        void keys(const std::string &s)
+        {
+            auto *pia = box_.getPia();
+            for (char c : s) pia->addKeypress(uint8_t(c));
+            for (const long end = frames_ + 30; pia->hasKeypress() && frames_ < end;) tick();
+            ASSERT_FALSE(pia->hasKeypress()) << "keys not read";
+            ASSERT_NO_FATAL_FAILURE(nextPass());
+        }
+        void expectText(const std::string &want)
+        {
+            EXPECT_EQ(buffer(), want);
+            EXPECT_TRUE(shows(want, true)) << "the field does not show \"" << want << "\" and its caret";
+        }
+
+        // As expectText, where the caret may be at either point of its blink (a key that does
+        // nothing does not start it again).
+        void expectTextAnyCaret(const std::string &want)
+        {
+            EXPECT_EQ(buffer(), want);
+            EXPECT_TRUE(shows(want, true) || shows(want, false)) << "the field does not show \"" << want << "\"";
+        }
+
+        // Close with OK (0) or Cancel (1) by a click, or with Return (2): GUI_DIALOG's A, or -1.
+        int finish(const Dialog &d, int how)
+        {
+            const Layout l = fieldLayout(d);
+            if (how == 2) box_.getPia()->addKeypress(0x0D);
+            else
+            {
+                box_.getMouse()->setPosition(l.btn[how] * 8 + 32, (l.cy + l.ch - 2) * 16 + 8);
+                runFrames(2);
+                box_.getMouse()->setButtons(Mouse::kButtonLeft);
+            }
+            auto *cpu = box_.getCpu();
+            for (const long end = frames_ + 8; cpu->reg.PC != idle_ && frames_ < end;) tick();
+            const int result = cpu->reg.PC == idle_ && !(cpu->reg.P & 0x01) ? cpu->reg.A : -1;
+            box_.getMouse()->setButtons(0);
+            runFrames(3);
+            this->runToIdle();
+            return result;
+        }
+
+        // Everything on the screen: each band's 240 glyphs from the set it shows, then the
+        // cells' glyph codes and colours.
+        std::vector<uint8_t> screenBytes()
+        {
+            const std::vector<uint8_t> font = this->readSetsKeep(0, 16);
+            std::vector<uint8_t> out;
+            for (int b = 0; b < 9; ++b)
+            {
+                const long set = peek(uint16_t(BAND_SET + b)) * 4096L;
+                out.insert(out.end(), font.begin() + set, font.begin() + set + 3840);
+            }
+            for (int cy = 0; cy < 25; ++cy)
+                for (int cx = 0; cx < 80; ++cx)
+                {
+                    out.push_back(uint8_t(box_.getVideoChip()->getCharacterAt(uint16_t(cx), uint16_t(cy))));
+                    out.push_back(uint8_t(this->colour(cx, cy)));
+                }
+            return out;
+        }
+        // Is byte i of screenBytes() in one of the field's 14 cells?
+        bool inField(size_t i) const
+        {
+            const size_t first = size_t(fcy_ / 3) * 3840 + size_t((fcy_ % 3) * 80 + fcx_) * 16;
+            return i >= first && i < first + 14 * 16;
+        }
+        // Watch the caret blink `changes` times: each change is 30 frames after the last, from
+        // one of the two images of `text` to the other, and nothing but the field's cells differs.
+        void expectBlinks(const std::string &text, int changes)
+        {
+            std::vector<uint8_t> was = screenBytes();
+            const std::vector<uint8_t> sets = this->planes();
+            bool caret = shows(text, true);
+            ASSERT_TRUE(caret || shows(text, false));
+            long last = -1, outside = 0;
+            for (int seen = 0; seen < changes;)
+            {
+                const long from = last < 0 ? frames_ : last;
+                ASSERT_NO_FATAL_FAILURE(nextPass());
+                ASSERT_LT(frames_ - from, 40) << "the caret stopped after " << seen << " changes";
+                const std::vector<uint8_t> now = screenBytes();
+                if (now == was) continue;
+                for (size_t i = 0; i < now.size(); ++i) outside += now[i] != was[i] && !inField(i);
+                caret = !caret;
+                EXPECT_TRUE(shows(text, caret)) << "change " << seen;
+                if (last >= 0) EXPECT_EQ(frames_ - last, 30) << "frames before change " << seen;
+                last = frames_;
+                was = now;
+                ++seen;
+            }
+            EXPECT_EQ(outside, 0) << "bytes outside the field's cells changed";
+            EXPECT_TRUE(this->planes() == sets) << "the sets and colours under the dialog changed";
+        }
+        // Passes until the caret has just changed to shown (or hidden).
+        void waitForCaret(const std::string &text, bool caret)
+        {
+            for (bool other = false;;)
+            {
+                if (shows(text, !caret)) other = true;
+                else if (other) break;
+                const long f = frames_;
+                ASSERT_LT(f, waitEnd_) << "the caret never changed";
+                ASSERT_NO_FATAL_FAILURE(nextPass());
+            }
+            ASSERT_TRUE(shows(text, caret));
+        }
+        void caretTurns(const std::string &text, bool caret)
+        {
+            waitEnd_ = frames_ + 100;
+            waitForCaret(text, caret);
+        }
+        long waitEnd_ = 0;
+    };
+
+    class FieldTest : public WithField<ClockTest>
+    {
+    protected:
+        // This bead's routines, all of them.
+        static constexpr const char *kRoutineNames[] = {"FLD_OPEN", "FLD_START", "FLD_RESTART", "FLD_CLOSE", "FLD_KEY",
+                                                        "FLD_PTR", "FLD_DRAW", "GUI_CARET"};
+        uint8_t frozen() { return peek(lbl("PROC_FROZEN")); }
+
+        // GUI_DIALOG on d, closed with `how`, from and back to the idle loop.
+        void openTypeAndClose(const Dialog &d, const std::string &typed, int how, int result, const std::string &want)
+        {
+            const std::vector<uint8_t> before = planes();
+            ASSERT_NO_FATAL_FAILURE(startField(d));
+            ASSERT_NO_FATAL_FAILURE(keys(typed));
+            EXPECT_EQ(finish(d, how), result);
+            EXPECT_EQ(peek(DLG_OPEN), 0);
+            EXPECT_EQ(buffer(), want);
+            EXPECT_TRUE(guardsStand());
+            EXPECT_TRUE(planes() == before) << "the close did not restore every pixel and colour";
+        }
+    };
+
+    // Criterion 1.
+    TEST_F(FieldTest, AFieldIsARowOfTheLayoutFourteenCellsWideInTableOrder)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootWindow({}));
+        const std::string wider = "A line that is wider than any field", narrower = "Hi";
+        ASSERT_GT(textPx(wider), kFieldPx);
+        ASSERT_LT(textPx(narrower), kFieldPx);
+        struct Case { const char *what; Dialog d; int cw, ch, row; };
+        const int wide = (textPx(wider) + 32 + 7) / 8;
+        const std::vector<Case> cases = {
+            {"alone", {{{kField, "NAME.TXT"}, {kOk, ""}}}, 18, 6, 2},
+            {"between two lines", {{{kTitle, "T"}, {kLine, "One"}, {kField, "NAME.TXT"}, {kLine, "Two"}, {kOk, ""}}}, 18, 8, 3},
+            {"with a wider line", {{{kLine, wider}, {kField, "NAME.TXT"}, {kOk, ""}, {kCancel, ""}}}, wide, 7, 3},
+            {"with a narrower line", {{{kField, "NAME.TXT"}, {kLine, narrower}, {kCancel, ""}}}, 18, 7, 2}};
+        const std::vector<uint8_t> before = planes(), around = colours(0, 0, 80, 25);
+        for (const Case &c : cases)
+        {
+            SCOPED_TRACE(c.what);
+            const Layout l = fieldLayout(c.d);
+            ASSERT_EQ(l.cw, c.cw);
+            ASSERT_EQ(l.ch, c.ch);
+            ASSERT_EQ(fieldRow(c.d, l), l.cy + c.row);
+            ASSERT_NO_FATAL_FAILURE(startField(c.d));
+            expectRect(l);
+            ASSERT_NO_FATAL_FAILURE(expectFieldDialog(c.d, l, around, "NAME.TXT", true));
+            EXPECT_GT(finish(c.d, 2), 0);
+            EXPECT_TRUE(planes() == before);
+        }
+    }
+
+    // Criterion 2.
+    TEST_F(FieldTest, TypingAddsAtTheEndInCapitalsUpToTwelveAndBackspaceTakesTheLast)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootWindow({}));
+        const Dialog d = nameDialog();
+        ASSERT_NO_FATAL_FAILURE(startField(d));
+        ASSERT_NO_FATAL_FAILURE(expectText(""));
+        std::vector<uint8_t> ram;
+        for (uint32_t a = 0x0800; a < 0x8800; ++a) ram.push_back(peek(uint16_t(a)));
+        std::string want;
+        for (char c : std::string("aB1.zZ-_wWmMx"))                  // the 13th does nothing
+        {
+            SCOPED_TRACE(std::string("typed ") + c);
+            ASSERT_NO_FATAL_FAILURE(keys(std::string(1, c)));
+            if (want.size() < size_t(kMaxName)) want.push_back(char(std::toupper(c)));
+            expectText(want);
+        }
+        EXPECT_EQ(want, "AB1.ZZ-_WWMM");
+        for (int n = 0; !want.empty(); ++n)
+        {
+            ASSERT_NO_FATAL_FAILURE(keys(n % 2 ? "\x7F" : "\x08"));
+            want.pop_back();
+            SCOPED_TRACE("back to " + want);
+            expectText(want);
+        }
+        for (const char *back : {"\x08", "\x7F"})                     // an empty field
+        {
+            ASSERT_NO_FATAL_FAILURE(keys(back));
+            expectText("");
+        }
+        ASSERT_NO_FATAL_FAILURE(keys("___@@@___@@@w"));              // the widest there are, in one pass
+        expectText("___@@@___@@@");
+        EXPECT_TRUE(guardsStand()) << "a byte beside the buffer was written";
+        long changed = 0;
+        for (uint32_t a = 0x0800; a < 0x8800; ++a)
+            changed += !(a >= kBuf && a < kBuf + 13u) && peek(uint16_t(a)) != ram[a - 0x0800];
+        EXPECT_EQ(changed, 0) << "user RAM outside the buffer was written";
+        EXPECT_EQ(finish(d, 0), kROk);
+    }
+
+    // Criterion 3.
+    TEST_F(FieldTest, ItTakesOnlyTheCharactersADosNameMayHold)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootWindow({}));
+        const std::string refused = " \"*+,/:;<=>?[]\\|", marks = ".!#$%&'()-@^_`{}~";
+        const Dialog d = nameDialog("AB");
+        ASSERT_NO_FATAL_FAILURE(startField(d));
+        int taken = 0;
+        for (int c = 0x20; c <= 0x7E; ++c)
+        {
+            SCOPED_TRACE("key $" + std::to_string(c) + " (decimal)");
+            const bool takes = std::isalnum(c) || marks.find(char(c)) != std::string::npos;
+            ASSERT_NE(takes, refused.find(char(c)) != std::string::npos) << "the two lists do not cover it once";
+            ASSERT_NO_FATAL_FAILURE(keys(std::string(1, char(c))));
+            expectText(takes ? std::string("AB") + char(std::toupper(c)) : "AB");
+            if (!takes) continue;
+            ++taken;
+            ASSERT_NO_FATAL_FAILURE(keys("\x08"));
+            ASSERT_EQ(buffer(), "AB");
+        }
+        EXPECT_EQ(taken, 26 + 26 + 10 + 17);
+        for (int c : {0x01, 0x09, 0x0A, 0x80, 0x88, 0xC1, 0xE1, 0xFF})
+        {
+            SCOPED_TRACE("key $" + std::to_string(c) + " (decimal)");
+            ASSERT_NO_FATAL_FAILURE(keys(std::string(1, char(c))));
+            expectText("AB");
+        }
+        EXPECT_TRUE(guardsStand());
+    }
+
+    // Criterion 4. The host sends a key's sequence at once (DisplayWidget.cpp), so it is queued
+    // whole; then again a byte a pass.
+    TEST_F(FieldTest, TheArrowKeysTypeNothingWithAndWithoutAHostMouse)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootWindow({}));
+        for (bool mouse : {true, false})
+        {
+            SCOPED_TRACE(mouse ? "with a host mouse" : "without one");
+            box_.getMouse()->setSourceAttached(mouse);
+            const Dialog d = nameDialog("N");
+            ASSERT_NO_FATAL_FAILURE(startField(d));
+            // The arrows, then Home, End, Delete and Page Up, which end in characters a name holds.
+            for (const char *seq : {"\x1B[A", "\x1B[B", "\x1B[C", "\x1B[D", "\x1B[H", "\x1B[F", "\x1B[3~", "\x1B[5~"})
+            {
+                SCOPED_TRACE(std::string("ESC ") + (seq + 1));
+                ASSERT_NO_FATAL_FAILURE(keys(seq));
+                expectTextAnyCaret("N");
+                for (const char *p = seq; *p; ++p) ASSERT_NO_FATAL_FAILURE(keys(std::string(1, *p)));
+                expectTextAnyCaret("N");
+            }
+            ASSERT_NO_FATAL_FAILURE(keys("\x1B[A\x1B[D" "A\x1B[C" "B"));
+            expectText("NAB");
+            EXPECT_EQ(finish(d, 2), kROk);
+        }
+    }
+
+    TEST_F(FieldTest, ALoneEscDoesNothingAndAnATypedAfterItIsAdded)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootWindow({}));
+        const Dialog d = nameDialog("N");
+        ASSERT_NO_FATAL_FAILURE(startField(d));
+        for (const char *escs : {"\x1B", "\x1B\x1B"})
+        {
+            ASSERT_NO_FATAL_FAILURE(keys(escs));
+            EXPECT_NE(peek(DLG_OPEN), 0) << "ESC closed the dialog";
+            EXPECT_EQ(buffer(), "N");
+            ASSERT_NO_FATAL_FAILURE(keys("A"));
+            expectText("NA");
+            ASSERT_NO_FATAL_FAILURE(keys("\x1B"));
+            ASSERT_NO_FATAL_FAILURE(keys("\x08"));
+            expectText("N");
+        }
+        EXPECT_EQ(finish(d, 2), kROk);
+    }
+
+    // Criterion 5. (Where it is after each key: expectText, in every test here.)
+    TEST_F(FieldTest, TheCaretBlinksEveryThirtyFramesInTheFieldsCellsOnly)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootWindow({}));
+        const Dialog d = nameDialog("NAME");
+        ASSERT_NO_FATAL_FAILURE(startField(d));
+        ASSERT_NO_FATAL_FAILURE(expectBlinks("NAME", 12));
+        ASSERT_NO_FATAL_FAILURE(keys("W"));
+        ASSERT_NO_FATAL_FAILURE(expectBlinks("NAMEW", 3));
+    }
+
+    TEST_F(FieldTest, AfterAKeyTheCaretIsShownAtOnceForAWholeInterval)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootWindow({}));
+        ASSERT_NO_FATAL_FAILURE(startField(nameDialog("N")));
+        std::string text = "N";
+        for (const char *key : {"A", "\x08"})
+        {
+            ASSERT_NO_FATAL_FAILURE(caretTurns(text, false));
+            runFrames(12);
+            ASSERT_NO_FATAL_FAILURE(nextPass());
+            ASSERT_TRUE(shows(text, false));
+            ASSERT_NO_FATAL_FAILURE(keys(key));
+            text = *key == 'A' ? "NA" : "N";
+            expectText(text);
+            const long from = frames_;
+            while (shows(text, true) && frames_ < from + 40) ASSERT_NO_FATAL_FAILURE(nextPass());
+            EXPECT_TRUE(shows(text, false));
+            EXPECT_GE(frames_ - from, 28) << "hidden too soon after the key";
+            EXPECT_LE(frames_ - from, 31);
+        }
+    }
+
+    // Criterion 6.
+    TEST_F(FieldTest, TheCaretsProcessRunsFromTheMainLineAndOnlyWhileAFieldIsOpen)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootWindow({}));
+        const uint16_t caret = lbl("GUI_CARET");
+        long fromIrq = 0;
+        EXPECT_EQ(frozen(), 0x0F & ~0x01) << "at GUI_IDLE: only the clock runs";
+        EXPECT_TRUE(entries(caret, 100, &fromIrq).empty()) << "the caret ran with no dialog open";
+
+        ASSERT_NO_FATAL_FAILURE(openFromMenu());
+        EXPECT_EQ(frozen() & kCaretBit, kCaretBit) << "under a dialog with no field";
+        EXPECT_TRUE(entries(caret, 100, &fromIrq).empty()) << "the caret ran under a dialog with no field";
+        ASSERT_NO_FATAL_FAILURE(sendKey('\r'));
+        ASSERT_NO_FATAL_FAILURE(runToIdle());
+
+        for (int how : {0, 1, 2})
+        {
+            SCOPED_TRACE(how == 0 ? "OK" : how == 1 ? "Cancel" : "Return");
+            const Dialog d = nameDialog("N");
+            ASSERT_NO_FATAL_FAILURE(startField(d));
+            EXPECT_EQ(frozen() & kCaretBit, 0) << "not started with the field";
+            const std::vector<long> at = entries(caret, 200, &fromIrq);
+            EXPECT_GE(at.size(), 6u) << "the caret's process is not running";
+            EXPECT_EQ(fromIrq, 0) << "the caret was entered from inside the interrupt";
+            EXPECT_GT(finish(d, how), 0);
+            EXPECT_EQ(frozen() & kCaretBit, kCaretBit) << "left running after the close";
+            EXPECT_EQ(peek(lbl("PROC_DUE")) & kCaretBit, 0);
+            EXPECT_TRUE(entries(caret, 100, &fromIrq).empty()) << "the caret ran after the close";
+            EXPECT_EQ(frozen() & 0x01, 0) << "the clock was stopped";
+        }
+        ASSERT_NO_FATAL_FAILURE(openFromMenu());                       // no field, after one
+        EXPECT_EQ(frozen() & kCaretBit, kCaretBit);
+        EXPECT_TRUE(entries(caret, 100, &fromIrq).empty()) << "the caret ran under a later dialog with no field";
+    }
+
+    // Criterion 7.
+    TEST_F(FieldTest, ANewMinuteShowsWhileAFieldIsOpenAndTheCaretGoesOnBlinking)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootWindow({}));
+        const std::vector<uint8_t> rest = planesButTheClock();
+        const Dialog d = nameDialog("N");
+        ASSERT_NO_FATAL_FAILURE(startField(d));
+        expectClock("12:34");
+        setClock(12, 35);
+        runFrames(kShown);
+        expectClock("12:35");
+        ASSERT_NO_FATAL_FAILURE(nextPass());
+        ASSERT_NO_FATAL_FAILURE(expectBlinks("N", 4));
+        EXPECT_EQ(finish(d, 2), kROk);
+        expectClock("12:35");
+        EXPECT_TRUE(planesButTheClock() == rest);
+    }
+
+    // Criterion 8, over an icon window whose every byte is something else.
+    TEST_F(FieldTest, OkReturnAndCancelKeepTheTextAndRestoreTheScreenWithTheCaretShownOrHidden)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootWindow({}));
+        scramble();
+        const std::vector<uint8_t> before = planes();
+        const Dialog d = nameDialog("OLD");
+        for (int how : {0, 1, 2})
+            for (bool caret : {true, false})
+            {
+                SCOPED_TRACE(std::string(how == 0 ? "OK" : how == 1 ? "Cancel" : "Return") + (caret ? ", shown" : ", hidden"));
+                ASSERT_NO_FATAL_FAILURE(startField(d));
+                ASSERT_NO_FATAL_FAILURE(keys("er.txt"));
+                ASSERT_NO_FATAL_FAILURE(caretTurns("OLDER.TXT", caret));
+                bool wasCaret = !caret;
+                const uint16_t close = lbl("GUI_DLG_CLOSE");
+                onTick_ = [&] { if (box_.getCpu()->reg.PC == close && !inIrq_) wasCaret = shows("OLDER.TXT", true); };
+                EXPECT_EQ(finish(d, how), how == 1 ? kRCancel : kROk);
+                onTick_ = nullptr;
+                EXPECT_EQ(wasCaret, caret) << "the close did not come while the caret was so";
+                EXPECT_EQ(peek(DLG_OPEN), 0);
+                EXPECT_EQ(buffer(), "OLDER.TXT");
+                EXPECT_TRUE(guardsStand());
+                EXPECT_TRUE(planes() == before) << "a pixel or colour was not restored";
+            }
+        // A key that was typed after Return, read in the same pass, is not in the name.
+        ASSERT_NO_FATAL_FAILURE(startField(d));
+        for (char c : std::string("A\rB")) box_.getPia()->addKeypress(uint8_t(c));
+        runFrames(5);
+        ASSERT_NO_FATAL_FAILURE(runToIdle());
+        EXPECT_EQ(peek(DLG_OPEN), 0);
+        EXPECT_EQ(buffer(), "OLDA");
+    }
+
+    // Criterion 11: with $0400-$07FF all $FF as DESK starts.
+    TEST_F(FieldTest, AFieldWorksAfterDeskStartedWithTheStatePageFullOfFF)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootFiles({}));
+        box_.getMouse()->setSourceAttached(true);
+        ASSERT_TRUE(font_.load());
+        ASSERT_NO_FATAL_FAILURE(startClock());
+        dlgIdle_ = lbl("GUI_DLG_IDLE");
+        for (char c : std::string("DESK\r")) box_.getPia()->addKeypress(uint8_t(c));
+        ASSERT_NO_FATAL_FAILURE(runTo(0xB000));
+        for (uint16_t a = 0x0400; a < 0x0800; ++a) poke(a, 0xFF);
+        ASSERT_NO_FATAL_FAILURE(expectTheClockComesUp());
+        EXPECT_GT(lbl("FLD_ON"), lbl("SEL_SLOT"));
+        EXPECT_LT(lbl("FLD_ON"), 0x0490);
+        EXPECT_GE(lbl("FLD_FIRST"), 0x0500);
+        EXPECT_LT(lbl("FLD_LAST"), 0x05FF);
+        const Dialog d = nameDialog("N");
+        ASSERT_NO_FATAL_FAILURE(startField(d));
+        ASSERT_NO_FATAL_FAILURE(keys("ew\x1B[A"));
+        expectText("NEW");
+        ASSERT_NO_FATAL_FAILURE(expectBlinks("NEW", 3));
+        EXPECT_EQ(finish(d, 0), kROk);
+        EXPECT_EQ(buffer(), "NEW");
+        EXPECT_EQ(peek(0x05FF), 0xFF) << "the tests' mark was written";
+    }
+
+    // Criterion 17.
+    TEST_F(FieldTest, TheBuffersTextIsTheInitialTextAndIsEditedFromItsEnd)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootWindow({}));
+        const Dialog d = nameDialog("OLD.TXT");
+        ASSERT_NO_FATAL_FAILURE(startField(d));
+        expectText("OLD.TXT");
+        ASSERT_NO_FATAL_FAILURE(keys("2"));
+        expectText("OLD.TXT2");
+        ASSERT_NO_FATAL_FAILURE(keys("\x08\x08"));
+        expectText("OLD.TX");
+        EXPECT_EQ(finish(d, 0), kROk);
+        EXPECT_EQ(buffer(), "OLD.TX");
+    }
+
+    TEST_F(FieldTest, OkWithNoKeyPressedLeavesTheBufferAsItWas)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootWindow({}));
+        for (const char *text : {"OLD.TXT", "", "LONGNAME.TXT", "lower.txt"})
+        {
+            SCOPED_TRACE(text);
+            const Dialog d = nameDialog(text);
+            ASSERT_NO_FATAL_FAILURE(startField(d));
+            expectText(text);
+            std::vector<uint8_t> was;
+            for (int i = 0; i < 13; ++i) was.push_back(i < int(std::strlen(text)) ? uint8_t(text[i]) : i == int(std::strlen(text)) ? 0 : kGuard);
+            EXPECT_EQ(finish(d, 0), kROk);
+            for (int i = 0; i < 13; ++i) EXPECT_EQ(peek(uint16_t(kBuf + i)), was[size_t(i)]) << "byte " << i;
+            EXPECT_TRUE(guardsStand());
+        }
+    }
+
+    TEST_F(FieldTest, ABufferWithNoNulIsReadAsItsFirstTwelveCharacters)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootWindow({}));
+        const Dialog d = nameDialog("ABCDEFGHIJKLM");
+        ASSERT_NO_FATAL_FAILURE(startField(d));
+        expectText("ABCDEFGHIJKL");
+        ASSERT_NO_FATAL_FAILURE(keys("X"));
+        expectText("ABCDEFGHIJKL");
+        ASSERT_NO_FATAL_FAILURE(keys("\x08Z"));
+        expectText("ABCDEFGHIJKZ");
+        EXPECT_EQ(finish(d, 0), kROk);
+        EXPECT_TRUE(guardsStand());
+    }
+
+    // Criterion 18: GUI_FIELD in a C program (tests/programs/fieldtest.c).
+    TEST_F(FieldTest, ACProgramsFieldTableIsTheFormatTheToolkitReadsAndItsBufferHoldsTheText)
+    {
+        const std::vector<uint8_t> file = readFile(TEST_PRG_DIR "/fieldtest.prg");
+        ASSERT_GT(file.size(), 96u) << "no fieldtest.prg in " << TEST_PRG_DIR;
+        const std::map<std::string, uint16_t> own = readLabels(TEST_PRG_DIR "/fieldtest.lbl");
+        ASSERT_TRUE(own.count("_name") && own.count("_ask") && own.count("_result") && own.count("_done"));
+        ASSERT_NO_FATAL_FAILURE(bootFiles({{"FIELD.PRG", file, ""}}));
+        box_.getMouse()->setSourceAttached(true);
+        ASSERT_NO_FATAL_FAILURE(startClock());
+        ASSERT_TRUE(font_.load());
+        dlgIdle_ = lbl("GUI_DLG_IDLE");
+        for (char c : std::string("FIELD\r")) box_.getPia()->addKeypress(uint8_t(c));
+        ASSERT_NO_FATAL_FAILURE(runTo(0xB009));
+        const uint16_t table = own.at("_ask"), name = own.at("_name"), done = own.at("_done");
+        EXPECT_EQ(box_.getCpu()->reg.A | (box_.getCpu()->reg.X << 8), table);
+        auto byte = [&](int a) { return int(file.at(size_t(a - 0x0800 + 2))); };
+        EXPECT_EQ(byte(table), kDefPos);
+        const std::vector<int> ops = {kTitle, kLine, kField, kOk, kCancel, 0};
+        for (size_t k = 0; k < ops.size(); ++k) EXPECT_EQ(byte(int(table + 3 + 3 * k)), ops[k]) << "command " << k;
+        EXPECT_EQ(byte(table + 10) | (byte(table + 11) << 8), name) << "the field's word is not its buffer";
+
+        ASSERT_NO_FATAL_FAILURE(runTo(dlgIdle_));
+        at({{{kTitle, "Rename"}, {kLine, "New name:"}, {kField, ""}, {kOk, ""}, {kCancel, ""}}});
+        EXPECT_TRUE(shows("OLD.TXT", true));
+        ASSERT_NO_FATAL_FAILURE(keys("\x08\x08\x08prg"));
+        EXPECT_TRUE(shows("OLD.PRG", true));
+        ASSERT_EQ(peek(done), 0);
+        box_.getPia()->addKeypress(0x0D);
+        for (const long end = frames_ + 20; peek(done) == 0 && frames_ < end;) tick();
+        ASSERT_EQ(peek(done), 1) << "gui_dialog did not return";
+        EXPECT_EQ(peek(own.at("_result")), kROk);
+        EXPECT_EQ(buffer(name), "OLD.PRG");
+    }
+
+    // Criterion 19 (ruling 193): DESK's start-up, $B000 to GUI_IDLE, runs none of this. A field
+    // then runs all of it, so the watch can see it.
+    TEST_F(FieldTest, StartUpRunsNoneOfTheFieldsRoutines)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootWindow({}));
+        std::map<uint16_t, std::string> routines;
+        for (const char *n : kRoutineNames) routines[lbl(n)] = n;
+        ASSERT_EQ(routines.size(), std::size(kRoutineNames));
+        std::set<std::string> ran;
+        const auto watch = [&] {
+            const auto it = routines.find(box_.getCpu()->reg.PC);
+            if (it != routines.end()) ran.insert(it->second);
+        };
+        ASSERT_NO_FATAL_FAILURE(enterDeskAtPhase(0, "DESK\r"));
+        onTick_ = watch;
+        ASSERT_NO_FATAL_FAILURE(runToIdle());
+        EXPECT_TRUE(ran.empty()) << "start-up reached " << *ran.begin();
+        onTick_ = nullptr;
+        runFrames(3);                                                  // the clock's first draw
+        ran.clear();
+        onTick_ = watch;
+        ASSERT_NO_FATAL_FAILURE(openTypeAndClose(nameDialog(), "a", 2, kROk, "A"));
+        onTick_ = nullptr;
+        EXPECT_EQ(ran.size(), routines.size()) << "the watch did not see every routine with a field open";
+    }
+
+    // Criterion 9: the refusal, and the limits with a field among the rows.
+    class FieldLimitTest : public WithField<DialogTableTest> {};
+
+    TEST_F(FieldLimitTest, ATableWithTwoFieldsIsRefusedUntouched)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootRefusals());
+        ASSERT_TRUE(labels_.count("DLG_E_FIELDS"));
+        EXPECT_EQ(labels_.at("DLG_E_FIELDS"), 0x26);
+        for (const Dialog &d : {Dialog{{{kField, "ONE"}, {kField, "TWO"}, {kOk, ""}}},
+                                Dialog{{{kTitle, "T"}, {kField, "ONE"}, {kText, "x"}, {kOk, ""}, {kField, "TWO"}}}})
+        {
+            pokeFieldDialog(d);
+            ASSERT_NO_FATAL_FAILURE(expectDialogRefused(0x26));
+            EXPECT_EQ(buffer(), "ONE");
+            EXPECT_EQ(buffer(kBuf2), "TWO");
+            EXPECT_TRUE(guardsStand() && guardsStand(kBuf2));
+        }
+    }
+
+    TEST_F(FieldLimitTest, TheLargestDialogsWithAFieldWriteTheirColoursInTheBlankingLines)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootRefusals());
+        const uint64_t blankStart = (kCyclesPerFrame * VIC::kVisibleLines + VIC::kLinesPerFrame - 1) / VIC::kLinesPerFrame;
+        const uint64_t window = kCyclesPerFrame - blankStart;
+        auto *cpu = box_.getCpu();
+        struct Size { int cw, rows; };
+        for (const Size &z : {Size{80, 9}, Size{60, 12}, Size{40, 17}})
+        {
+            SCOPED_TRACE(std::to_string(z.cw) + " by " + std::to_string(z.rows));
+            auto full = [&](int rows) {                      // at the bottom, its worst place
+                Dialog d{{{kTitle, "Title"}, {kText, wide(z.cw)}, {kField, "NAME.TXT"}}, kSetPos, 0, 25 - rows};
+                for (int k = 2; k < rows - 5; ++k) d.cmds.push_back({kText, "x"});
+                d.cmds.push_back({kOk, ""});
+                d.cmds.push_back({kCancel, ""});
+                return d;
+            };
+            pokeFieldDialog(full(z.rows + 1));
+            ASSERT_NO_FATAL_FAILURE(expectDialogRefused(kETall));
+
+            const Dialog most = full(z.rows);
+            const Layout l = fieldLayout(most);
+            ASSERT_EQ(l.cw, z.cw);
+            ASSERT_EQ(l.ch, z.rows);
+            ASSERT_EQ(l.cy + l.ch, 25);
+            pokeFieldDialog(most);
+            at(most);
+            runToIdle();
+            const std::vector<uint8_t> before = planes(), around = colours(0, 0, 80, 25);
+            uint64_t last = 0;
+            long writes = 0;
+            for (int k = 0; k < 8; ++k)
+                for (const char *entry : {"GUI_DLG_OPEN", "GUI_DLG_CLOSE"})
+                {
+                    SCOPED_TRACE(std::string(entry) + " at phase " + std::to_string(k));
+                    const uint8_t was = peek(uint16_t(BAND_SET + 8));
+                    uint64_t from = 0;
+                    bool store = false;                      // a store to the colour port is about to run
+                    writes = 0;
+                    onTick_ = [&] {
+                        if (from == 0 && peek(uint16_t(BAND_SET + 8)) != was) from = nextJiffy_ - kCyclesPerFrame + blankStart;
+                        if (store) { ++writes; last = std::max(last, cpu->getCycles() - from); }
+                        const uint16_t pc = cpu->reg.PC;
+                        store = from != 0 && !inIrq_ && peek(pc) == 0x8D &&
+                                (peek(uint16_t(pc + 1)) | (peek(uint16_t(pc + 2)) << 8)) == VIC::kRegColor;
+                    };
+                    callAtPhase(labels_.at(entry), kTable & 0xFF, kTable >> 8, phase(k));
+                    onTick_ = nullptr;
+                    const bool open = std::string(entry) == "GUI_DLG_OPEN";
+                    ASSERT_EQ(peek(DLG_OPEN) != 0, open);
+                    EXPECT_EQ(writes, z.cw * z.rows + (open ? z.cw + 2 * 8 : 0)) << "colour writes after the switch";
+                    if (open && k == 0) ASSERT_NO_FATAL_FAILURE(expectFieldDialog(most, l, around, "NAME.TXT", true));
+                    if (!open) EXPECT_TRUE(planes() == before) << "not restored";
+                }
+            EXPECT_GT(last, 0u);
+            EXPECT_LE(last, window) << "a colour write ended after the blanking lines";
+            std::printf("[ MEASURE ] %dx%d dialog with a field at the bottom, 8 phases: last colour write %llu cycles after "
+                        "line 400 of %llu\n", z.cw, z.rows, static_cast<unsigned long long>(last),
+                        static_cast<unsigned long long>(window));
+        }
+    }
+
+    // Criterion 10: in a program's dialog. The state page is first what a launch from DESK can
+    // leave there: every process running, and the desktop's table still named in PROC_TBL.
+    class FieldProgramTest : public WithField<ToolkitTest> {};
+
+    TEST_F(FieldProgramTest, AProgramsFieldTakesTextAndItsCaretIsShownAndDoesNotBlink)
+    {
+        constexpr uint16_t PROC_TBL = 0x041E;
+        // The field is the table's last string, so the 12 bytes after its text are free and 0.
+        const Dialog d{{{kTitle, "Name"}, {kField, "OLD"}, {kOk, ""}, {kCancel, ""}}};
+        const uint16_t buf = uint16_t(kTables + 0x18 + 5);
+        ASSERT_NO_FATAL_FAILURE(bootProgram({d}));
+        ASSERT_NO_FATAL_FAILURE(runToOpen());
+        for (uint16_t a = 0x0400; a < 0x0800; ++a) poke(a, 0xFF);
+        poke(lbl("PROC_FROZEN"), 0);
+        ASSERT_TRUE(labels_.count("DESK_PROCS")) << "the desktop's table is not exported";
+        poke(PROC_TBL, uint8_t(lbl("DESK_PROCS") & 0xFF));
+        poke(PROC_TBL + 1, uint8_t(lbl("DESK_PROCS") >> 8));
+        ASSERT_NO_FATAL_FAILURE(runToOpened());
+        const std::vector<uint8_t> before = planes(), around = colours(0, 0, 80, 25);
+        go(0);
+        auto *cpu = box_.getCpu();
+        for (long n = 0; cpu->reg.PC != dlgIdle_; ++n)
+        {
+            ASSERT_LT(n, 5'000'000L) << "the dialog never opened";
+            ASSERT_NE(cpu->reg.PC, p_.back[0]) << "refused, code $" << std::hex << int(cpu->reg.A);
+            tick();
+        }
+        at(d);
+        long running = 0;
+        const uint16_t frozen = lbl("PROC_FROZEN"), due = lbl("PROC_DUE"), pend = lbl("PROC_PEND");
+        EXPECT_EQ(peek(frozen), 0x0F) << "a process was started with the field";
+        onFrame_ = [&] { running += peek(frozen) != 0x0F || peek(due) != 0 || peek(pend) != 0; };
+        ASSERT_NO_FATAL_FAILURE(expectFieldDialog(d, fieldLayout(d), around, "OLD", true));
+        const auto steady = [&](const std::string &text) {
+            long hidden = 0;
+            for (int k = 0; k < 130; ++k)
+            {
+                ASSERT_NO_FATAL_FAILURE(nextPass());
+                hidden += !shows(text, true);
+            }
+            EXPECT_EQ(hidden, 0) << "passes without \"" << text << "\" and its caret";
+        };
+        ASSERT_NO_FATAL_FAILURE(steady("OLD"));
+        ASSERT_NO_FATAL_FAILURE(keys("\x08" "a\x1B[Cb*"));
+        EXPECT_EQ(buffer(buf), "OLAB");
+        ASSERT_NO_FATAL_FAILURE(steady("OLAB"));
+        const Layout l = fieldLayout(d);
+        click(l.btn[0] * 8 + 32, (l.cy + l.ch - 2) * 16 + 8);
+        ASSERT_NO_FATAL_FAILURE(runToHold(1));
+        onFrame_ = nullptr;
+        EXPECT_EQ(running, 0) << "frames with a process running, due or pending";
+        EXPECT_EQ(result(0), kROk);
+        EXPECT_FALSE(carry(0));
+        EXPECT_EQ(buffer(buf), "OLAB");
+        EXPECT_TRUE(planes() == before) << "the close did not restore the screen";
+
+        // $B000: the seven JMPs, and then the desktop's code.
+        const std::vector<uint8_t> rom = readFile(GUI_ROM_PATH);
+        size_t at = 0;
+        for (const char *name : {"GUI_DESKTOP", "GUI_OPEN", "GUI_CLOSE", "GUI_DIALOG", "GUI_SHOW_BAR", "GUI_RUN", "GUI_END_RUN"})
+        {
+            EXPECT_EQ(rom[at], 0x4C) << name;
+            EXPECT_EQ(rom[at + 1] | (rom[at + 2] << 8), lbl(name)) << name;
+            at += 3;
+        }
+        EXPECT_EQ(lbl("GUI_DESKTOP"), 0xB000 + at) << "the entry table grew";
+    }
 }

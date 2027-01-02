@@ -33,6 +33,7 @@
 #define GUI_E_NOEND     0x23    /* no end byte */
 #define GUI_E_WIDE      0x24    /* dialog too wide */
 #define GUI_E_OPEN      0x25    /* a dialog is already open */
+#define GUI_E_FIELDS    0x26    /* more than one GUI_FIELD */
 
 /* Why a menu table is refused. */
 #define GUI_E_TITLES    0x10    /* too many titles in a bar */
@@ -50,6 +51,15 @@
  *       { GUI_TITLE("Hello"), GUI_TEXT("Hello, window"),
  *         GUI_BUTTON(GUI_OK), GUI_END }
  *   };
+ *
+ * GUI_FIELD(buffer) is a text field for a file name, one to a dialog. The buffer
+ * is 13 bytes of RAM (char name[13], not const): up to 12 characters, an 8.3 name
+ * with its dot, and a NUL. Its text when the dialog opens is the field's initial
+ * text, so make it "" for an empty field; text with no NUL in the 13 bytes is cut
+ * to 12 characters. When gui_dialog returns, it holds the text as typed, in
+ * capitals, whichever button closed the dialog. The field takes only characters a
+ * DOS name may hold, but does not check that they make a valid name. The caret
+ * doesn't blink in a program's dialog yet.
  */
 typedef struct {
     unsigned char command;
@@ -66,6 +76,7 @@ typedef struct {
 
 #define GUI_TITLE(text)     { 0x20, (text) }        /* the title row */
 #define GUI_TEXT(text)      { 11, (text) }          /* one line of text */
+#define GUI_FIELD(buffer)   { 13, (buffer) }        /* a text field: char buffer[13] */
 #define GUI_BUTTON(button)  { (button), 0 }         /* GUI_OK or GUI_CANCEL */
 #define GUI_END             { 0, 0 }                /* ends the table */
 
