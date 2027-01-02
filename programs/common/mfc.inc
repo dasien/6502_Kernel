@@ -134,6 +134,7 @@ DLG_E_NOEND        = $23        ; no 0 byte ends the table
 DLG_E_WIDE         = $24        ; wider than 80 columns
 DLG_E_OPEN         = $25        ; a dialog is already open
 DLG_E_FIELDS       = $26        ; more than one text field
+DLG_E_DEFAULT      = $27        ; the default is not one of its buttons
 ; Why a menu table is refused.
 MENU_E_TITLES      = $10        ; too many titles in a bar
 MENU_E_BAR_WIDE    = $11        ; a bar's titles take more than 80 cells

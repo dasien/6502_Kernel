@@ -21,7 +21,7 @@
 #define MFCGUI_H
 
 /* ---- what gui_dialog returns ------------------------------------------------
- * The button clicked, or why the table was refused (nothing on screen changed).
+ * The button pressed, or why the table was refused (nothing on screen changed).
  * The values are mfc.inc's DLG_R_*, DLG_E_* and MENU_E_*; the gui_abi test fails
  * if one differs. */
 #define GUI_OK          1
@@ -34,6 +34,7 @@
 #define GUI_E_WIDE      0x24    /* dialog too wide */
 #define GUI_E_OPEN      0x25    /* a dialog is already open */
 #define GUI_E_FIELDS    0x26    /* more than one GUI_FIELD */
+#define GUI_E_DEFAULT   0x27    /* GUI_DEFAULT names a button it does not have */
 
 /* Why a menu table is refused. */
 #define GUI_E_TITLES    0x10    /* too many titles in a bar */
@@ -60,6 +61,13 @@
  * capitals, whichever button closed the dialog. The field takes only characters a
  * DOS name may hold, but does not check that they make a valid name. The caret
  * doesn't blink in a program's dialog yet.
+ *
+ * GUI_DEFAULT(button) makes GUI_OK or GUI_CANCEL the default button, which has a
+ * border. Without it the default is OK, or Cancel in a dialog with no OK button.
+ * Return presses the button that has the focus, marked by a dotted line under its
+ * label: the default when the dialog opens. Tab moves the focus to the other
+ * button. Use GUI_DEFAULT(GUI_CANCEL) where OK destroys something. The button
+ * itself still needs its GUI_BUTTON.
  */
 typedef struct {
     unsigned char command;
@@ -78,6 +86,7 @@ typedef struct {
 #define GUI_TEXT(text)      { 11, (text) }          /* one line of text */
 #define GUI_FIELD(buffer)   { 13, (buffer) }        /* a text field: char buffer[13] */
 #define GUI_BUTTON(button)  { (button), 0 }         /* GUI_OK or GUI_CANCEL */
+#define GUI_DEFAULT(button) { 0x22, (const char *)(button) }  /* the default button */
 #define GUI_END             { 0, 0 }                /* ends the table */
 
 /* ---- menu tables ------------------------------------------------------------
@@ -122,8 +131,9 @@ unsigned char gui_open(void);
  * a gui_open that returned 0. */
 void gui_close(void);
 
-/* Show the dialog and wait for a button. Returns GUI_OK or GUI_CANCEL, or the
- * GUI_E_* reason it was refused. Only between gui_open and gui_close. */
+/* Show the dialog and wait for a button, clicked or pressed with Return. Returns
+ * GUI_OK or GUI_CANCEL, or the GUI_E_* reason it was refused. Only between
+ * gui_open and gui_close. */
 unsigned char __fastcall__ gui_dialog(const GuiDialog *dialog);
 
 /* Draw the menu bar across the top row. Returns 0, or the GUI_E_* reason it was
