@@ -203,6 +203,7 @@ menu state, held there by `.assert`s of their own:
 | `$0488` | `RUN_QUIT` | 1 | non-zero makes `GUI_RUN` return: `GUI_END_RUN` sets it, `GUI_RUN` clears it on entry |
 | `$0489` | `SEL_SLOT` | 1 | the selected icon's slot, `$FF` none (question 5, "The selection") |
 | `$048A` | `FLD_ON` | 1 | non-zero: the open dialog has a text field. Every dialog's open writes it |
+| `$048B` | `DLG_FOCUS` | 1 | the open dialog's button with the focus: 0 OK, 1 Cancel. Every dialog's open sets it to the default |
 | `$0500-$0501` | `FLD_BUF` | 2 | the text field's buffer (question 3, "Dialogs"). These and the rest of the block are written only by a dialog with a field |
 | `$0502` | `FLD_LEN` | 1 | the characters in it, 0 to 12 |
 | `$0503-$0504` | `FLD_CX`, `FLD_CY` | 2 | the field's first cell: column and row |
@@ -211,7 +212,7 @@ menu state, held there by `.assert`s of their own:
 | `$0508` | `FLD_I` | 1 | the drawing loop's character |
 
 The bar's rectangle is not recorded: it is always cell row 0, all 80 cells. `$0484-$0486` hold the decorate pass's
-counters and `$0487` (`DEC_REC`) the next record it looks at (question 5). Free in the whole page: `$048B-$048F` and `$0509-$05FF`, 252 bytes
+counters and `$0487` (`DEC_REC`) the next record it looks at (question 5). Free in the whole page: `$048C-$048F` and `$0509-$05FF`, 251 bytes
 (`$05FF` stays free: the tests use it as a launched program's mark).
 
 Two consequences. A **STOP** key press maps the monitor over the window, and `Q` returns to
@@ -787,9 +788,23 @@ byte. Every part has a fixed size, so a C program can write a table as structs.
 | `DBTXTSTR` | 11 | string address | a line of text; the lines go down in table order |
 | `DB_GETSTRING` | 13 | address of a 13-byte buffer in RAM | a text field for a file name, one to a table. 13 is GEOS's `DBGETSTRING`; the word's meaning is MFC's |
 | `DB_TITLE` | `$20` | string address | the title, on the top row |
+| `DB_DEFAULT` | `$22` | 1 (`DB_OK`) or 2 (`DB_CANCEL`) | that button is the default. It takes no room. MFC's own, as `DB_TITLE` is |
 
-A button does not run a routine: the dialog returns which button was clicked (`GUI_DIALOG`: `DLG_R_OK` or
-`DLG_R_CANCEL` in A, carry clear). Return stands for OK, or for Cancel when there is no OK button.
+A button does not run a routine: the dialog returns which button was pressed (`GUI_DIALOG`: `DLG_R_OK` or
+`DLG_R_CANCEL` in A, carry clear). A click presses the button under the pointer, and Return presses the button that has
+the focus (bd_6502kern-159, rulings 190 and 191):
+
+- *The default button* is the one `DB_DEFAULT` names (`GUI_DEFAULT(button)` in C), or without one OK, or Cancel when
+  there is no OK button. If the command is repeated, the last one counts. A dialog whose OK destroys something names
+  Cancel. The default has a border: the outermost 2 pixels of its 64 by 16, in the button's own white on black.
+- *The focus* is on the default when the dialog opens. Tab moves it to the other button and back; in a dialog with one
+  button Tab does nothing. The border stays on the default. The focus mark is a dotted line under the label: in the
+  button's pixel row 12, every other pixel of columns 8 to 54. The labels' ink is in rows 2 to 11 and the border in
+  rows 0, 1, 14 and 15 and columns 0, 1, 62 and 63, so the mark covers no pixel of either.
+- *ESC does nothing*, alone or as the start of an arrow key's `ESC [` sequence: a dropped sequence can leave a lone ESC,
+  so it is never an action. No other key moves the focus, and once a button is pressed, keys already queued do nothing.
+
+Both marks are pixels only, so they add no colour write to the blanking lines.
 `GUI_DLG_OPEN` sizes and places the dialog:
 
 - *Size from content.* The title row, a blank row, one row per text line or field, a blank row, the button row
@@ -818,7 +833,8 @@ A button does not run a routine: the dialog returns which button was clicked (`G
   41 to 60 and 9 at 61 to 80 (`DLG_ROWS_40`, `DLG_ROWS_60`, `DLG_ROWS_80`): the sizes whose colour writes fit
   the blanking lines ("The largest dialog whose colour writes fit the blanking lines", under the slice 0
   measurements). 17 rows never touch more than 7 bands, so these also keep a dialog to the 7 spare font sets.
-  At least one button, at most one text field, no command byte but the five above, and the `0` within the table's first 256 bytes,
+  At least one button, at most one text field, a `DB_DEFAULT` that names a button the table has, no command byte
+  but the six above, and the `0` within the table's first 256 bytes,
   as far as its 8-bit offset reads. Over any of them, or with a dialog already open, it is refused the same
   way as a menu: carry set and a reason code in A, with no byte of the state page, font set or cell changed.
   Since the toolkit computes the size, it checks the size it computed, so a program finds out from the
@@ -826,7 +842,8 @@ A button does not run a routine: the dialog returns which button was clicked (`G
 
 Each refusal has its own code here too (ruling 157), named in `gui.asm`. `GUI_DLG_OPEN` and `GUI_DIALOG`
 both return them. A table with more than one fault gets the first of: already open; the first bad command,
-second field or missing end, in table order; no button; too wide; too tall.
+second field or missing end, in table order; no button; a default it does not have (only the last `DB_DEFAULT` is
+judged); too wide; too tall.
 
 | Name | C name (`mfcgui.h`) | Value | Meaning |
 |---|---|---|---|
@@ -837,6 +854,7 @@ second field or missing end, in table order; no button; too wide; too tall.
 | `DLG_E_WIDE` | `GUI_E_WIDE` | `$24` | wider than 80 columns |
 | `DLG_E_OPEN` | `GUI_E_OPEN` | `$25` | a dialog is already open |
 | `DLG_E_FIELDS` | `GUI_E_FIELDS` | `$26` | more than one text field |
+| `DLG_E_DEFAULT` | `GUI_E_DEFAULT` | `$27` | `DB_DEFAULT` names a button the table does not have, or its word is neither 1 nor 2 |
 
 Later controls (a list, a user routine) join as more commands that take part in the same
 row layout. None of them carries coordinates.
@@ -1031,7 +1049,7 @@ fit.
 **State page budget** (`$0400-$07FF`, 1,024 bytes, **estimate**): pointer and flags 24, menu stack and
 records 64, window records 8 x 16 = 128, band-to-set table 16, directory page of 24 entries x 16 bytes =
 384, dirty rectangles 32, process table 13 and the clock 2 (as built, for 4 processes; "Processes and
-timers"), the font-set copy buffer 128. What was built also keeps the open dialog's state here, and leaves 252
+timers"), the font-set copy buffer 128. What was built also keeps the open dialog's state here, and leaves 251
 bytes free (question 1's state page table). The blit ramp (240 bytes) is in the module's ROM.
 
 ## Question 4: Kernel ABI
@@ -1363,7 +1381,7 @@ C name in `programs/common/mfcgui.h` differs from `mfc.inc`.
 | `$B000` | `GUI_DESKTOP` | none | The desktop itself, as `DESK.PRG` starts it. It does not return |
 | `$B003` | `GUI_OPEN` | none | Carry clear: the plain desktop shows (no menu bar, window or icons), with the pointer on it and the nine bands running. Carry set: `SYSTEM/DESK.FNT` is missing or not a font, and the text screen, the bands and the font sets are as they were |
 | `$B006` | `GUI_CLOSE` | none | The raster interrupt off, the pointer hidden and the mouse released, CP437 in every font set, and the text screen cleared in the default colours with the cursor home |
-| `$B009` | `GUI_DIALOG` | A/X = the address (low/high) of a dialog table (question 3, "Dialogs") in RAM | Carry clear: A = `DLG_R_OK` or `DLG_R_CANCEL`, the button clicked. Return is OK, or Cancel in a dialog with no OK button. A text field's buffer holds the text as typed; its caret does not blink in a program's dialog. Carry set: A = the reason it was refused (`DLG_E_*`), with nothing changed |
+| `$B009` | `GUI_DIALOG` | A/X = the address (low/high) of a dialog table (question 3, "Dialogs") in RAM | Carry clear: A = `DLG_R_OK` or `DLG_R_CANCEL`, the button clicked, or the one with the focus when Return was pressed: the default's (`DB_DEFAULT`'s; without one OK, or Cancel in a dialog with no OK button) until Tab moves it. A text field's buffer holds the text as typed; its caret does not blink in a program's dialog. Carry set: A = the reason it was refused (`DLG_E_*`), with nothing changed |
 | `$B00C` | `GUI_SHOW_BAR` | A/X = the address (low/high) of a menu bar table (question 3, "Menus") in RAM | Carry clear, A = 0: the bar is drawn and coloured on row 0. Carry set: A = the reason it was refused (`MENU_E_*`), with nothing changed |
 | `$B00F` | `GUI_RUN` | none | The event loop, the desktop's own: a press drops a title's menu or runs an item's routine, with the menu closed first. It returns once a routine has called `GUI_END_RUN` |
 | `$B012` | `GUI_END_RUN` | none | `GUI_RUN` returns when the routine calling this returns |
@@ -1675,7 +1693,9 @@ table) it measures 1,969,121 to 1,970,317 cycles = 492.28 to 492.58 ms. Since bd
 measures 1,969,539 to 1,970,735 cycles = 492.38 to 492.68 ms, which leaves 5,265 cycles under 494.00 ms: 6 of the 418
 more are the selection byte's store, and the rest is the code after it moving. Since bd_6502kern-kd4 (the text field,
 none of which runs at start-up) it measures 1,968,629 to 1,969,819 cycles = 492.16 to 492.45 ms, which leaves 6,181
-cycles: the 916 fewer come only from code moving. Code that only moves the drawing loops
+cycles: the 916 fewer come only from code moving. Since bd_6502kern-159 (the default button and the focus, none of
+which runs at start-up) it measures 1,968,503 to 1,969,692 cycles = 492.13 to 492.42 ms, which leaves 6,308 cycles; the
+127 fewer are code moving too. Code that only moves the drawing loops
 across page boundaries can cost about that headroom. The clock's first drawing
 comes after the test's end point.
 
@@ -1732,7 +1752,7 @@ bd_6502kern-e6r before the ramp moved to ROM. Unpadded it was 1,975,590.
 | 128 bytes | 1,970,764 (-4,826) | 1,974,798 (-792) |
 
 In these six builds start-up rose by at most 24 cycles and fell by as much as 5,583. That is what these shifts did, not
-a bound: a build that falls by 5,583 shows the placement can be worth that much, and the 6,181 cycles of headroom left
+a bound: a build that falls by 5,583 shows the placement can be worth that much, and the 6,308 cycles of headroom left
 now are little more than that.
 
 **The largest dialog whose colour writes fit the blanking lines.** The open writes the dialog's colours just after

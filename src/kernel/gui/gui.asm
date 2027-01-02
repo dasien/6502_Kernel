@@ -133,6 +133,12 @@ MENU_E_ORIENT    = $14          ; a bar that is not HORIZONTAL, a drop-down that
 ;   DB_TITLE    $20 string: the title, in the dialog's top cell row, which takes colours of
 ;                   its own. GEOS has no title command, so $20 is MFC's own, clear of
 ;                   const.inc's numbers (OK 1 ... DB_USR_ROUT 19)
+;   DB_DEFAULT  $22 button: the default button, DB_OK or DB_CANCEL as the word. Also MFC's own.
+;                   It takes no room. Without it the default is OK, or Cancel with no OK button;
+;                   the last one counts.
+; The default button has a border DLG_BORDER pixels thick. The focus, a dotted line under the
+; label, starts on it; Tab moves the focus to the other button, and Return presses the button
+; that has it. ESC does nothing.
 ; The layout, in cell rows: the title's, a blank one, one for each DBTXTSTR and DB_GETSTRING in
 ; table order, a blank one, the buttons', a blank one (the first two are there with no title
 ; too). The width is the widest of the title, the text lines, the field (FLD_CELLS) and the
@@ -142,8 +148,9 @@ MENU_E_ORIENT    = $14          ; a bar that is not HORIZONTAL, a drop-down that
 ; down to a cell). There is one button of each kind: a repeated DB_OK or DB_CANCEL adds
 ; nothing. A repeated title draws over the first.
 ; The limits: 80 columns, and by width the rows of DLG_ROWS_40 / _60 / _80 (the largest whose
-; colours fit the blanking lines); at least one button; one field; no other command byte; the 0 within
-; the table's first 256 bytes, which is as far as the 8-bit offset reads.
+; colours fit the blanking lines); at least one button; one field; a DB_DEFAULT that
+; names a button the table has; no other command byte; the 0 within the table's first 256
+; bytes, which is as far as the 8-bit offset reads.
 SET_DB_POS       = $00          ; form byte (const.inc): the position is the table's
 DEF_DB_POS       = $80          ;   centred
 DB_OK            = 1            ; GEOS const.inc: OK = 1
@@ -151,6 +158,7 @@ DB_CANCEL        = 2            ; GEOS const.inc: CANCEL = 2
 DBTXTSTR         = 11           ; GEOS const.inc: DBTXTSTR = 11
 DB_GETSTRING     = 13           ; GEOS const.inc: DBGETSTRING = 13
 DB_TITLE         = $20          ; MFC's own (GEOS has none)
+DB_DEFAULT       = $22          ; MFC's own
 DLG_HDR          = 3            ; header bytes: form, column, row
 DLG_CMD_SIZE     = 3            ; bytes a command: the command, a word
 DLG_ATTR         = $70          ; the dialog's colours: foreground 0 on background 7
@@ -158,6 +166,9 @@ DLG_TITLE_ATTR   = $1F          ; its title row: foreground 15 (white) on backgr
 DLG_BUTTON_ATTR  = $0F          ; a button: foreground 15 on background 0
 DLG_BUTTON_W     = 8            ; a button's width in cells (64 pixels; one cell row tall)
 DLG_BUTTON_GAP   = 2            ; cells between two buttons: adjacent, they would look like one
+DLG_BORDER       = 2            ; the default button's border, pixels thick, inside its cells
+DLG_FOCUS_ROW    = 12           ; the focus mark: a pixel row of the button, under the label's
+DLG_FOCUS_DOTS   = $AA          ;   ink (rows 2-11), and its byte in each cell but the end ones
 DLG_MARGIN       = 2            ; cells between the widest part and the dialog's edge, each side
 DLG_FIXED_ROWS   = 5            ; the rows that are not text: title, blank, blank, buttons, blank
 SCREEN_ROWS      = 25           ; the screen's height in cells
@@ -176,6 +187,7 @@ DLG_E_NOEND      = $23          ; no 0 byte within the 8-bit table offset
 DLG_E_WIDE       = $24          ; wider than 80 columns
 DLG_E_OPEN       = $25          ; a dialog is already open
 DLG_E_FIELDS     = $26          ; more than one DB_GETSTRING
+DLG_E_DEFAULT    = $27          ; DB_DEFAULT names a button the table does not have, or none
 DLG_MAX_BANDS    = 7            ; there are seven spare sets
 SPARE_FIRST      = 9            ; the spare font sets are 9-15 (sets 0-8 hold the plane)
 FLD_CELLS        = 14           ; a text field's width in cells: 12 of the font's widest glyphs
@@ -268,7 +280,7 @@ TXT_PTR          = $54          ; 2  GUI_TEXT: the string (and the font loader's
 TXT_ROWP         = $56          ; 2  GUI_GLYPH: the strip byte under the glyph's first column, this row
 TXT_T            = $58          ;    GUI_GLYPH: the row's bits, high byte
 TXT_R            = $59          ;    GUI_GLYPH: the row's bits, low byte
-TXT_N            = $5A          ;    (free: GUI_GLYPH counts its rows in X)
+TXT_N            = $5A          ;    (GUI_GLYPH counts its rows in X: DCK_DEF's)
 MENU_PTR         = $52          ; 2  the menu table being read. Shares PAINT_BAND:
                                 ;   GUI_PAINT_DESKTOP runs only in GUI_OPEN, never with a
                                 ;   menu table in hand (the 22-byte budget has no spare)
@@ -291,6 +303,8 @@ DCK_CH           = MAP_BIT      ;    (while the table is read: its text rows)
 DCK_CMD          = MAP_FONT     ;    offset of the command being read
 DCK_GROUP        = MAP_FONT+1   ;    the button row's width in cells
 DCK_FLD          = MAP_TMP      ;    non-zero: the table has a text field
+DCK_DEF          = TXT_N        ;    the default button: 0 OK, 1 Cancel. (While the table is read:
+                                ;    0 not named, 1 OK, 2 Cancel, $80 a word that is neither)
 
 ; ---- state page $0400-$07FF ----
 BAND_SET         = $0400        ; 16 B: font set of each band, indexed by band (9 used)
@@ -382,6 +396,7 @@ DEC_REC          = $0487        ; the next record WIN_FILL_STEP looks at; WIN_N 
 RUN_QUIT         = $0488        ; non-zero: GUI_RUN returns (GUI_END_RUN sets it, GUI_RUN clears it)
 SEL_SLOT         = $0489        ; the selected icon's slot, $FF none (GUI_WIN_CLICK)
 FLD_ON           = $048A        ; non-zero: the open dialog has a text field (every open writes it)
+DLG_FOCUS        = $048B        ; the button with the focus: 0 OK, 1 Cancel (every open writes it)
 ; The open dialog, $0490-$04CF (GUI_DLG_OPEN and GUI_DLG_CLOSE; see "Dialogs" below).
 DLG_FIRST        = $0490        ; (the first byte of the block, for the asserts)
 DLG_TBL          = $0490        ; 2  the open dialog's table
@@ -450,7 +465,7 @@ WIN_REC          = $0680        ; 384 B: the listing, 24 records of 16 bytes (Qu
 WIN_MAX          = 24
 WIN_RECSZ        = 16
 
-; Free: $048B-$048F and $0509-$05FF, 252 bytes.
+; Free: $048C-$048F and $0509-$05FF, 251 bytes.
 ; Nothing new overlaps what was there, and the build fails if it does. The state page runs BAND_SET ($0400) ...
 ; BAR_X ($0472-$0481), the bar's table ($0482-$0483), then the dialog block, the window's,
 ; the text field's at $0500 and the free bytes after it, and the copy buffer; zero page
@@ -465,6 +480,7 @@ WIN_RECSZ        = 16
 .assert RUN_QUIT > DEC_W && RUN_QUIT <> DEC_REC && RUN_QUIT < DLG_FIRST, error, "the quit flag overlaps"
 .assert SEL_SLOT > DEC_W && SEL_SLOT > DEC_REC && SEL_SLOT > RUN_QUIT && SEL_SLOT < DLG_FIRST, error, "the selected slot overlaps"
 .assert FLD_ON > SEL_SLOT && FLD_ON < DLG_FIRST, error, "the text field's flag overlaps"
+.assert DLG_FOCUS > FLD_ON && DLG_FOCUS < DLG_FIRST, error, "the focused button overlaps"
 .assert FLD_FIRST > PAT_BUF + 7 && FLD_BUF = FLD_FIRST && FLD_BUF + 2 = FLD_LEN && FLD_LEN + 1 = FLD_CX && FLD_CX + 1 = FLD_CY && FLD_CY + 1 = FLD_PEN && FLD_PEN + 2 = FLD_ESC && FLD_ESC + 1 = FLD_I && FLD_I = FLD_LAST, error, "the text field's block is mis-sized or overlaps PAT_BUF"
 .assert FLD_LAST < $05FF && FLD_LAST < DLG_BUF, error, "the text field's state overlaps the tests' mark at $05FF or the copy buffer"
 .assert HDR_CODE <= DLG_BUF_SIZE, error, "a GUI header does not fit the buffer WIN_HEADER reads it into"
@@ -2194,10 +2210,11 @@ GUI_DEMO_DIALOG:
         RTS
 ; ----------------------------------------------------------------
 ; GUI_DIALOG - open the dialog at table A/X, run its modal loop until a button is
-; clicked (or Return: OK, or Cancel in a dialog with no OK button) and close it. Entry
-; table slot $B009. Returns A = DLG_R_OK or DLG_R_CANCEL, carry clear; a refused dialog
+; clicked or Return presses the one with the focus, and close it. The focus starts on the
+; default button (DB_DEFAULT's; without one OK, or Cancel in a dialog with no OK button), and
+; Tab moves it to the other. Entry table slot $B009. Returns A = DLG_R_OK or DLG_R_CANCEL, carry clear; a refused dialog
 ; returns A = its DLG_E_* at once, carry set, no loop. Clobbers X, Y. ESC does
-; nothing (no key but Return acts, but for a text field's). Its own loop in GUI_IDLE's shape, with VEC_MOUSE and VEC_MAIN swapped
+; nothing (no key but Return and Tab acts, but for a text field's). Its own loop in GUI_IDLE's shape, with VEC_MOUSE and VEC_MAIN swapped
 ; for its life: a press anywhere but OK or Cancel does nothing, other keys are drained,
 ; nothing runs per pass but the processes. Run from an item's routine, so the menu is already closed.
 ; ----------------------------------------------------------------
@@ -2230,17 +2247,20 @@ GUI_DLG_IDLE:
         JSR GUI_CALL_MOUSE
 @keys:  JSR K_GET_KEYSTROKE
         BCC @main
-        CMP #$0D                ; Return: the default button
+        LDX DLG_DONE            ; a button was pressed: a key queued after it is not
+        BNE @keys               ;   for this dialog
+        CMP #$0D                ; Return: the button with the focus
         BEQ @cr
-        LDX FLD_ON              ; every other key is the text field's, or with no field
+        CMP #$09                ; Tab: the focus to the other button
+        BNE @fld
+        JSR DLG_TAB             ;   (keeps A: the field sees the key too, and ignores it)
+@fld:   LDX FLD_ON              ; every other key is the text field's, or with no field
         BEQ @keys               ;   is drained and does nothing
         JSR FLD_KEY
         BRA @keys
-@cr:    LDA #DLG_R_OK
-        LDX DLG_BTNH
-        BNE @ret
-        LDA #DLG_R_CANCEL       ; no OK button: Cancel is the only one there is
-@ret:   STA DLG_DONE
+@cr:    LDA DLG_FOCUS
+        INC A                   ; (DLG_R_OK = index 0 + 1, DLG_R_CANCEL = index 1 + 1)
+        STA DLG_DONE
         BRA @keys
 @main:
         JSR GUI_PROCS_RUN       ; called here, not through VEC_MAIN: the dialog swaps that
@@ -2331,6 +2351,8 @@ GUI_DLG_OPEN:
         LDA DCK_BTNS
         AND #2
         STA DLG_BTNH+1
+        LDA DCK_DEF             ;   the focus on the default,
+        STA DLG_FOCUS
         LDA DLG_CW              ;   the group centred, the table's first on the left
         SEC
         SBC DCK_GROUP
@@ -2448,9 +2470,9 @@ GUI_DLG_OPEN:
 ; ----------------------------------------------------------------
 ; DLG_CHECK - check the dialog table at MENU_PTR against every limit and lay it out (the
 ; rules are with the table's format, at the top of this file). Carry clear: DCK_CX..DCK_CH
-; its rectangle, DCK_BTNS, DCK_FIRST and DCK_GROUP its buttons. Carry set: A = why it is
+; its rectangle, DCK_BTNS, DCK_FIRST, DCK_GROUP and DCK_DEF its buttons. Carry set: A = why it is
 ; refused (DLG_E_*). Writes only zero page. The checks go in table order (a command, the end
-; byte), then the buttons, the width, the height.
+; byte), then the buttons, the default, the width, the height.
 ; ----------------------------------------------------------------
 DLG_CHECK:
         STZ DCK_W
@@ -2458,6 +2480,7 @@ DLG_CHECK:
         STZ DCK_BTNS
         STZ DCK_CH              ; counts the text rows: the lines and the field
         STZ DCK_FLD
+        STZ DCK_DEF
         LDY #DLG_HDR
 @cmd:   LDA (MENU_PTR),Y
         BEQ @end
@@ -2476,9 +2499,13 @@ DLG_CHECK:
         BEQ @line
         CMP #DB_GETSTRING
         BEQ @field
+        CMP #DB_DEFAULT
+        BEQ @dflt
         LDA #DLG_E_COMMAND
         SEC
         RTS
+@dflt:  JSR DCK_DEF_WORD
+        BRA @next
 @two:   LDA #DLG_E_FIELDS
         SEC
         RTS
@@ -2524,8 +2551,11 @@ DLG_CHECK:
         BNE @some
         LDA #DLG_E_NOBUTTON
         SEC
-        RTS
-@some:  LDX #DLG_BUTTON_W
+@ref:   RTS
+@some:  JSR DCK_DEF_PICK
+        BCS @ref                ; the default is not one of them
+        LDX #DLG_BUTTON_W
+        LDA DCK_BTNS
         CMP #3
         BNE @group
         LDX #2 * DLG_BUTTON_W + DLG_BUTTON_GAP
@@ -3030,7 +3060,8 @@ DLG_FILL_COLOURS:
 
 ; ----------------------------------------------------------------
 ; DLG_COMMANDS - draw the table's commands (into the copies), each where the layout puts it:
-; DLG_CX..DLG_CH and DLG_BTNX/Y are set, and DLG_CHECK has passed every command byte.
+; DLG_CX..DLG_CH, DLG_BTNX/Y and DLG_FOCUS are set, and DLG_CHECK has passed every command
+; byte. Then the default button's border and the focus mark (DLG_MARKS).
 ; ----------------------------------------------------------------
 DLG_COMMANDS:
         STZ FLD_ON              ; no field yet
@@ -3053,6 +3084,8 @@ DLG_COMMANDS:
         BEQ @title
         CMP #DB_GETSTRING
         BEQ @field
+        CMP #DB_DEFAULT
+        BEQ @done               ; (DLG_CHECK read it)
         LDX DLG_ROW             ; DBTXTSTR: the next text row
         INC DLG_ROW
         BRA @str
@@ -3072,7 +3105,7 @@ DLG_COMMANDS:
         ADC #DLG_CMD_SIZE
         STA DLG_CMD
         BRA @cmd
-@end:   RTS
+@end:   JMP DLG_MARKS
 @field: JSR FLD_OPEN
         BRA @done
 @btn:   STX DLG_N               ; (no fill is running: DLG_N is free here)
@@ -4526,6 +4559,152 @@ GUI_CARET:
 .assert CARET_TOP >= 1 && CARET_TOP + CARET_ROWS <= 15, error, "the caret is not inside the outline"
 .assert 2 + FLD_MAX * 9 < FLD_CELLS * 8 - 1, error, "a full field's caret does not fit inside the outline"
 
+; ----------------------------------------------------------------
+; The default button and the focus. The default's border is drawn once, as the dialog opens;
+; the focus mark moves with DLG_FOCUS. Both are pixels in the button's own colours, so they add
+; no colour write to the blanking lines'. At the open they go into the bands' copies, and Tab's
+; to what shows, as the text field's do (see there). None of it runs at start-up.
+; ----------------------------------------------------------------
+
+; DCK_DEF_WORD - DLG_CHECK's DB_DEFAULT: the command at offset Y's word into DCK_DEF. It is
+; judged after the whole table is read, when the buttons are known.
+DCK_DEF_WORD:
+        INY
+        LDA (MENU_PTR),Y
+        TAX
+        INY
+        LDA (MENU_PTR),Y
+        BNE @bad
+        TXA
+        BEQ @bad                ; (0 here would read as no DB_DEFAULT)
+        CMP #DB_CANCEL + 1
+        BCC @set
+@bad:   LDA #$80
+@set:   STA DCK_DEF
+        RTS
+
+; DCK_DEF_PICK - DLG_CHECK's default button, from DCK_DEF as read and DCK_BTNS: carry clear,
+; DCK_DEF = its index; carry set, A = DLG_E_DEFAULT, the table does not have it.
+DCK_DEF_PICK:
+        LDA DCK_DEF
+        BNE @named
+        LDA DCK_BTNS            ; not named: OK, or Cancel with no OK button
+        AND #1
+        EOR #1
+        BRA @set
+@named: AND DCK_BTNS            ; ($80 is no button's bit)
+        BEQ @bad
+        LSR                     ; 1 or 2 to the index, 0 or 1
+@set:   STA DCK_DEF
+        CLC
+        RTS
+@bad:   LDA #DLG_E_DEFAULT
+        SEC
+        RTS
+.assert DB_OK = 1 && DB_CANCEL = 2, error, "a button's command is not its bit in DCK_BTNS"
+
+; DLG_MARKS - the open's marks, over the labels already drawn: the border on the button
+; DLG_FOCUS names, which is the default, then the focus mark on it. A button's cells follow one
+; another in the font set, 16 bytes each.
+DLG_MARKS:
+        JSR DLG_BTN_AT
+        LDX #DLG_BUTTON_W
+@cell:  JSR @edge               ; the top rows,
+        LDA #$C0                ;   the left side in the first cell,
+        CPX #DLG_BUTTON_W
+        BEQ @side
+        LDA #$03                ;   the right side in the last,
+        CPX #1
+        BNE @foot
+@side:  STA MAP_TMP
+        LDA #DLG_BORDER
+        TSB MAP_FONT
+@row:   JSR GUI_SEEK
+        LDA VREG_FONT_DATA
+        ORA MAP_TMP             ; (the label may have ink in the same byte)
+        PHA
+        JSR GUI_SEEK            ; the read moved the port on
+        PLA
+        STA VREG_FONT_DATA
+        INC MAP_FONT            ; (inside the cell: no carry)
+        LDA MAP_FONT
+        AND #$0F
+        CMP #16 - DLG_BORDER
+        BNE @row
+@foot:  LDA #16 - DLG_BORDER
+        TSB MAP_FONT
+        JSR @edge               ;   and the bottom rows
+        LDA MAP_FONT
+        AND #$F0
+        STA MAP_FONT
+        JSR DLG_NEXT_CELL
+        DEX
+        BNE @cell
+        BRA DLG_MARK_ON
+@edge:  JSR GUI_SEEK
+        LDA #$FF
+        STA VREG_FONT_DATA
+        STA VREG_FONT_DATA
+        RTS
+.assert DLG_BORDER = 2, error, "DLG_MARKS draws a border 2 pixels thick"
+
+; DLG_TAB - the focus, and its mark, to the other button, if there is one. Keeps A.
+DLG_TAB:
+        LDX DLG_BTNH
+        BEQ @r
+        LDX DLG_BTNH+1
+        BEQ @r
+        PHA
+        LDA #0
+        JSR DLG_MARK            ; off the old one
+        LDA DLG_FOCUS
+        EOR #1
+        STA DLG_FOCUS
+        JSR DLG_MARK_ON
+        PLA
+@r:     RTS
+
+; DLG_MARK_ON - draw the focus mark on button DLG_FOCUS. DLG_MARK - its bytes to A: 0 clears it.
+; Nothing else has a pixel there.
+DLG_MARK_ON:
+        LDA #DLG_FOCUS_DOTS
+DLG_MARK:
+        PHA
+        JSR DLG_BTN_AT
+        PLY
+        LDA #DLG_FOCUS_ROW
+        TSB MAP_FONT
+        LDX #DLG_BUTTON_W - 2   ; the cells between the first and the last
+@cell:  JSR DLG_NEXT_CELL
+        JSR GUI_SEEK
+        STY VREG_FONT_DATA
+        DEX
+        BNE @cell
+        RTS
+.assert DLG_FOCUS_ROW >= DLG_BORDER && DLG_FOCUS_ROW < 16 - DLG_BORDER, error, "the focus mark is on the border"
+
+; DLG_BTN_AT - MAP_FONT = button DLG_FOCUS's first byte, its top-left cell's top row.
+DLG_BTN_AT:
+        LDX DLG_FOCUS
+        LDY DLG_BTNX,X
+        LDA DLG_BTNY,X
+        TAX
+        TYA
+        JSR GUI_PEN_AT
+        JMP GUI_MAP
+
+; DLG_NEXT_CELL - MAP_FONT to the same byte of the next cell on. Keeps X and Y.
+DLG_NEXT_CELL:
+        LDA MAP_FONT
+        CLC
+        ADC #16
+        STA MAP_FONT
+        BCC @r
+        INC MAP_FONT+1
+@r:     RTS
+
+.export DB_DEFAULT, DLG_E_DEFAULT, DLG_FOCUS
+.export DCK_DEF_WORD, DCK_DEF_PICK, DLG_MARKS, DLG_TAB, DLG_MARK_ON, DLG_MARK, DLG_BTN_AT, DLG_NEXT_CELL
 .export DB_GETSTRING, DLG_E_FIELDS, FLD_ON, FLD_FIRST, FLD_LAST
 .export FLD_OPEN, FLD_START, FLD_RESTART, FLD_CLOSE, FLD_KEY, FLD_PTR, FLD_DRAW, GUI_CARET, DESK_PROCS
 

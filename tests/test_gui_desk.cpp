@@ -1927,10 +1927,41 @@ namespace
             return l;
         }
 
+        // DB_DEFAULT ($22), whose Cmd here has the button's label as its text: "OK" or "Cancel".
+        static constexpr int kDefault = 0x22;
+        // The button that is d's default, 0 OK or 1 Cancel: the one the last DB_DEFAULT names,
+        // or with none OK, if d has it.
+        static int defaultOf(const Dialog &d)
+        {
+            int named = -1;
+            bool ok = false;
+            for (const Cmd &c : d.cmds)
+            {
+                if (c.op == kDefault) named = c.text == "OK" ? 0 : 1;
+                ok = ok || c.op == kOk;
+            }
+            return named >= 0 ? named : ok ? 0 : 1;
+        }
+        // A button is 64x16 pixels. The default's border is its outermost 2; the focus mark is
+        // every other pixel of row 12, but for the first and last 8 columns.
+        static bool inBorder(int x, int y) { return x < 2 || x >= 62 || y < 2 || y >= 14; }
+        static bool inFocusMark(int x, int y) { return y == 12 && x >= 8 && x < 56 && x % 2 == 0; }
+        // Both marks over the w-pixel wide image of dialog d at l: the focus is on button
+        // `focus`, or for -1 on the default.
+        static void putMarks(std::vector<uint8_t> &image, int w, const Dialog &d, const Layout &l, int focus)
+        {
+            const int def = defaultOf(d), on = focus < 0 ? def : focus;
+            for (int b : {0, 1})
+                for (int y = 0; y < 16; ++y)
+                    for (int x = 0; x < 64; ++x)
+                        if ((b == def && inBorder(x, y)) || (b == on && inFocusMark(x, y)))
+                            image.at(size_t((l.ch - 2) * 16 + y) * size_t(w) + size_t((l.btn[b] - l.cx) * 8 + x)) = 1;
+        }
+
         // Dialog d shows at l: its cells' colours and every pixel (background but for its
-        // strings and button labels), and outside it the colours `around` (the whole plane's,
-        // from before the open).
-        void expectShown(const Dialog &d, const Layout &l, const std::vector<uint8_t> &around)
+        // strings, button labels and the marks of the default and of the focus, as putMarks),
+        // and outside it the colours `around` (the whole plane's, from before the open).
+        void expectShown(const Dialog &d, const Layout &l, const std::vector<uint8_t> &around, int focus = -1)
         {
             const int w = l.cw * 8, h = l.ch * 16, btnRow = l.cy + l.ch - 2;
             std::vector<uint8_t> want(size_t(w) * size_t(h), 0);
@@ -1953,6 +1984,7 @@ namespace
             }
             if (l.btn[0] >= 0) put("OK", (l.btn[0] - l.cx) * 8 + 24, h - 32);
             if (l.btn[1] >= 0) put("Cancel", (l.btn[1] - l.cx) * 8 + 16, h - 32);
+            putMarks(want, w, d, l, focus);
             for (int y = 0; y < 25; ++y)
                 for (int x = 0; x < 80; ++x)
                 {
@@ -1970,7 +2002,7 @@ namespace
             for (int y = 0; y < h; ++y)
                 for (int x = 0; x < w; ++x)
                     wrong += shownPixel(font, l.cx * 8 + x, l.cy * 16 + y) != want[size_t(y) * size_t(w) + size_t(x)];
-            EXPECT_EQ(wrong, 0) << "dialog pixels differ from background plus its text";
+            EXPECT_EQ(wrong, 0) << "dialog pixels differ from background plus its text and marks";
         }
         void expectRect(const Layout &l)
         {
@@ -2279,7 +2311,8 @@ namespace
         }
 
         // Criterion 3: what shows is the dialog -- its colours, and every pixel background
-        // but the title, the text and the OK and Cancel labels, set in the proportional font.
+        // but the title, the text, the OK and Cancel labels, set in the proportional font, and
+        // OK's marks: it is the default and has the focus.
         for (int y = cy_; y < cy_ + ch_; ++y)
             for (int x = cx_; x < cx_ + cw_; ++x)
                 ASSERT_EQ(colour(x, y), wantColour(x, y)) << "cell " << x << "," << y;
@@ -2301,6 +2334,9 @@ namespace
         put(d.cmds[1].text, 16, 32);                       // the first text line (the rest are empty)
         put("OK", kOkCol * 8 + 24, 128);
         put("Cancel", kCancelCol * 8 + 16, 128);
+        for (int y = 0; y < 16; ++y)                       // the default's border and the focus, on OK
+            for (int x = 0; x < 64; ++x)
+                if (inBorder(x, y) || inFocusMark(x, y)) want[size_t(128 + y) * size_t(w) + size_t(kOkCol * 8 + x)] = 1;
         long px = 0, ink = 0;
         for (int y = 0; y < h; ++y)
             for (int x = 0; x < w; ++x)
@@ -8223,9 +8259,9 @@ namespace
         }
         bool shows(const std::string &text, bool caret) { return shownField() == fieldImage(text, caret); }
 
-        // The whole dialog, field and all, over the colours `around`.
+        // The whole dialog, field and marks and all, over the colours `around`. focus: as putMarks.
         void expectFieldDialog(const Dialog &d, const Layout &l, const std::vector<uint8_t> &around,
-                               const std::string &text, bool caret)
+                               const std::string &text, bool caret, int focus = -1)
         {
             const int w = l.cw * 8, h = l.ch * 16;
             std::vector<uint8_t> want(size_t(w) * size_t(h), 0);
@@ -8246,6 +8282,7 @@ namespace
             }
             if (l.btn[0] >= 0) put(want, w, "OK", (l.btn[0] - l.cx) * 8 + 24, h - 32);
             if (l.btn[1] >= 0) put(want, w, "Cancel", (l.btn[1] - l.cx) * 8 + 16, h - 32);
+            Base::putMarks(want, w, d, l, focus);
             const std::vector<uint8_t> font = this->readSetsKeep(0, 16);
             long wrong = 0;
             for (int y = 0; y < h; ++y)
@@ -8981,5 +9018,586 @@ namespace
             at += 3;
         }
         EXPECT_EQ(lbl("GUI_DESKTOP"), 0xB000 + at) << "the entry table grew";
+    }
+
+    // ---- the default button and the focus (GUI slice 8, bd_6502kern-159) -------------
+    // DB_DEFAULT ($22), Tab and Return: docs/gui_os_design.md, Question 3, "Dialogs". A Dialog
+    // here names the default by its label (defaultOf).
+    template <class Base>
+    class WithDefault : public WithField<Base>
+    {
+    protected:
+        using Field = WithField<Base>;
+        using typename Base::Cmd;
+        using typename Base::Dialog;
+        using typename Base::Layout;
+        using Base::box_;
+        using Base::dlgIdle_;
+        using Base::frames_;
+        using Base::idle_;
+        using Base::peek;
+        using Base::poke;
+        using Field::kField;
+        using Field::kLine;
+        using Field::lbl;
+
+        // This bead's routines, all of them.
+        static constexpr const char *kMarkRoutines[] = {"DCK_DEF_WORD", "DCK_DEF_PICK", "DLG_MARKS", "DLG_TAB",
+                                                        "DLG_MARK_ON", "DLG_MARK", "DLG_BTN_AT", "DLG_NEXT_CELL"};
+
+        static const char *label(int button) { return button == 0 ? "OK" : "Cancel"; }
+        // Two lines and the buttons, the default named before them (def -1: not named).
+        static Dialog ask(int def, bool okFirst = true, bool field = false)
+        {
+            Dialog d{{{Base::kTitle, "Delete"}, {kLine, "Delete it?"}}};
+            if (field) d.cmds.push_back({kField, "NAME"});
+            if (def >= 0) d.cmds.push_back({Base::kDefault, label(def)});
+            d.cmds.push_back({okFirst ? Base::kOk : Base::kCancel, ""});
+            d.cmds.push_back({okFirst ? Base::kCancel : Base::kOk, ""});
+            return d;
+        }
+        static Dialog only(int button, bool named)
+        {
+            Dialog d{{{kLine, "One button"}, {button == 0 ? Base::kOk : Base::kCancel, ""}}};
+            if (named) d.cmds.push_back({Base::kDefault, label(button)});
+            return d;
+        }
+
+        // The words of the DB_DEFAULT commands of d, whose table is at `table`: the button's number.
+        void pokeDefaults(const Dialog &d, uint16_t table)
+        {
+            for (size_t k = 0; k < d.cmds.size(); ++k)
+                if (d.cmds[k].op == Base::kDefault) pokeWord(table, k, uint16_t(d.cmds[k].text == "OK" ? 1 : 2));
+        }
+        void pokeWord(uint16_t table, size_t k, uint16_t word)
+        {
+            poke(uint16_t(table + 3 + 3 * k + 1), uint8_t(word & 0xFF));
+            poke(uint16_t(table + 3 + 3 * k + 2), uint8_t(word >> 8));
+        }
+
+        // GUI_DIALOG on d from DESK's idle loop, to its first pass.
+        void openAsk(const Dialog &d)
+        {
+            this->runToIdle();
+            this->pokeFieldDialog(d);
+            pokeDefaults(d, Base::kTable);
+            auto *cpu = box_.getCpu();
+            const uint16_t ret = uint16_t(idle_ - 1);
+            cpu->pushByte(uint8_t(ret >> 8));
+            cpu->pushByte(uint8_t(ret & 0xFF));
+            cpu->reg.PC = lbl("GUI_DIALOG");
+            cpu->reg.A = Base::kTable & 0xFF;
+            cpu->reg.X = Base::kTable >> 8;
+            for (long n = 0; cpu->reg.PC != dlgIdle_; ++n)
+            {
+                ASSERT_LT(n, 5'000'000L) << "the dialog never opened";
+                ASSERT_NE(cpu->reg.PC, idle_) << "refused, code $" << std::hex << int(cpu->reg.A);
+                this->tick();
+            }
+            this->at(d);
+        }
+
+        // Button b's 64x16 pixels as the screen shows them, and its label's alone.
+        std::vector<uint8_t> shownButton(const Layout &l, int b)
+        {
+            const std::vector<uint8_t> font = this->readSetsKeep(0, 16);
+            std::vector<uint8_t> out;
+            for (int y = 0; y < 16; ++y)
+                for (int x = 0; x < 64; ++x)
+                    out.push_back(uint8_t(this->shownPixel(font, l.btn[b] * 8 + x, (l.cy + l.ch - 2) * 16 + y)));
+            return out;
+        }
+        std::vector<uint8_t> labelOnly(int b)
+        {
+            std::vector<uint8_t> out(64 * 16, 0);
+            this->put(out, 64, label(b), b == 0 ? 24 : 16, 0);
+            return out;
+        }
+        // Button b shows its label, with the border or none and the focus mark or none.
+        void expectButton(const Layout &l, int b, bool border, bool focus)
+        {
+            const std::vector<uint8_t> got = shownButton(l, b), text = labelOnly(b);
+            long inked = 0, edge = 0, mark = 0, other = 0;
+            for (int y = 0; y < 16; ++y)
+                for (int x = 0; x < 64; ++x)
+                {
+                    const size_t i = size_t(y * 64 + x);
+                    if (Base::inBorder(x, y)) edge += got[i] != (border ? 1 : 0);
+                    else if (Base::inFocusMark(x, y)) mark += got[i] != (focus ? 1 : 0);
+                    else if (text[i]) inked += got[i] != 1;
+                    else other += got[i];
+                }
+            EXPECT_EQ(edge, 0) << label(b) << ": pixels that are not " << (border ? "its border" : "clear of a border");
+            EXPECT_EQ(mark, 0) << label(b) << ": pixels that are not " << (focus ? "the focus mark" : "clear of the focus mark");
+            EXPECT_EQ(inked, 0) << label(b) << ": label pixels lost";
+            EXPECT_EQ(other, 0) << label(b) << ": pixels that are no part of it";
+        }
+        // Is byte i of screenBytes() in one of d's buttons' cells?
+        static bool inButtons(const Layout &l, size_t i)
+        {
+            const int row = l.cy + l.ch - 2;
+            for (int b : l.btn)
+            {
+                const size_t first = size_t(row / 3) * 3840 + size_t((row % 3) * 80 + b) * 16;
+                if (b >= 0 && i >= first && i < first + 8 * 16) return true;
+            }
+            return false;
+        }
+        void tabs(int n)
+        {
+            for (int k = 0; k < n; ++k) ASSERT_NO_FATAL_FAILURE(this->keys("\t"));
+        }
+    };
+
+    class DefaultTest : public WithDefault<DialogTableTest> {};
+
+    // Criterion 1.
+    TEST_F(DefaultTest, ReturnGivesTheButtonDbDefaultNamesAndAClickTheButtonClicked)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootRefusals());
+        for (int def : {0, 1})
+            for (bool okFirst : {true, false})
+                for (bool field : {false, true})
+                {
+                    SCOPED_TRACE(std::string(label(def)) + " the default, " + (okFirst ? "OK first" : "Cancel first") +
+                                 (field ? ", a field" : ""));
+                    const Dialog d = ask(def, okFirst, field);
+                    for (int how : {2, 0, 1})
+                    {
+                        ASSERT_NO_FATAL_FAILURE(openAsk(d));
+                        EXPECT_EQ(finish(d, how), how == 2 ? def + 1 : how + 1)
+                            << (how == 2 ? "Return" : how == 0 ? "a click on OK" : "a click on Cancel");
+                        ASSERT_EQ(peek(DLG_OPEN), 0);
+                    }
+                }
+    }
+
+    TEST_F(DefaultTest, TheLastDbDefaultCountsWhereverItStandsInTheTable)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootRefusals());
+        for (int last : {0, 1})
+        {
+            SCOPED_TRACE(label(last));
+            const Cmd first{kDefault, label(1 - last)}, again{kDefault, label(last)};
+            for (const Dialog &d : {Dialog{{first, again, {kText, "x"}, {kOk, ""}, {kCancel, ""}}},
+                                    Dialog{{{kText, "x"}, {kOk, ""}, first, {kCancel, ""}, again}}})
+            {
+                const Layout l = layoutOf(d);
+                ASSERT_EQ(l.ch, 6) << "a row for DB_DEFAULT";
+                ASSERT_EQ(l.cw, 22);
+                ASSERT_NO_FATAL_FAILURE(openAsk(d));
+                expectRect(l);
+                EXPECT_EQ(finish(d, 2), last + 1);
+            }
+        }
+    }
+
+    // Criterion 2. (That mfc.inc and mfcgui.h name the code: the gui_abi test.)
+    TEST_F(DefaultTest, ADefaultTheTableDoesNotHaveOrThatIsNoButtonIsRefusedUntouched)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootRefusals());
+        ASSERT_TRUE(labels_.count("DLG_E_DEFAULT"));
+        EXPECT_EQ(labels_.at("DLG_E_DEFAULT"), 0x27);
+        struct Case { const char *what; std::vector<int> buttons; int word; };
+        const std::vector<Case> cases = {{"Cancel, of OK alone", {kOk}, 2},      {"OK, of Cancel alone", {kCancel}, 1},
+                                         {"0", {kOk, kCancel}, 0},                {"3", {kOk, kCancel}, 3},
+                                         {"$80", {kOk, kCancel}, 0x80},           {"$0100", {kOk, kCancel}, 0x0100},
+                                         {"$0101", {kOk, kCancel}, 0x0101},       {"$8002", {kOk, kCancel}, 0x8002}};
+        for (const Case &c : cases)
+            for (bool before : {true, false})
+            {
+                SCOPED_TRACE(std::string(c.what) + (before ? ", before the buttons" : ", after them"));
+                Dialog d{{{kText, "x"}}};
+                if (before) d.cmds.push_back({kDefault, ""});
+                for (int b : c.buttons) d.cmds.push_back({b, ""});
+                if (!before) d.cmds.push_back({kDefault, ""});
+                pokeDialog(d);
+                pokeWord(kTable, before ? 1 : d.cmds.size() - 1, uint16_t(c.word));
+                ASSERT_NO_FATAL_FAILURE(expectDialogRefused(0x27));
+            }
+    }
+
+    // Criteria 1 and 2 together: of two DB_DEFAULTs the last is the one judged, good or bad.
+    TEST_F(DefaultTest, OfTwoDbDefaultsOnlyTheLastIsJudged)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootRefusals());
+        const Dialog d{{{kText, "x"}, {kDefault, ""}, {kCancel, ""}, {kDefault, ""}}};
+        for (int bad : {1, 0, 3, 0x0102})                    // OK, which it does not have, and no button
+        {
+            SCOPED_TRACE("word " + std::to_string(bad));
+            pokeDialog(d);
+            pokeWord(kTable, 1, 2);
+            pokeWord(kTable, 3, uint16_t(bad));
+            ASSERT_NO_FATAL_FAILURE(expectDialogRefused(0x27));
+            pokeWord(kTable, 1, uint16_t(bad));
+            pokeWord(kTable, 3, 2);
+            runToIdle();
+            ASSERT_NO_FATAL_FAILURE(start());
+            EXPECT_EQ(finish(d, 2), kRCancel);
+        }
+    }
+
+    // Criteria 3 and 4: the whole dialog, then each button's pixels by what they are for.
+    TEST_F(DefaultTest, TheDefaultAloneHasABorderAndOpensWithTheFocus)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootRefusals());
+        for (int b : {0, 1})                                 // the marks touch no label, nor each other
+        {
+            const std::vector<uint8_t> text = labelOnly(b);
+            for (int y = 0; y < 16; ++y)
+                for (int x = 0; x < 64; ++x)
+                    ASSERT_LE(int(text[size_t(y * 64 + x)]) + inBorder(x, y) + inFocusMark(x, y), 1) << x << "," << y;
+        }
+        struct Case { std::string what; Dialog d; int def; };
+        std::vector<Case> cases;
+        for (int def : {0, 1})
+        {
+            const std::string name = label(def);
+            cases.push_back({name + " named, OK first", ask(def, true), def});
+            cases.push_back({name + " named, Cancel first", ask(def, false), def});
+            cases.push_back({name + " the only button", only(def, false), def});
+            cases.push_back({name + " the only button, named", only(def, true), def});
+        }
+        cases.push_back({"not named, OK first", ask(-1, true), 0});
+        cases.push_back({"not named, Cancel first", ask(-1, false), 0});
+        const std::vector<uint8_t> around = colours(0, 0, 80, 25);
+        for (const Case &c : cases)
+        {
+            SCOPED_TRACE(c.what);
+            const Layout l = layoutOf(c.d);
+            ASSERT_NO_FATAL_FAILURE(openAsk(c.d));
+            ASSERT_NO_FATAL_FAILURE(expectShown(c.d, l, around));
+            for (int b : {0, 1})
+                if (l.btn[b] >= 0) expectButton(l, b, b == c.def, b == c.def);
+            EXPECT_EQ(finish(c.d, 2), c.def + 1);
+        }
+    }
+
+    TEST_F(DefaultTest, TheMarksAreTheSameWithATextField)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootRefusals());
+        const std::vector<uint8_t> around = colours(0, 0, 80, 25);
+        for (int def : {0, 1})
+        {
+            SCOPED_TRACE(label(def));
+            const Dialog d = ask(def, true, true);
+            ASSERT_NO_FATAL_FAILURE(openAsk(d));
+            ASSERT_NO_FATAL_FAILURE(expectFieldDialog(d, fieldLayout(d), around, "NAME", true));
+            EXPECT_EQ(finish(d, 2), def + 1);
+        }
+    }
+
+    // Criterion 5. planes() is the screen under the dialog (sets 0-8) and every colour;
+    // screenBytes() is what shows.
+    TEST_F(DefaultTest, TabMovesTheFocusMarkAloneAndTwoTabsPutTheScreenBack)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootRefusals());
+        scramble();
+        const std::vector<uint8_t> around = colours(0, 0, 80, 25);
+        for (int def : {0, 1})
+            for (bool okFirst : {true, false})
+            {
+                SCOPED_TRACE(std::string(label(def)) + (okFirst ? ", OK first" : ", Cancel first"));
+                const Dialog d = ask(def, okFirst);
+                const Layout l = layoutOf(d);
+                ASSERT_NO_FATAL_FAILURE(openAsk(d));
+                const std::vector<uint8_t> opened = screenBytes(), under = planes();
+                for (int round = 0; round < 2; ++round)
+                {
+                    ASSERT_NO_FATAL_FAILURE(tabs(1));
+                    ASSERT_NO_FATAL_FAILURE(expectShown(d, l, around, 1 - def));
+                    expectButton(l, def, true, false);
+                    expectButton(l, 1 - def, false, true);
+                    const std::vector<uint8_t> now = screenBytes();
+                    long outside = 0;
+                    for (size_t i = 0; i < now.size(); ++i) outside += now[i] != opened[i] && !inButtons(l, i);
+                    EXPECT_EQ(outside, 0) << "bytes outside the buttons' cells changed";
+                    EXPECT_TRUE(planes() == under) << "a colour, or a set under the dialog, changed";
+                    ASSERT_NO_FATAL_FAILURE(tabs(1));
+                    EXPECT_TRUE(screenBytes() == opened) << "two Tabs did not put the screen back";
+                    EXPECT_TRUE(planes() == under);
+                }
+                EXPECT_EQ(finish(d, 2), def + 1);
+            }
+    }
+
+    TEST_F(DefaultTest, TabInADialogWithOneButtonChangesNothing)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootRefusals());
+        const std::vector<uint8_t> around = colours(0, 0, 80, 25);
+        for (int button : {0, 1})
+        {
+            SCOPED_TRACE(label(button));
+            const Dialog d = only(button, false);
+            ASSERT_NO_FATAL_FAILURE(openAsk(d));
+            const std::vector<uint8_t> opened = screenBytes(), under = planes();
+            for (int n = 0; n < 3; ++n)
+            {
+                ASSERT_NO_FATAL_FAILURE(tabs(1));
+                EXPECT_TRUE(screenBytes() == opened) << "Tab changed the screen";
+                EXPECT_TRUE(planes() == under);
+            }
+            ASSERT_NO_FATAL_FAILURE(expectShown(d, layoutOf(d), around));
+            EXPECT_EQ(finish(d, 2), button + 1);
+        }
+    }
+
+    // Criterion 6.
+    TEST_F(DefaultTest, ReturnPressesTheButtonWithTheFocus)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootRefusals());
+        for (int def : {-1, 0, 1})
+            for (int n = 0; n <= 4; ++n)
+            {
+                SCOPED_TRACE((def < 0 ? std::string("not named") : label(def)) + ", Tabs: " + std::to_string(n));
+                const Dialog d = ask(def);
+                const int first = def < 0 ? 0 : def;
+                ASSERT_NO_FATAL_FAILURE(openAsk(d));
+                ASSERT_NO_FATAL_FAILURE(tabs(n));
+                EXPECT_EQ(finish(d, 2), (n % 2 ? 1 - first : first) + 1);
+            }
+    }
+
+    // Keys read in one pass: the first Return ends the dialog, and what follows it does nothing.
+    TEST_F(DefaultTest, KeysQueuedAfterReturnDoNotChangeTheButtonItPressed)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootRefusals());
+        struct Case { const char *keys; bool moved; };
+        for (int def : {0, 1})
+            for (const Case &c : {Case{"\r\t\r", false}, Case{"\t\r\t\r", true}, Case{"\t\r\r", true}})
+            {
+                SCOPED_TRACE(std::string(label(def)) + (c.moved ? ", a Tab first" : "") + ", " +
+                             std::to_string(std::strlen(c.keys)) + " keys");
+                const Dialog d = ask(def);
+                ASSERT_NO_FATAL_FAILURE(openAsk(d));
+                for (const char *p = c.keys; *p; ++p) box_.getPia()->addKeypress(uint8_t(*p));
+                for (const long end = frames_ + 8; box_.getCpu()->reg.PC != idle_ && frames_ < end;) tick();
+                ASSERT_EQ(box_.getCpu()->reg.PC, idle_) << "still open";
+                EXPECT_EQ(int(box_.getCpu()->reg.A), (c.moved ? 1 - def : def) + 1);
+                runFrames(3);
+            }
+    }
+
+    // Criterion 7. The focus stands first on the default and then on the other button.
+    TEST_F(DefaultTest, NoKeyButTabMovesTheFocusAndNoneButReturnCloses)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootRefusals());
+        const std::vector<uint8_t> around = colours(0, 0, 80, 25);
+        for (int def : {0, 1})
+            for (int moved : {0, 1})
+            {
+                SCOPED_TRACE(std::string(label(def)) + (moved ? ", after a Tab" : ""));
+                const Dialog d = ask(def);
+                const int on = moved ? 1 - def : def;
+                ASSERT_NO_FATAL_FAILURE(openAsk(d));
+                ASSERT_NO_FATAL_FAILURE(tabs(moved));
+                const std::vector<uint8_t> was = screenBytes();
+                const auto still = [&](const std::string &what) {
+                    SCOPED_TRACE(what);
+                    ASSERT_NE(peek(DLG_OPEN), 0) << "it closed the dialog";
+                    EXPECT_TRUE(screenBytes() == was) << "the screen changed";
+                };
+                ASSERT_NO_FATAL_FAILURE(keys("\x1B"));
+                ASSERT_NO_FATAL_FAILURE(still("a lone ESC"));
+                for (const char *seq : {"\x1B[A", "\x1B[B", "\x1B[C", "\x1B[D"})
+                {
+                    ASSERT_NO_FATAL_FAILURE(keys(seq));
+                    ASSERT_NO_FATAL_FAILURE(still(std::string("ESC ") + (seq + 1)));
+                    for (const char *p = seq; *p; ++p) ASSERT_NO_FATAL_FAILURE(keys(std::string(1, *p)));
+                    ASSERT_NO_FATAL_FAILURE(still(std::string("ESC ") + (seq + 1) + ", a byte a pass"));
+                }
+                for (int c = 1; c < 256; ++c)
+                    if (c != '\t' && c != '\r')
+                    {
+                        ASSERT_NO_FATAL_FAILURE(keys(std::string(1, char(c))));
+                        ASSERT_NO_FATAL_FAILURE(still("key " + std::to_string(c)));
+                    }
+                ASSERT_NO_FATAL_FAILURE(expectShown(d, layoutOf(d), around, on));
+                EXPECT_EQ(finish(d, 2), on + 1);
+            }
+    }
+
+    // Criterion 8.
+    TEST_F(DefaultTest, TabInADialogWithAFieldTypesNothingAndReturnKeepsTheTextAsTyped)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootRefusals());
+        const std::vector<uint8_t> before = planes(), around = colours(0, 0, 80, 25);
+        for (int def : {0, 1})
+        {
+            SCOPED_TRACE(label(def));
+            const Dialog d = ask(def, true, true);
+            const Layout l = fieldLayout(d);
+            ASSERT_NO_FATAL_FAILURE(openAsk(d));
+            ASSERT_NO_FATAL_FAILURE(keys("\t"));
+            ASSERT_NO_FATAL_FAILURE(expectFieldDialog(d, l, around, "NAME", true, 1 - def));
+            EXPECT_EQ(buffer(), "NAME");
+            ASSERT_NO_FATAL_FAILURE(keys("a\tb\tc"));          // after a Tab, and between two
+            ASSERT_NO_FATAL_FAILURE(expectFieldDialog(d, l, around, "NAMEABC", true, 1 - def));
+            ASSERT_NO_FATAL_FAILURE(keys("\x1B\t" "\x08" "d"));  // and after an ESC
+            ASSERT_NO_FATAL_FAILURE(expectFieldDialog(d, l, around, "NAMEABD", true, def));
+            ASSERT_NO_FATAL_FAILURE(keys("\t"));
+            EXPECT_EQ(finish(d, 2), 1 - def + 1);
+            EXPECT_EQ(buffer(), "NAMEABD");
+            EXPECT_TRUE(guardsStand());
+            EXPECT_TRUE(planes() == before) << "the close did not restore the screen";
+        }
+    }
+
+    // Criterion 9.
+    TEST_F(DefaultTest, TheCloseRestoresTheScreenWhereverTheFocusWasAndTheNextDialogStartsOnItsOwnDefault)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootRefusals());
+        scramble();
+        const std::vector<uint8_t> before = planes(), around = colours(0, 0, 80, 25);
+        for (int def : {0, 1})
+            for (int next : {0, 1})
+                for (int how : {2, 0, 1})
+                {
+                    SCOPED_TRACE(std::string(label(def)) + ", a Tab, then " + label(next) + ", closed " + std::to_string(how));
+                    const Dialog d = ask(def), then = ask(next, false);
+                    ASSERT_NO_FATAL_FAILURE(openAsk(d));
+                    ASSERT_NO_FATAL_FAILURE(tabs(1));
+                    EXPECT_EQ(finish(d, how), how == 2 ? 1 - def + 1 : how + 1);
+                    EXPECT_TRUE(planes() == before) << "closed with the focus off the default";
+                    ASSERT_NO_FATAL_FAILURE(openAsk(then));
+                    ASSERT_NO_FATAL_FAILURE(expectShown(then, layoutOf(then), around));
+                    EXPECT_EQ(finish(then, 2), next + 1);
+                    EXPECT_TRUE(planes() == before) << "closed with the focus on the default";
+                }
+    }
+
+    class DefaultProgramTest : public WithDefault<ToolkitTest> {};
+
+    TEST_F(DefaultProgramTest, AProgramsDialogHasTheMarksAndTheFocusToo)
+    {
+        const std::vector<Dialog> dialogs = {ask(1), ask(1), ask(-1)};
+        const int tabsSent[] = {1, 0, 1}, want[] = {kROk, kRCancel, kRCancel};
+        ASSERT_NO_FATAL_FAILURE(bootProgram(dialogs));
+        ASSERT_NO_FATAL_FAILURE(runToOpen());
+        for (size_t k = 0; k < dialogs.size(); ++k) pokeDefaults(dialogs[k], uint16_t(kTables + 0x40 * k));
+        for (uint16_t a = 0x0400; a < 0x0800; ++a) poke(a, 0xFF);
+        ASSERT_NO_FATAL_FAILURE(runToOpened());
+        const std::vector<uint8_t> before = planes(), around = colours(0, 0, 80, 25);
+        for (size_t k = 0; k < dialogs.size(); ++k)
+        {
+            SCOPED_TRACE("dialog " + std::to_string(k));
+            const Dialog &d = dialogs[k];
+            const int def = defaultOf(d);
+            go(k);
+            for (long n = 0; box_.getCpu()->reg.PC != dlgIdle_; ++n)
+            {
+                ASSERT_LT(n, 5'000'000L) << "the dialog never opened";
+                ASSERT_NE(box_.getCpu()->reg.PC, p_.back[k]) << "refused, code $" << std::hex << int(box_.getCpu()->reg.A);
+                tick();
+            }
+            ASSERT_NO_FATAL_FAILURE(expectShown(d, layoutOf(d), around));
+            ASSERT_NO_FATAL_FAILURE(tabs(tabsSent[k]));
+            ASSERT_NO_FATAL_FAILURE(expectShown(d, layoutOf(d), around, tabsSent[k] ? 1 - def : def));
+            box_.getPia()->addKeypress(0x0D);
+            ASSERT_NO_FATAL_FAILURE(runToHold(k + 1));
+            EXPECT_EQ(result(k), want[k]);
+            EXPECT_FALSE(carry(k));
+            EXPECT_TRUE(planes() == before) << "the close did not restore the screen";
+        }
+    }
+
+    class DefaultDeskTest : public WithDefault<ClockTest> {};
+
+    // Criterion 10: GUI_DEFAULT in a C program (tests/programs/deftest.c).
+    TEST_F(DefaultDeskTest, ACProgramsDefaultIsTheCommandTheToolkitReadsAndReturnGivesIt)
+    {
+        const std::vector<uint8_t> file = readFile(TEST_PRG_DIR "/deftest.prg");
+        ASSERT_GT(file.size(), 96u) << "no deftest.prg in " << TEST_PRG_DIR;
+        const std::map<std::string, uint16_t> own = readLabels(TEST_PRG_DIR "/deftest.lbl");
+        ASSERT_TRUE(own.count("_ask") && own.count("_result") && own.count("_done"));
+        ASSERT_NO_FATAL_FAILURE(bootFiles({{"DEF.PRG", file, ""}}));
+        box_.getMouse()->setSourceAttached(true);
+        ASSERT_NO_FATAL_FAILURE(startClock());
+        ASSERT_TRUE(font_.load());
+        dlgIdle_ = lbl("GUI_DLG_IDLE");
+        for (char c : std::string("DEF\r")) box_.getPia()->addKeypress(uint8_t(c));
+        ASSERT_NO_FATAL_FAILURE(runTo(0xB009));
+        const uint16_t table = own.at("_ask"), done = own.at("_done");
+        EXPECT_EQ(box_.getCpu()->reg.A | (box_.getCpu()->reg.X << 8), table);
+        auto byte = [&](int a) { return int(file.at(size_t(a - 0x0800 + 2))); };
+        const std::vector<int> ops = {kTitle, kLine, kDefault, kOk, kCancel, 0};
+        for (size_t k = 0; k < ops.size(); ++k) EXPECT_EQ(byte(int(table + 3 + 3 * k)), ops[k]) << "command " << k;
+        EXPECT_EQ(byte(table + 10), 2) << "the default's word is not Cancel's number";
+        EXPECT_EQ(byte(table + 11), 0);
+
+        const std::vector<uint8_t> around = colours(0, 0, 80, 25);
+        for (long n = 0; box_.getCpu()->reg.PC != dlgIdle_; ++n)
+        {
+            ASSERT_LT(n, 5'000'000L) << "the dialog never opened";
+            ASSERT_EQ(peek(done), 0) << "refused, code " << int(peek(own.at("_result")));
+            tick();
+        }
+        const Dialog d{{{kTitle, "Delete"}, {kLine, "Delete NOTES.TXT?"}, {kDefault, "Cancel"}, {kOk, ""}, {kCancel, ""}}};
+        ASSERT_NO_FATAL_FAILURE(expectShown(d, layoutOf(d), around));
+        box_.getPia()->addKeypress(0x0D);
+        for (const long end = frames_ + 20; peek(done) == 0 && frames_ < end;) tick();
+        ASSERT_EQ(peek(done), 1) << "gui_dialog did not return";
+        EXPECT_EQ(peek(own.at("_result")), kRCancel);
+    }
+
+    // Criterion 11 (ruling 193): DESK's start-up, $B000 to GUI_IDLE, runs none of this. A dialog
+    // and a Tab then run all of it, so the watch can see it.
+    TEST_F(DefaultDeskTest, StartUpRunsNoneOfTheMarksRoutines)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootWindow({}));
+        std::map<uint16_t, std::string> routines;
+        for (const char *n : kMarkRoutines)
+        {
+            ASSERT_TRUE(labels_.count(n)) << n << " is not in the module";
+            routines[lbl(n)] = n;
+        }
+        ASSERT_EQ(routines.size(), std::size(kMarkRoutines));
+        std::set<std::string> ran;
+        const auto watch = [&] {
+            const auto it = routines.find(box_.getCpu()->reg.PC);
+            if (it != routines.end()) ran.insert(it->second);
+        };
+        ASSERT_NO_FATAL_FAILURE(enterDeskAtPhase(0, "DESK\r"));
+        onTick_ = watch;
+        ASSERT_NO_FATAL_FAILURE(runToIdle());
+        EXPECT_TRUE(ran.empty()) << "start-up reached " << *ran.begin();
+        onTick_ = nullptr;
+        runFrames(3);                                                  // the clock's first draw
+        ran.clear();
+        const Dialog d = ask(1);
+        onTick_ = watch;
+        ASSERT_NO_FATAL_FAILURE(openAsk(d));
+        ASSERT_NO_FATAL_FAILURE(tabs(1));
+        EXPECT_EQ(finish(d, 2), kROk);
+        onTick_ = nullptr;
+        EXPECT_EQ(ran.size(), routines.size()) << "the watch did not see every routine with a dialog open";
+    }
+
+    // Criterion 12: with $0400-$07FF all $FF as DESK starts.
+    TEST_F(DefaultDeskTest, TheFocusStartsOnTheDefaultAfterDeskStartedWithTheStatePageFullOfFF)
+    {
+        ASSERT_NO_FATAL_FAILURE(bootFiles({}));
+        box_.getMouse()->setSourceAttached(true);
+        ASSERT_TRUE(font_.load());
+        ASSERT_NO_FATAL_FAILURE(startClock());
+        dlgIdle_ = lbl("GUI_DLG_IDLE");
+        for (char c : std::string("DESK\r")) box_.getPia()->addKeypress(uint8_t(c));
+        ASSERT_NO_FATAL_FAILURE(runTo(0xB000));
+        for (uint16_t a = 0x0400; a < 0x0800; ++a) poke(a, 0xFF);
+        ASSERT_NO_FATAL_FAILURE(runToIdle());
+        runFrames(3);
+        ASSERT_TRUE(labels_.count("DLG_FOCUS"));
+        EXPECT_GT(lbl("DLG_FOCUS"), lbl("FLD_ON"));
+        EXPECT_LT(lbl("DLG_FOCUS"), 0x0490);
+        for (int def : {1, 0, -1})
+        {
+            SCOPED_TRACE(def < 0 ? "not named" : label(def));
+            const Dialog d = ask(def);
+            const std::vector<uint8_t> around = colours(0, 0, 80, 25);
+            ASSERT_NO_FATAL_FAILURE(openAsk(d));
+            ASSERT_NO_FATAL_FAILURE(expectShown(d, layoutOf(d), around));
+            EXPECT_EQ(finish(d, 2), (def < 0 ? 0 : def) + 1);
+        }
+        EXPECT_EQ(peek(0x05FF), 0xFF) << "the tests' mark was written";
     }
 }
